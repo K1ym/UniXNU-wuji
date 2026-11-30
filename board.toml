@@ -73,6 +73,7 @@ volume = "WUJI"
 size_mib = 192
 loader = "firmware"
 title = "UniXNU"
+tools = true
 kernel_args = ["-v", "serial=3"]
 
 [package]
