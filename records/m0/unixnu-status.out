@@ -1,0 +1,893 @@
+unixnu: on Linux the kernel step uses the toolchain of scripts/linux/setup-toolchain.py; --skip-setup and seed-data-grow need macOS hdiutil
+{
+  "schema_version": 2,
+  "device": "/home/lev/unixnu-work/UniXNU-wuji",
+  "name": "wuji",
+  "output": "/home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji",
+  "configuration": "wuji_defconfig",
+  "build_config": null,
+  "config_path": "/home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/.config",
+  "configured": true,
+  "profiles": {
+    "arch": "/home/lev/unixnu-work/UniXNU/profiles/arch/arm64",
+    "soc": "/home/lev/unixnu-work/UniXNU-wuji/soc/sm8850",
+    "os": "/home/lev/unixnu-work/UniXNU/profiles/os/ipados-17.7.11-21H461",
+    "device": "/home/lev/unixnu-work/UniXNU-wuji"
+  },
+  "configuration_sources": [
+    "/home/lev/unixnu-work/UniXNU/profiles/arch/arm64/profile.toml",
+    "/home/lev/unixnu-work/UniXNU-wuji/soc/sm8850/soc.toml",
+    "/home/lev/unixnu-work/UniXNU/profiles/os/ipados-17.7.11-21H461/profile.toml",
+    "/home/lev/unixnu-work/UniXNU-wuji/board.toml"
+  ],
+  "board": {
+    "arch": {
+      "name": "arm64",
+      "page_size": 4096
+    },
+    "components": {
+      "include": [
+        "ArmDTPlatform",
+        "ArmCpu",
+        "SoftwareAES",
+        "XnuPrelink",
+        "DarwinBoot",
+        "GopFramebuffer",
+        "AppleKeyStoreState",
+        "VerifiedRoot"
+      ]
+    },
+    "kernel": {
+      "config_fragments": [
+        "arch:configs/common.config",
+        "soc:configs/sm8850.config",
+        "os:configs/ipados.config"
+      ],
+      "patch_series": [
+        "arch:patches/xnu/series",
+        "soc:patches/xnu/series",
+        "os:patches/xnu/series",
+        "device:patches/xnu/series"
+      ],
+      "archives": [
+        "build-corecrypto-14.py",
+        "build-corecrypto-14.py --namespace",
+        "component:ArmDTPlatform",
+        "component:ArmCpu",
+        "component:SoftwareAES",
+        "build-software-aes-bindings.py",
+        "build-mockfs-fixture.py",
+        "build-libpthread-kernel.py",
+        "component:AppleKeyStoreState"
+      ],
+      "prelink": {
+        "tool": "kits/XnuPrelink/emit_prelink.py",
+        "kernel": "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf",
+        "kernelcache_sha256": "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7",
+        "slide": "-0x1000000",
+        "early_security_init": "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005ab4ae0",
+        "roots": [
+          "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+          "com.apple.driver.AppleARMPlatform",
+          "com.apple.driver.AppleARMWatchdogTimer",
+          "com.apple.driver.AppleAudioClockLibs",
+          "com.apple.driver.AppleEffaceableStorage",
+          "com.apple.driver.AppleIISController",
+          "com.apple.driver.AppleM2ScalerCSCDriver",
+          "com.apple.driver.AppleMobileFileIntegrity",
+          "com.apple.driver.ApplePMGR",
+          "com.apple.driver.IODARTFamily",
+          "com.apple.filesystems.apfs",
+          "com.apple.iokit.CoreAnalyticsFamily",
+          "com.apple.iokit.IOAVFamily",
+          "com.apple.iokit.IOAudio2Family",
+          "com.apple.iokit.IOCECFamily",
+          "com.apple.iokit.IOCryptoAcceleratorFamily",
+          "com.apple.iokit.IOGPUFamily",
+          "com.apple.iokit.IOHDCPFamily",
+          "com.apple.iokit.IOMobileGraphicsFamily",
+          "com.apple.iokit.IOReportFamily",
+          "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+          "com.apple.iokit.IOStorageFamily",
+          "com.apple.iokit.IOSurface",
+          "com.apple.kec.Libm",
+          "com.apple.kec.corecrypto",
+          "com.apple.kext.AppleMatch",
+          "com.apple.kext.CoreTrust",
+          "com.apple.security.AppleImage4",
+          "com.apple.security.sandbox",
+          "com.apple.iokit.IOHIDFamily",
+          "com.apple.iokit.IOHIDEventDriver"
+        ]
+      },
+      "defconfig": "wuji_defconfig"
+    },
+    "schema_version": 2,
+    "soc": {
+      "name": "sm8850",
+      "description": "Qualcomm SM8850 (canoe), local transition layer carried in UniXNU-wuji",
+      "source_repository": "https://github.com/UniXNU/UniXNU",
+      "source_revision": "47657585ad2b357de7d544e7bd94057d0cef6c13"
+    },
+    "os": {
+      "name": "ipados-17.7.11-21H461",
+      "darwin": "23.6.0",
+      "xnu_version": "10063.141.1",
+      "xnu_revision": "d8b80295118ef25ac3a784134bcf95cd8e88109f",
+      "driverkit_tag": "xnu-10063.121.3",
+      "trustcache_tag": "xnu-8796.101.5",
+      "abi": [
+        "IOGPUFamily",
+        "IOHIDFamily-2031.120.4",
+        "IOMobileGraphicsFamily"
+      ]
+    },
+    "ipsw": {
+      "url": "https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw",
+      "product": "iPad7,1",
+      "version": "17.7.11",
+      "build": "21H461",
+      "device_class": "j120ap",
+      "chip_id": 32785,
+      "board_id": 12,
+      "fetch": [
+        "KernelCache",
+        "DeviceTree",
+        "StaticTrustCache",
+        "Cryptex1,SystemTrustCache"
+      ],
+      "sha256": {
+        "044-76040-038.dmg": "3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d",
+        "044-76034-038.dmg": "b4908cde41d23e6bc05e6af51a2c9eeb00cf0f863a6a18b1600c96a3fd70414f"
+      }
+    },
+    "payload": {
+      "text_fixups": [
+        "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
+        "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
+        "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
+        "BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6"
+      ],
+      "trust_cache_sha256": [
+        "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
+        "8900d6a93d7a59ce1a872a5c081e559f4240a218f97e12d44d22dda46644d68f"
+      ],
+      "volume": "WUJI",
+      "size_mib": 192,
+      "loader": "firmware",
+      "title": "UniXNU",
+      "kernel_args": [
+        "-v",
+        "serial=3"
+      ],
+      "adt": {
+        "chip_id": "207",
+        "unique_chip_id": "required"
+      }
+    },
+    "adt": {
+      "root": {
+        "string": {
+          "model": "iPad7,1",
+          "target-type": "J120",
+          "compatible": "J120AP"
+        }
+      },
+      "chosen": {
+        "string": {
+          "osenvironment": "main",
+          "crypto-hash-method": "sha2-384"
+        },
+        "u32": {
+          "certificate-production-status": 0,
+          "effective-production-status-ap": 0,
+          "certificate-security-mode": 1,
+          "effective-security-mode-sep": 1,
+          "amfi-only-platform-code": 1
+        }
+      },
+      "product": {
+        "string": {
+          "product-name": "iPad Pro (12.9-inch) (2nd generation)",
+          "product-description": "iPad Pro (12.9-inch) (2nd generation)",
+          "artwork-device-idiom": "pad",
+          "artwork-display-gamut": "sRGB",
+          "compatible-device-fallback": "iPad6,7",
+          "model": "lenovo,wuji"
+        },
+        "u32": {
+          "artwork-device-subtype": 2732,
+          "artwork-scale-factor": 2
+        },
+        "bytes": {
+          "product-id": "e9fefef6e6f9d12a5ba1a2551866cbbd749f0ec3"
+        },
+        "audio": {
+          "u32": {
+            "wireless-splitter": 1
+          }
+        }
+      },
+      "defaults": {
+        "u32": {
+          "kern.maxvnodes": 66560
+        }
+      },
+      "buttons": {
+        "string": {
+          "compatible": "buttons",
+          "device_type": "buttons"
+        },
+        "strings": {
+          "button-names": [
+            "hold",
+            "voldown",
+            "volup"
+          ]
+        },
+        "u32": {
+          "home-button-type": 2
+        }
+      }
+    },
+    "userdata": {
+      "windows": [
+        {
+          "name": "OS",
+          "component": "OS"
+        },
+        {
+          "name": "SystemOS",
+          "component": "Cryptex1,SystemOS",
+          "optional": true
+        }
+      ],
+      "first_lba": 5661992,
+      "last_lba": 61390842,
+      "lba_bytes": 4096
+    },
+    "root": {
+      "os_volume_uuid": "04769D26-2CA0-4825-B443-E2E5F88300F2"
+    },
+    "board": {
+      "name": "wuji",
+      "soc": "SM8850",
+      "soc_source": "sm8850",
+      "os_profile": "ipados-17.7.11-21H461",
+      "description": "Lenovo Legion Y700 Wuji (TB324ZC, qcom,canoe, SM8850, 12 GiB)",
+      "kit": "wuji"
+    },
+    "device_tree": {
+      "source": "device:dts/wuji.dts",
+      "include_dirs": [
+        "soc:dts"
+      ]
+    },
+    "firmware": {
+      "config": "wuji",
+      "dsc": "Platforms/Lenovo/wujiPkg/wuji.dsc",
+      "fd": "Build/wujiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd",
+      "packages": [
+        "{uefi}",
+        "{tree}/package",
+        "{tree}/drivers/DarwinBoot",
+        "{edk2}"
+      ],
+      "defines": {
+        "DEVICE_MODEL": "wuji"
+      }
+    },
+    "bootimg": {
+      "dtb_node": [
+        {
+          "path": "/reserved-memory/splash_region",
+          "props": [
+            {
+              "name": "label",
+              "type": "s",
+              "value": "cont_splash_region"
+            },
+            {
+              "name": "reg",
+              "type": "x",
+              "value": [
+                "0x0",
+                "0xfc800000",
+                "0x0",
+                "0x2b00000"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "package": {
+      "unixnu": "../UniXNU",
+      "defconfig": {
+        "ipados-17.7.11-21H461": "wuji_defconfig"
+      }
+    }
+  },
+  "components": [
+    {
+      "id": "ArmDTPlatform",
+      "kind": "driver",
+      "function": "Device-tree platform expert",
+      "scope": "arm64",
+      "repository": "https://github.com/UniXNU/ArmDTPlatform.git",
+      "revision": "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d",
+      "path": "drivers/ArmDTPlatform",
+      "hardware": [
+        "ARM64"
+      ],
+      "os_abi": [
+        "ipados-17.7.11-21H461"
+      ],
+      "board_dependencies": [],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [
+        "ArmDTPlatform.cpp"
+      ],
+      "runtime_identifiers": [
+        "ArmDTPlatform.cpp",
+        "org.blu-sharky.ArmDTPlatform",
+        "ArmDTPlatform"
+      ],
+      "build_stage": "kernel",
+      "build": [
+        "build-arm-driver.py",
+        "ArmDTPlatform"
+      ],
+      "outputs": [
+        "build/armdt-platform/libArmDTPlatform.a"
+      ]
+    },
+    {
+      "id": "ArmCpu",
+      "kind": "driver",
+      "function": "ARM generic interrupt controller and timer",
+      "scope": "arm64",
+      "repository": "https://github.com/UniXNU/ArmCpu.git",
+      "revision": "5f3702697ed80fd2e98594de1af7e32b4b77b08b",
+      "path": "drivers/ArmCpu",
+      "hardware": [
+        "ARM GICv3",
+        "ARM generic timer"
+      ],
+      "os_abi": [
+        "ipados-17.7.11-21H461"
+      ],
+      "board_dependencies": [],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [
+        "ArmCpu.cpp",
+        "ArmCpuSleep.h"
+      ],
+      "runtime_identifiers": [
+        "ArmCpu.cpp",
+        "org.blu-sharky.ArmCpu",
+        "ArmCpu"
+      ],
+      "build_stage": "kernel",
+      "build": [
+        "build-arm-driver.py",
+        "ArmCpu"
+      ],
+      "outputs": [
+        "build/armcpu/libArmCpu.a"
+      ]
+    },
+    {
+      "id": "SoftwareAES",
+      "repository_id": 1426848774,
+      "kind": "driver",
+      "function": "Software AES-CBC through IOAESAccelerator",
+      "scope": "os",
+      "repository": "https://github.com/UniXNU/SoftwareAES.git",
+      "revision": "e060206f9128b40569edf12b46991828fa4633d3",
+      "path": "drivers/SoftwareAES",
+      "hardware": [
+        "XNU AES routines"
+      ],
+      "os_abi": [
+        "ipados-17.7.11-21H461"
+      ],
+      "board_dependencies": [],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [
+        "NativeAES.cpp"
+      ],
+      "runtime_identifiers": [
+        "NativeAES",
+        "NativeAES.cpp"
+      ],
+      "build_stage": "kernel",
+      "build": [
+        "build-arm-driver.py",
+        "SoftwareAES"
+      ],
+      "outputs": [
+        "build/software-aes/libSoftwareAES.a"
+      ],
+      "legacy_name": "NativeAES",
+      "legacy_outputs": {
+        "build/native-aes/libNativeAES.a": "build/software-aes/libSoftwareAES.a"
+      }
+    },
+    {
+      "id": "XnuPrelink",
+      "repository_id": 1426851690,
+      "kind": "kit",
+      "function": "XNU kernelcache prelink and ABI inspection",
+      "scope": "tool",
+      "repository": "https://github.com/UniXNU/XnuPrelink.git",
+      "revision": "34c80648e10bb08c13c44502e165fab37342049f",
+      "path": "kits/XnuPrelink",
+      "hardware": [],
+      "os_abi": [],
+      "board_dependencies": [],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [
+        "emit_prelink.py",
+        "native_prelink.py"
+      ],
+      "runtime_identifiers": [
+        "NativePrelink",
+        "emit_prelink.py",
+        "native_prelink.py"
+      ],
+      "build_stage": "prelink",
+      "build": [],
+      "outputs": [],
+      "legacy_name": "NativePrelink"
+    },
+    {
+      "id": "DarwinBoot",
+      "kind": "driver",
+      "function": "UEFI XNU loader",
+      "scope": "firmware",
+      "repository": "https://github.com/UniXNU/DarwinBoot.git",
+      "revision": "98f528dd3c367c22de8635254494b52a0d67e343",
+      "path": "drivers/DarwinBoot",
+      "hardware": [
+        "ARM64 UEFI"
+      ],
+      "os_abi": [],
+      "board_dependencies": [],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [],
+      "runtime_identifiers": [],
+      "build_stage": "firmware",
+      "build": [],
+      "outputs": []
+    },
+    {
+      "id": "GopFramebuffer",
+      "repository_id": 1426849559,
+      "kind": "driver",
+      "function": "UEFI GOP framebuffer and MobileFramebuffer integration",
+      "scope": "display",
+      "repository": "https://github.com/UniXNU/GopFramebuffer.git",
+      "revision": "96c183498769aadd9af774ee71588570afb9b5e3",
+      "path": "drivers/GopFramebuffer",
+      "hardware": [
+        "UEFI GOP framebuffer"
+      ],
+      "os_abi": [
+        "ipados-17.7.11-21H461",
+        "ipados-27.0.1-24A446"
+      ],
+      "board_dependencies": [
+        "framebuffer handoff",
+        "display power hooks"
+      ],
+      "verified_devices": [
+        "sheng"
+      ],
+      "dependencies": [],
+      "source_files": [
+        "NativeMobileDisplay.cpp",
+        "NativeLegacyDisplay.cpp"
+      ],
+      "runtime_identifiers": [
+        "NativeMobileDisplay",
+        "NativeMobileDisplay.cpp",
+        "NativeLegacyDisplay.cpp"
+      ],
+      "build_stage": "embedded",
+      "build": [],
+      "outputs": [
+        "build/gop-framebuffer/libGopFramebuffer.a",
+        "build/gop-framebuffer/libGopFramebuffer.late.a"
+      ],
+      "legacy_name": "NativeMobileDisplay",
+      "legacy_outputs": {
+        "build/native-mobile-display/libNativeMobileDisplay.late.a": "build/gop-framebuffer/libGopFramebuffer.late.a"
+      }
+    },
+    {
+      "id": "AppleKeyStoreState",
+      "repository_id": 1426849312,
+      "kind": "driver",
+      "function": "AppleKeyStore state and selector handling",
+      "scope": "os",
+      "repository": "https://github.com/UniXNU/AppleKeyStoreState.git",
+      "revision": "309cf58559f4671cc8541c9375440801a698c671",
+      "path": "drivers/AppleKeyStoreState",
+      "hardware": [
+        "AppleKeyStore ABI"
+      ],
+      "os_abi": [
+        "ipados-17.7.11-21H461",
+        "ipados-27.0.1-24A446",
+        "macos-27.3-26C5035r"
+      ],
+      "board_dependencies": [
+        "platform state callbacks"
+      ],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [
+        "NativeKeyStoreEvents.cpp"
+      ],
+      "runtime_identifiers": [
+        "NativeKeyStoreEvents",
+        "NativeKeyStoreEvents.cpp"
+      ],
+      "build_stage": "kernel",
+      "build": [
+        "build-arm-driver.py",
+        "AppleKeyStoreState"
+      ],
+      "outputs": [
+        "build/apple-key-store-state/libAppleKeyStoreState.a"
+      ],
+      "legacy_name": "NativeKeyStoreEvents",
+      "legacy_outputs": {
+        "build/native-keystore-events/libNativeKeyStoreEvents.a": "build/apple-key-store-state/libAppleKeyStoreState.a"
+      }
+    },
+    {
+      "id": "VerifiedRoot",
+      "kind": "kit",
+      "function": "Authenticated block reads",
+      "scope": "storage",
+      "repository": "https://github.com/UniXNU/VerifiedRoot.git",
+      "revision": "974f043d0c71ba2e60331483a41c6c6d35274ee3",
+      "path": "kits/VerifiedRoot",
+      "hardware": [],
+      "os_abi": [],
+      "board_dependencies": [
+        "signed volume policy"
+      ],
+      "verified_devices": [],
+      "dependencies": [],
+      "source_files": [],
+      "runtime_identifiers": [],
+      "build_stage": "embedded",
+      "build": [],
+      "outputs": []
+    }
+  ],
+  "modules": [
+    {
+      "kind": "driver",
+      "name": "AppleKeyStoreState",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/AppleKeyStoreState",
+      "origin": "base",
+      "local": false,
+      "revision": "309cf58559f4671cc8541c9375440801a698c671",
+      "pin": "309cf58559f4671cc8541c9375440801a698c671",
+      "scope": "os",
+      "repository": "https://github.com/unixnu/applekeystorestate"
+    },
+    {
+      "kind": "driver",
+      "name": "ArmCpu",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/ArmCpu",
+      "origin": "base",
+      "local": false,
+      "revision": "5f3702697ed80fd2e98594de1af7e32b4b77b08b",
+      "pin": "5f3702697ed80fd2e98594de1af7e32b4b77b08b",
+      "scope": "arm64",
+      "repository": "https://github.com/unixnu/armcpu"
+    },
+    {
+      "kind": "driver",
+      "name": "ArmDTPlatform",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/ArmDTPlatform",
+      "origin": "base",
+      "local": false,
+      "revision": "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d",
+      "pin": "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d",
+      "scope": "arm64",
+      "repository": "https://github.com/unixnu/armdtplatform"
+    },
+    {
+      "kind": "driver",
+      "name": "DarwinBoot",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/DarwinBoot",
+      "origin": "base",
+      "local": false,
+      "revision": "98f528dd3c367c22de8635254494b52a0d67e343",
+      "pin": "98f528dd3c367c22de8635254494b52a0d67e343",
+      "scope": "firmware",
+      "repository": "https://github.com/unixnu/darwinboot"
+    },
+    {
+      "kind": "driver",
+      "name": "GopFramebuffer",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/GopFramebuffer",
+      "origin": "base",
+      "local": false,
+      "revision": "96c183498769aadd9af774ee71588570afb9b5e3",
+      "pin": "96c183498769aadd9af774ee71588570afb9b5e3",
+      "scope": "display",
+      "repository": "https://github.com/unixnu/gopframebuffer"
+    },
+    {
+      "kind": "driver",
+      "name": "SoftwareAES",
+      "path": "/home/lev/unixnu-work/UniXNU/drivers/SoftwareAES",
+      "origin": "base",
+      "local": false,
+      "revision": "e060206f9128b40569edf12b46991828fa4633d3",
+      "pin": "e060206f9128b40569edf12b46991828fa4633d3",
+      "scope": "os",
+      "repository": "https://github.com/unixnu/softwareaes"
+    },
+    {
+      "kind": "kit",
+      "name": "VerifiedRoot",
+      "path": "/home/lev/unixnu-work/UniXNU/kits/VerifiedRoot",
+      "origin": "base",
+      "local": false,
+      "revision": "974f043d0c71ba2e60331483a41c6c6d35274ee3",
+      "pin": "974f043d0c71ba2e60331483a41c6c6d35274ee3",
+      "scope": "storage",
+      "repository": "https://github.com/unixnu/verifiedroot"
+    },
+    {
+      "kind": "kit",
+      "name": "XnuPrelink",
+      "path": "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink",
+      "origin": "base",
+      "local": false,
+      "revision": "34c80648e10bb08c13c44502e165fab37342049f",
+      "pin": "34c80648e10bb08c13c44502e165fab37342049f",
+      "scope": "tool",
+      "repository": "https://github.com/unixnu/xnuprelink"
+    },
+    {
+      "kind": "package",
+      "name": "device",
+      "path": "/home/lev/unixnu-work/UniXNU-wuji/package",
+      "origin": "device",
+      "local": false,
+      "revision": "4f44b56e3ff1cababaa59959ad503b963f53fa20",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "package",
+      "name": "main",
+      "path": "/home/lev/unixnu-work/UniXNU/package",
+      "origin": "base",
+      "local": false,
+      "revision": "47657585ad2b357de7d544e7bd94057d0cef6c13",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "patch",
+      "name": "libpthread",
+      "path": "/home/lev/unixnu-work/UniXNU/patches/libpthread",
+      "origin": "base",
+      "local": false,
+      "revision": "47657585ad2b357de7d544e7bd94057d0cef6c13",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "patch",
+      "name": "mesa",
+      "path": "/home/lev/unixnu-work/UniXNU/patches/mesa",
+      "origin": "base",
+      "local": false,
+      "revision": "47657585ad2b357de7d544e7bd94057d0cef6c13",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "patch",
+      "name": "xnu",
+      "path": "/home/lev/unixnu-work/UniXNU-wuji/patches/xnu",
+      "origin": "device",
+      "local": false,
+      "revision": "4f44b56e3ff1cababaa59959ad503b963f53fa20",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "patch",
+      "name": "xnu-12377",
+      "path": "/home/lev/unixnu-work/UniXNU/patches/xnu-12377",
+      "origin": "base",
+      "local": false,
+      "revision": "47657585ad2b357de7d544e7bd94057d0cef6c13",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    },
+    {
+      "kind": "refer",
+      "name": "AvailabilityVersions",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "933f9360f1b70dfbda5548386a3d65e0358b4f7d",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
+    },
+    {
+      "kind": "refer",
+      "name": "IOStorageFamily",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "e45fbe30a7879e0b16e26dddb78538f1b00e0bff",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/IOStorageFamily.git"
+    },
+    {
+      "kind": "refer",
+      "name": "corecrypto-2023",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "11fba65b12d8830630e248dfa8344caf8b065f26",
+      "scope": null,
+      "repository": "https://github.com/ONLYA/corecrypto-2023.git"
+    },
+    {
+      "kind": "refer",
+      "name": "edk2",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "cfb93724a06ff86ff5ba971413368a7809ee42a5",
+      "scope": null,
+      "repository": "https://github.com/microsoft/mu_basecore.git"
+    },
+    {
+      "kind": "refer",
+      "name": "libdispatch",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "30fe6a7d945340ce69cef121132f049e810089a5",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/libdispatch.git"
+    },
+    {
+      "kind": "refer",
+      "name": "libplatform",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "a00a4cc36da2110578bcf3b8eeeeb93dcc7f4e11",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/libplatform.git"
+    },
+    {
+      "kind": "refer",
+      "name": "libpthread",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "c0e60fb5ecfc54cf379c261d3f9572cc22ded891",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/libpthread.git"
+    },
+    {
+      "kind": "refer",
+      "name": "xnu",
+      "path": null,
+      "origin": "git",
+      "local": false,
+      "revision": null,
+      "pin": "d8b80295118ef25ac3a784134bcf95cd8e88109f",
+      "scope": null,
+      "repository": "https://github.com/apple-oss-distributions/xnu.git"
+    },
+    {
+      "kind": "soc",
+      "name": "sm8850",
+      "path": "/home/lev/unixnu-work/UniXNU-wuji/soc/sm8850",
+      "origin": "local (feeds)",
+      "local": true,
+      "revision": "4f44b56e3ff1cababaa59959ad503b963f53fa20",
+      "pin": null,
+      "scope": null,
+      "repository": null
+    }
+  ],
+  "patch_order": [
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/apple-only-cpu-tunables.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/architectural-timer-entry.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/armvirt-platform-personality.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/cxx-flag-dependencies.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/disabled-deferred-reclaim.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/external-archive-dependencies.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/kernel-sdk-root.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/local-availability.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/mockfs-intermediate-lookup.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/mockfs-memory-device-width.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/mockfs-statfs.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/mockfs-test-file.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/mockfs-typed-allocation.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-4k-bootstrap-capacity.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-4k-signature-hash-cache.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-4k-user-abi.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-aes-personality.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-arm-pan.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-dt-panic-region.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-lookup-trace.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-priv-work-interval.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-quiet-managed-page-report.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-text-fixup.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-trust-cache-runtime.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-union-getattrlistbulk.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-union-lower-directory.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-work-interval-soft-fail.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-work-interval-trace.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/native-work-interval-instance.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/non-apple-cache-monitor.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/non-apple-iommu-bootstrap.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/non-apple-pmap-field.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/null-root-media.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-component-load-probes.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-legacy-start.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-native-gpu-broker.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-boot-manifest.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-cache-carrier.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-root-binding-audit.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-root-crypto-probe.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-systemos-mount.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-owner-z-air-init.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/offline-pgz-alignment-probe.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/pgz-aligned-validation.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/public-entitlements-header.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/published-freezer-condition.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/source-corecrypto14-bootstrap.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/source-machine-layer.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/source-pthread-bootstrap.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzw-native-adreno-sandbox-grant.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzwb-native-sandbox-grant-set-properties.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzx-pmap-sync-64bit-pa.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzy-native-gpu-addon-mount.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzy-staged-system-apps.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzyb-native-cryptex-os-view.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzyc-owner-skip-launch-constraints.patch",
+    "/home/lev/unixnu-work/UniXNU/patches/xnu/zzz-boot-progress.patch",
+    "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/patches/xnu-10063.141.1-security-init.patch",
+    "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch"
+  ]
+}

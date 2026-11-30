@@ -1,0 +1,2 @@
+unixnu: on Linux the kernel step uses the toolchain of scripts/linux/setup-toolchain.py; --skip-setup and seed-data-grow need macOS hdiutil
+== configuration wuji_defconfig -> /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/.config

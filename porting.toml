@@ -8,7 +8,7 @@ summary = "Lenovo Legion Y700 Wuji (TB324ZC, SM8850 canoe v2, 12 GiB). M0: Forma
 
 [[area]]
 id = "configuration"
-status = "planned"
+status = "host-verified"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
 paths = ["board.toml", "feeds.toml", "configs/**", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", ".github/**", ".gitignore", "local.toml.example", "unixnu.lock", "README.md", "AGENTS.md", "records/m0/**"]
 inputs = ["Live device 2026-11-30 (remote ADB): soc_id 660 (0x294) revision 2.0, machine CANOE, androidboot.hwboardid SM8850P_12+256_01, dtb_idx 8, dtbo_idx 35, slot _a, bootloader locked.", "UniXNU 47657585ad2b357de7d544e7bd94057d0cef6c13 with its pinned component submodules; no published UniXNU-sm8850-common exists."]
@@ -18,7 +18,7 @@ findings = ["The SoC resolver accepts a feed entry with local = soc/sm8850 (scri
 completion = ["defconfig, status and tree succeed with the local sm8850 layer; the record check passes; status shows arch, soc, os and device layers in that order."]
 limits = ["The SoC layer is local; it must move to a reviewed UniXNU-sm8850-common with a 40-character commit before publication.", "No XNU toolchain is installed yet (scripts/linux/setup-toolchain.py deferred), so no kernel build has been attempted."]
 next_action = ["Install the XNU toolchain with scripts/linux/setup-toolchain.py, then run ./unixnu fetch and scripts/package.sh --check --os ipados-17.7.11-21H461."]
-evidence = []
+evidence = [{ kind = "host", reference = "records/m0/unixnu-status.out", command = "./unixnu defconfig wuji_defconfig -D ../UniXNU-wuji && ./unixnu status --json -D ../UniXNU-wuji && ./unixnu tree -D ../UniXNU-wuji", revision = "4f44b56e3ff1cababaa59959ad503b963f53fa20", result = "UniXNU 47657585ad2b357de7d544e7bd94057d0cef6c13 on WSL2 Ubuntu 24.04: all three exit 0; status resolves arch, soc (local feeds soc/sm8850), os ipados-17.7.11-21H461 and device layers, 8 components, 65 patch entries; tree assembled under out/wuji/ipados-17.7.11-21H461/wuji/tree." }, { kind = "host", reference = "records/m0/python3-scripts_porting-record.py.out", command = "python3 scripts/porting-record.py check --device ../UniXNU-wuji", revision = "4f44b56e3ff1cababaa59959ad503b963f53fa20", result = "wuji: 13 structured areas checked." }]
 
 [[area]]
 id = "firmware"
@@ -50,7 +50,7 @@ evidence = [{ kind = "source", reference = "soc/sm8850/dts/sm8850.dtsi", result 
 
 [[area]]
 id = "memory"
-status = "planned"
+status = "host-verified"
 components = []
 paths = ["dts/**"]
 inputs = ["12 GiB DDR (hwboardid SM8850P_12+256_01): low bank 0x80000000..0x100000000, high bank 0x880000000..0xB00000000 (live).", "Vendor DTB reserved-memory: gunyah 0x80000000, mpss 0x8AA00000 + 0xEB00000, gpu_microcode 0x9959A000 + 0x2000, adspslpi 0xA1400000 + 0x4600000, tz_merged 0xD8000000 + 0x800000, lcp_dare 0x880000000 + 0x6000000."]
@@ -60,7 +60,7 @@ findings = ["Memory figures: 12 GiB physical; 11.254 GiB is the sum of the ABL /
 completion = ["The board DTS compiles without errors; XNU boots with the documented carve-outs preserved and SMMU ownership recorded."]
 limits = ["Using the low 2 GiB bank needs the DarwinBoot owned-memory outside-range tables; not configured.", "SMMU ownership (UFS SID 0x60, GMU SID 0x5) is described but not exercised."]
 next_action = ["Decide owned_memory_size inside the high bank once the UEFI memory map dump is available."]
-evidence = []
+evidence = [{ kind = "host", reference = "records/m0/dtc.log", command = "dtc -I dts -O dtb -i soc/sm8850/dts -o build/wuji.dtb dts/wuji.dts", revision = "4f44b56e3ff1cababaa59959ad503b963f53fa20", result = "DTC 1.7.0 (Ubuntu 24.04): exit 0, no warnings, 5474-byte DTB with memory@880000000 <0x8 0x80000000 0x2 0x80000000>, disabled memory@80000000 and 13 reserved-memory nodes." }]
 
 [[area]]
 id = "storage"
