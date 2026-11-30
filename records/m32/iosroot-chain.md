@@ -56,3 +56,15 @@ Fix B: poll quantum 2000 isb -> 16 (loop bound x125, same budget); per-command d
 of the used bytes only; read/sha256 ms breakdown + 1 GiB progress; opt-in wuji_ufs_dma=1 for the
 128 KiB kernel bank (default unchanged: firmware list, 8 KiB/command).
 Tests: 71/71 (GPT 16, plan A 30, crypto 13, root binding 12).
+
+## M3-r4 (2026-12-01 01:40): the real ENOEXEC cause and the APFS installation
+Device evidence: rootauth apple_err=45 (ENOTSUP, mockfs) not 80. Root cause confirmed: the
+prelinked com.apple.filesystems.apfs kext accepts only IOKit IOMedia and refused the BSD bdevsw
+wujiufs0; vfs_mountroot fell through to mockfs, which maps /sbin/launchd to raw NXSB bytes ->
+exec_mach_imgact -1 -> ENOEXEC.
+Fixes: 0004-wuji-bsd-apfs.patch installs the BSD read-only APFS reader (pudding vendor, renamed)
+before mockfs in vfstable; rootauth hardened with fstype == apfs requirement; SystemOS cryptex
+(wujiufs1) prelaunch mount hook in bsd_init (log-and-continue); boot-manifest publisher in
+IOKitBSDInit.cpp (ungated wuji port); owner bridges in wuji_ufs.c (volume_device, manifest_sha384,
+root_authorized). dma=1 is the default in kernel_args. 66/66 patches apply on exact pipeline
+replication; kernel links with 186 apfs + 30 wuji_ufs symbols.

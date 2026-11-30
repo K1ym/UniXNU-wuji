@@ -2,3 +2,4 @@
 0001-arm64-platform-sleep-hook.patch
 0002-wuji-ufs-driver.patch
 0003-ipados17-vc-text-console.patch
+0004-wuji-bsd-apfs.patch

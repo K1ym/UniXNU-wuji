@@ -1,12 +1,11 @@
 From: UniXNU-wuji
-Subject: wuji UFS pinned-file root driver, verified root, support files and root binding
+Subject: wuji UFS root driver, verified root, root binding and boot manifest
 
-The complete wuji_ufs installation: the legacy-UTRL polling driver (rd=wujiufs0),
-Plan A linear userdata extents, VerifiedRoot adapter/core/crypto, board support,
-conf/files registrations, the IOFindBSDRoot hook, and the bsd_init root
-authentication binding: when the APFS seal check fails, accept the root only if
-it is the read-only wujiufs0 OS window that passed the full signed scan
-(wuji_ufs_root_authorized). Generated from the installed xnu work tree.
+Complete wuji_ufs installation generated against the exact series-patched xnu tree:
+legacy-UTRL driver (rd=wujiufs0), Plan A linear userdata extents, VerifiedRoot
+adapter/core/crypto, board support, conf/files registrations, IOFindBSDRoot hook,
+bsd_init root authentication binding and SystemOS prelaunch mount hook, owner
+bridge functions and the boot-manifest publisher in IOKitBSDInit.cpp.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 19b4065..978e35e 100644
@@ -68,10 +67,10 @@ index 0000000..ef89d33
 +#endif
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..006d1d0
+index 0000000..1775232
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2649 @@
+@@ -0,0 +1,2714 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -678,6 +677,71 @@ index 0000000..006d1d0
 +	    device != NODEV && major(device) == wuji_ufs.bmajor && minor(device) == 0 &&
 +	    wuji_ufs.win[0].valid && wuji_vr[0].authenticated &&
 +	    wuji_vr[0].view.generation == 1;
++}
++
++/*
++ * Owner-bridge surface shared with the owner-aware paths (vendor APFS publish,
++ * the boot-manifest publisher in IOKitBSDInit.cpp). Strong definitions: they are
++ * the verified answers for this root arrangement, not probes.
++ */
++int wuji_ufs_root_authorized(dev_t device);
++
++int native_verified_block_root_authorized(dev_t device);
++int
++native_verified_block_root_authorized(dev_t device)
++{
++	return wuji_ufs_root_authorized(device);
++}
++
++/* The SystemOS cryptex lives in window 1 of the same authenticated image. */
++#define WUJI_SYSTEMOS_UUID "8846FE78-2910-4297-AF97-D59BB6F8FC16"
++#define WUJI_ROOTOS_UUID   "04769D26-2CA0-4825-B443-E2E5F88300F2"
++
++int native_verified_block_volume_device(const char *volume_uuid, dev_t *out_device, char *out_path, size_t path_len);
++int
++native_verified_block_volume_device(const char *volume_uuid, dev_t *out_device, char *out_path, size_t path_len)
++{
++	int window = -1;
++
++	if (!wuji_ufs.ready || volume_uuid == NULL || out_device == NULL) {
++		return 0;
++	}
++	if (strcmp(volume_uuid, WUJI_SYSTEMOS_UUID) == 0) {
++		window = 1;
++	} else if (strcmp(volume_uuid, WUJI_ROOTOS_UUID) == 0) {
++		window = 0;
++	}
++	if (window < 0 || !wuji_ufs.win[window].valid || !wuji_vr[window].authenticated ||
++	    wuji_vr[window].view.generation != 1) {
++		return 0;
++	}
++	*out_device = makedev(wuji_ufs.bmajor, window);
++	if (out_path != NULL && path_len != 0) {
++		snprintf(out_path, path_len, "/dev/wujiufs%d", window);
++	}
++	return 1;
++}
++
++int native_verified_block_manifest_sha384(dev_t device, const char *volume_uuid, uint8_t digest[48]);
++int
++native_verified_block_manifest_sha384(dev_t device, const char *volume_uuid, uint8_t digest[48])
++{
++	int window = -1;
++
++	if (digest == NULL || device == NODEV || volume_uuid == NULL) {
++		return 0;
++	}
++	if (strcmp(volume_uuid, WUJI_SYSTEMOS_UUID) == 0) {
++		window = 1;
++	} else if (strcmp(volume_uuid, WUJI_ROOTOS_UUID) == 0) {
++		window = 0;
++	}
++	if (window < 0 || device != makedev(wuji_ufs.bmajor, window) ||
++	    !wuji_vr[window].authenticated) {
++		return 0;
++	}
++	memcpy(digest, wuji_vr[window].envelope_sha384, 48);
++	return 1;
 +}
 +
 +static int
@@ -3453,10 +3517,10 @@ index 0000000..6b20702
 +    return 1;
 +}
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index f394e74..4921435 100644
+index f394e74..b694012 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1095,6 +1095,36 @@ bsd_init(void)
+@@ -1095,6 +1095,43 @@ bsd_init(void)
  #endif
  				native_owner_root_checkpoint(autherr, owner, device);
  			}
@@ -3475,14 +3539,21 @@ index f394e74..4921435 100644
 +				vnode_t wuji_devvp = wuji_root_mount ? vfs_devvp(wuji_root_mount) : NULLVP;
 +				dev_t wuji_device = wuji_devvp != NULLVP ? vnode_specrdev(wuji_devvp) : NODEV;
 +				int wuji_ro = wuji_root_mount != NULL && (vfs_flags(wuji_root_mount) & MNT_RDONLY) != 0;
++				const char *wuji_fstype = (wuji_root_mount && vfs_statfs(wuji_root_mount))
++				    ? vfs_statfs(wuji_root_mount)->f_fstypename : "???";
++				int wuji_is_apfs = strcmp(wuji_fstype, "apfs") == 0;
++				/* APFS only: mockfs must never pass. After the BSD APFS reader was
++				 * installed ahead of mockfs in vfstable, the root mount is the real
++				 * filesystem or the boot does not proceed. */
 +				int wuji_ok = wuji_ro && wuji_devvp != NULLVP && wuji_device == rootdev &&
-+				    wuji_ufs_root_authorized(wuji_device);
++				    wuji_is_apfs && wuji_ufs_root_authorized(wuji_device);
 +
 +				if (wuji_devvp != NULLVP) {
 +					vnode_put(wuji_devvp);
 +				}
-+				printf("wuji: rootauth apple_err=%d ro=%d devvp=%d dev=0x%x rootdev=0x%x\n",
-+				    autherr, wuji_ro, wuji_devvp != NULLVP, (unsigned)wuji_device, (unsigned)rootdev);
++				printf("wuji: rootauth apple_err=%d ro=%d devvp=%d dev=0x%x rootdev=0x%x fstype=%s\n",
++				    autherr, wuji_ro, wuji_devvp != NULLVP, (unsigned)wuji_device, (unsigned)rootdev,
++				    wuji_fstype);
 +				if (wuji_ok) {
 +					owner_authorized = 1;
 +					printf("wuji: rootauth accepted via VerifiedRoot\n");
@@ -3493,11 +3564,102 @@ index f394e74..4921435 100644
  #endif
  			if (autherr && !owner_authorized) {
  				panic("rootvp not authenticated after mounting");
+@@ -1285,6 +1322,22 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	/*
++	 * WUJI: mount the SystemOS cryptex (wujiufs1) read-only at /private/preboot
++	 * before init: /sbin/launchd and dyld need the shared cache it carries.
++	 * Fail-open for now so a mount problem leaves visible diagnostics instead
++	 * of an opaque early panic; tighten to fail-closed once verified.
++	 */
++	{
++		extern int wuji_ufs_mount_cryptex(void);
++		int wuji_cryptex_error = wuji_ufs_mount_cryptex();
++		if (wuji_cryptex_error != 0) {
++			printf("wuji: SystemOS cryptex mount failed: %d\n", wuji_cryptex_error);
++		} else {
++			printf("wuji: SystemOS cryptex mounted\n");
++		}
++	}
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 67ea6a8..d2e8421 100644
+index 67ea6a8..b2649d4 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -843,6 +843,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -566,6 +566,67 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
+ 	return result;
+ }
+ 
++#include <libkern/crypto/sha2.h>
++extern "C" int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t[48]);
++extern "C" {
++volatile int wuji_owner_boot_manifest_status = -1;
++uint8_t wuji_owner_boot_manifest_hash[48];
++}
++
++/*
++ * WUJI: publish /chosen/boot-manifest-hash from the VerifiedRoot authenticated
++ * envelope digests of the OS and SystemOS windows (ungated port of
++ * offline-owner-boot-manifest.patch).
++ */
++extern "C" int
++native_owner_publish_boot_manifest(dev_t rootDevice, const char *rootUUID,
++    dev_t cacheDevice, const char *cacheUUID)
++{
++	static const char domain[] = "VerifiedRoot.OwnerBootSet.v1";
++	uint8_t rootDigest[48], cacheDigest[48], digest[48];
++	uint8_t rootRole = 1, cacheRole = 2;
++	if (rootDevice == cacheDevice ||
++	    !native_verified_block_manifest_sha384(rootDevice, rootUUID, rootDigest) ||
++	    !native_verified_block_manifest_sha384(cacheDevice, cacheUUID, cacheDigest)) {
++		wuji_owner_boot_manifest_status = 1;
++		return 0;
++	}
++	SHA384_CTX context;
++	SHA384_Init(&context);
++	SHA384_Update(&context, domain, sizeof(domain));
++	SHA384_Update(&context, &rootRole, sizeof(rootRole));
++	SHA384_Update(&context, rootDigest, sizeof(rootDigest));
++	SHA384_Update(&context, &cacheRole, sizeof(cacheRole));
++	SHA384_Update(&context, cacheDigest, sizeof(cacheDigest));
++	SHA384_Final(digest, &context);
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (!chosen) { wuji_owner_boot_manifest_status = 2; return 0; }
++	if (chosen->getProperty("boot-manifest-hash") || chosen->getProperty("owner-boot-manifest-domain")) {
++		chosen->release();
++		wuji_owner_boot_manifest_status = 3;
++		return 0;
++	}
++	OSData *value = OSData::withBytes(digest, sizeof(digest));
++	OSData *tag = OSData::withBytes(domain, sizeof(domain));
++	bool tagged = tag && chosen->setProperty("owner-boot-manifest-domain", tag);
++	bool published = tagged && value && chosen->setProperty("boot-manifest-hash", value);
++	uint8_t actual[48];
++	size_t actualSize = sizeof(actual);
++	bool result = published && IOGetBootManifestHash(reinterpret_cast<char *>(actual), &actualSize) &&
++	    actualSize == sizeof(digest) && !memcmp(actual, digest, sizeof(digest));
++	if (!result) {
++		if (published) chosen->removeProperty("boot-manifest-hash");
++		if (tagged) chosen->removeProperty("owner-boot-manifest-domain");
++	} else {
++		memcpy(wuji_owner_boot_manifest_hash, actual, sizeof(actual));
++	}
++	OSSafeReleaseNULL(tag);
++	OSSafeReleaseNULL(value);
++	chosen->release();
++	wuji_owner_boot_manifest_status = result ? 0 : 4;
++	return result;
++}
++
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ #if !DEVELOPMENT && !DEBUG
+ #error Owner image-set metadata is an offline development instrument
+@@ -843,6 +904,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  	}
  
  //
