@@ -5,10 +5,10 @@
  * point at a small window inside userdata that is a placeholder, not a real image.
  */
 #define WUJI_UFS_EXTENT_COUNT 1U
-#define WUJI_UFS_IMAGE_BLOCKS 4096ULL
-#define WUJI_UFS_FILE_BLOCKS 4096ULL
-#define WUJI_UFS_LOG_BLOCK 4096ULL
+#define WUJI_UFS_IMAGE_BLOCKS 2290688ULL
+#define WUJI_UFS_FILE_BLOCKS 2290688ULL
+#define WUJI_UFS_LOG_BLOCK 2290688ULL
 
 static const struct wuji_ufs_extent wuji_ufs_extents[] = {
-	{ 0ULL, 16ULL, 4096ULL },
+	{ 0ULL, 16ULL, 2290688ULL },  /* MOCK: single fake extent covering the image; NOT the real FIEMAP table */
 };

@@ -15,3 +15,20 @@
 2. host verification (VerifiedRoot tests/check.py) then gen-wuji-verified-root.py -> wuji_verified_root_data.h
 3. on-device step (LATER, with user present): copy image to /data/local/tmp/iosroot.img, run pinfile pin,
    pinfile extents > json -> regenerate scripts/wuji_ufs_extents.h replacing MOCK_EXTENTS.
+
+## COMPLETED 2026-11-30 (offline steps 1+2 done)
+- Volume UUIDs extracted and cross-validated against pudding signed prefixes (same IPSW):
+  OS 04769D26-2CA0-4825-B443-E2E5F88300F2, SystemOS 8846FE78-2910-4297-AF97-D59BB6F8FC16.
+- make-root-policies.py ran on WSL2 after two Linux host fixes: VerifiedRoot tests/check.py
+  (cc -shared -fPIC .so instead of xcrun -dynamiclib) + UNIXNU_SDKROOT fakeroot env.
+- REAL RSA-signed root policies, host C verification: OS all 1,483,785 blocks PASS,
+  SystemOS all 806,400 blocks PASS.
+- scripts/wuji_verified_root_data.h generated with the wuji owner key: 544-byte prefixes,
+  envelope sha384s, geometry (raw_base in BYTES), WUJI_VR_SOURCE_BYTES 9382658048.
+- scripts/wuji_ufs_extents.h mock updated to the real image size (2290688 blocks);
+  still MOCK_EXTENTS until the on-device FIEMAP export.
+- 0002-wuji-ufs-driver.patch regenerated embedding everything; the driver installation is now
+  durable across patch-series changes (no more patch-wuji-ufs.py manual step).
+- final kernel.macho 51,163,136 B sha256 71992b54c3ab5009c91fb17e375c0dea372d0734076b3ed458747a779d790291
+  (79 display + 29 ufs + 15 verified-root symbols).
+- Data seed: macOS-only (hdiutil APFS); cannot build on WSL2. Compressed-size headroom noted.
