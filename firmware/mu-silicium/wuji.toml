@@ -1,0 +1,16 @@
+#
+# Lenovo Legion Y700 Wuji (TB324ZC, SM8850). FD = stock UEFI_FD region of xbl_config.
+#
+[boot_shim]
+requires_kernel_header = true
+
+[uefi_fd]
+base = 0xC6800000
+size = 0x400000
+
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+[boot_image]
+header_version = 4

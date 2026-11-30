@@ -1,0 +1,103 @@
+[
+ {
+  "module": "ButtonsDxe",
+  "reason": "Power key: Qcom special key code 0x102 -> Enter 0xD (infiniti patch, identical offsets in wuji)",
+  "edits": [
+   {
+    "offset": "0x3810",
+    "old": "4820",
+    "new": "a801"
+   },
+   {
+    "offset": "0x3814",
+    "old": "e8ffff17",
+    "new": "0a000014"
+   }
+  ],
+  "stock_sha256": "c3df6a8fdf7df8f2eca9a319b1b1c0c8c55c1b3418d4c908118d620c7f4eadd9",
+  "patched_sha256": "5036e5f54bc9f56bd1b2e3a63dbea9d180e09695eef873a7ec9fe111c66f718a"
+ },
+ {
+  "module": "SPMI",
+  "reason": "Remove SPMI PIC init (pair of the PmicDxe patch; identical offset in wuji)",
+  "edits": [
+   {
+    "offset": "0x2ea0",
+    "old": "fd7bbda9f65701a9",
+    "new": "e0031f2ac0035fd6"
+   }
+  ],
+  "stock_sha256": "69d7809874d56b54bbcd41dddf61a345705fcc184d7879c124d41ef10a415627",
+  "patched_sha256": "9000720d4859bc33779086461e719b0535466935b023d92d29adaf763df362e2"
+ },
+ {
+  "module": "PmicDxe",
+  "reason": "Patch Nr. 1: NOP the three minimal-PMIC-init calls (infiniti 0x41c4/0x41cc/0x41d4 -> wuji 0x4260/0x4268/0x4270, 48/48 pattern match). The two infiniti function-return patches (0x8fd8, 0x2768c; Nr. 2 is OnePlus-only) were not located and are not applied.",
+  "edits": [
+   {
+    "offset": "0x4260",
+    "old": "53820094",
+    "new": "1f2003d5"
+   },
+   {
+    "offset": "0x4268",
+    "old": "c66d0094",
+    "new": "1f2003d5"
+   },
+   {
+    "offset": "0x4270",
+    "old": "df3e0094",
+    "new": "1f2003d5"
+   }
+  ],
+  "stock_sha256": "7fd5a6ed1ad301c82b5739b789c7cdbd04a50e17b1bf9b4250b05d414521d731",
+  "patched_sha256": "dea0e67bdb1cac466e293b71a859d734f85f5121b8de7664926f22ba9b9068d3"
+ },
+ {
+  "module": "TzDxeLA",
+  "reason": "Global TZ applet flag FALSE -> TRUE (same .data offset, same single xref ldrb at 0x33c8 in both builds)",
+  "edits": [
+   {
+    "offset": "0xf5f0",
+    "old": "00",
+    "new": "01"
+   }
+  ],
+  "stock_sha256": "393126c801ada2e29dcbfcb57edcf16325adaeca67649a1a5e9956e6174edd24",
+  "patched_sha256": "7a92e0b008a60b51fda9a4536306f140583b0e961d9f32b0332e330e7c84e69a"
+ },
+ {
+  "module": "UsbConfigDxe",
+  "reason": "Skip IOMMU detach at ExitBootServices: cbz w8,#36 -> b #36 (infiniti 0x4cec -> wuji 0x560c, 47/48 match)",
+  "edits": [
+   {
+    "offset": "0x560c",
+    "old": "28010034",
+    "new": "09000014"
+   }
+  ],
+  "stock_sha256": "545a25762f5e2726ac23e62d37af151d237f028147cd2234f97a3d2383390f25",
+  "patched_sha256": "b31182b8eedd33cb657a0fea33431efd12eaf093b0d1f49490a2df9471036008"
+ },
+ {
+  "module": "UsbMsdDxe",
+  "reason": "Removable -> non-removable: mov w8,#0x80 -> mov w8,wzr (infiniti 0x3f74 -> wuji 0x4214)",
+  "edits": [
+   {
+    "offset": "0x4214",
+    "old": "08108052",
+    "new": "e8031f2a"
+   }
+  ],
+  "stock_sha256": "34deb01c381c2d35ce9827562f0c5b6e1f7fe8d16fed5db5989c430f38fabf71",
+  "patched_sha256": "4e38e53cecc77e3c1cf69eb327341b887b57035a0c5f0a445ad6f4601be6e2f5"
+ },
+ {
+  "module": "UFSDxe",
+  "reason": "Structural Mu-Silicium patch (sleep->wakeup, link wake-up; image grows 159744->163840 B) cannot be ported; infiniti UFSDxe.patched.efi (BOOT.MXF.2.5.3-00131) used instead of wuji stock (00312)",
+  "edits": [],
+  "stock_sha256": "ce74a3a09a9231534f7e397b62f1d6ef8b1ed3bbc8d4bfb820ad00d02be6569d",
+  "patched_sha256": "b612b2e0c4e6c0dece4f29ec1437b6d27da159a4d05f03173db8e2e779b747cb",
+  "source": "Binaries/infiniti"
+ }
+]
