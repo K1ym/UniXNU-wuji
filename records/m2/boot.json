@@ -1,0 +1,17 @@
+{
+  "kernel_sha256": "1dd61c2c15a7c6068d7ff77743c1427ce33b5b6bb95003c3f73ef5c39cd3d85c",
+  "ramdisk_bytes": 67108864,
+  "header_version": 4,
+  "kernel_address": "0x0",
+  "tags_address": "0x0",
+  "ramdisk_encoding": "none",
+  "ramdisk_decoded_bytes": 67108864,
+  "image_sha256": "e6d8d0ae16d2e50279fca0415132f375a8f7abfd52e03d12e936a02d4e341e17",
+  "image_bytes": 68452352,
+  "fd_sha256": "506a9b34054a660278ca925d4c0c35da80574066fb876dd235e6c254c56fd8d0",
+  "dtb_sha256": "ac44c854586ebc851d8712a39f6118a62f01e132875eaa156ac44bebacc908be",
+  "shim_bytes": 112,
+  "hardware_tested": false,
+  "compatibility": {},
+  "selected_fd_sha256": "506a9b34054a660278ca925d4c0c35da80574066fb876dd235e6c254c56fd8d0"
+}

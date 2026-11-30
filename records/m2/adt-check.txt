@@ -1,0 +1,7 @@
+ADT parse of records/m2/kernel.macho.adt (13896 bytes):
+  root device-tree children: chosen cpus psci arm-io defaults options product buttons
+  cpus: cpu0..cpu7 (8 cores)
+  arm-io: intc
+  chosen dram-base=0x880000000 dram-size=0x280000000 (10 GiB high bank)
+  chosen unique-chip-id=0xcb48dc76 chip-id=0x207 darwinboot-memory-size=0x100000000
+  chosen/memory-map: TrustCache placeholder 16 bytes
