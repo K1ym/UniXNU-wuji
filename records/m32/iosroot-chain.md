@@ -43,3 +43,16 @@ Milestone logs added: vr authenticate begin / both windows authenticated / root 
 wujiufs0 published / handing to vfs_mountroot.
 Known not-yet-wired: wuji_ufs_mount_cryptex has no caller (SystemOS cryptex not mounted, dyld cache
 expected missing later); no boot-manifest-hash in /chosen (vermeer/sirius saw mount exit 66 without it).
+
+## M3-r2 (2026-12-01 00:40): root mounted, rootauth gate
+Device: both windows authenticated (OS 531.8 s, SystemOS 287.5 s), log write/sync/readback ok,
+BSD root wujiufs0 major 3 minor 0, then "rootvp not authenticated after mounting".
+Fix A: wuji_ufs_root_authorized(dev) = ready && major==bmajor && minor==0 && win[0].valid &&
+wuji_vr[0].authenticated && generation==1. bsd_init (only when XNU_OWNER_ROOT_TRUST is off):
+on autherr, accept iff mount read-only && vfs_devvp present && devvp rdev == rootdev && authorized.
+vfs_mountroot sets mnt_devvp = rootvp and the root mount starts MNT_RDONLY, so devvp is not NULL there.
+Prints "wuji: rootauth apple_err=.. ro=.. devvp=.. dev=.. rootdev=.." then accepted/refused.
+Fix B: poll quantum 2000 isb -> 16 (loop bound x125, same budget); per-command descriptor clear
+of the used bytes only; read/sha256 ms breakdown + 1 GiB progress; opt-in wuji_ufs_dma=1 for the
+128 KiB kernel bank (default unchanged: firmware list, 8 KiB/command).
+Tests: 71/71 (GPT 16, plan A 30, crypto 13, root binding 12).

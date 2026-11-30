@@ -10,10 +10,22 @@ static struct {
     int authenticated;
 } wuji_vr[2];
 
+/* Scan accounting (mach absolute time): where the full scan spends its time. */
+static uint64_t wuji_vr_read_abs, wuji_vr_sha_abs, wuji_vr_scan_bytes, wuji_vr_next_report;
+#define WUJI_VR_REPORT_BYTES (1ULL << 30)
+static uint64_t wuji_vr_ms(uint64_t abs)
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000;
+}
 static int wuji_vr_hash(const void *p, size_t n, uint8_t out[32])
 {
-    return wuji_owner_crypto_ready() && vr_xnu_crypto.sha256 &&
+    uint64_t t0 = mach_absolute_time();
+    int ok = wuji_owner_crypto_ready() && vr_xnu_crypto.sha256 &&
         vr_xnu_crypto.sha256(p, n, out);
+    wuji_vr_sha_abs += mach_absolute_time() - t0;
+    return ok;
 }
 static int wuji_vr_rsa(const uint8_t key[VR_KEY_BYTES], const uint8_t digest[32],
     const uint8_t signature[VR_SIGNATURE_BYTES])
@@ -24,10 +36,20 @@ static int wuji_vr_rsa(const uint8_t key[VR_KEY_BYTES], const uint8_t digest[32]
 static const struct vr_crypto wuji_vr_crypto = {wuji_vr_hash, wuji_vr_rsa};
 static int wuji_vr_read(void *ctx, uint64_t block, uint32_t count, uint8_t *dst)
 {
+    uint64_t t0;
+    int ok;
     (void)ctx;
-    return count && count <= DATA_BYTES / VR_BLOCK_BYTES &&
-        block < WUJI_UFS_IMAGE_BLOCKS && count <= WUJI_UFS_IMAGE_BLOCKS - block &&
-        ufs_read_file_blocks(block, count, dst) == 0;
+    if (!(count && count <= DATA_BYTES / VR_BLOCK_BYTES &&
+        block < WUJI_UFS_IMAGE_BLOCKS && count <= WUJI_UFS_IMAGE_BLOCKS - block)) return 0;
+    t0 = mach_absolute_time();
+    ok = ufs_read_file_blocks(block, count, dst) == 0;
+    wuji_vr_read_abs += mach_absolute_time() - t0;
+    wuji_vr_scan_bytes += (uint64_t)count * VR_BLOCK_BYTES;
+    if (wuji_vr_scan_bytes >= wuji_vr_next_report) {
+        wuji_vr_next_report += WUJI_VR_REPORT_BYTES;
+        wuji_ufs_hex("vr: progress MiB", wuji_vr_scan_bytes >> 20);
+    }
+    return ok;
 }
 static int wuji_vr_begin(void *ctx)
 {
@@ -36,8 +58,12 @@ static int wuji_vr_begin(void *ctx)
 }
 static int wuji_vr_update(void *ctx, const void *p, size_t n)
 {
+    uint64_t t0;
     if (!wuji_owner_crypto_ready()) return 0;
-    SHA256_Update((SHA256_CTX *)ctx, p, n); return 1;
+    t0 = mach_absolute_time();
+    SHA256_Update((SHA256_CTX *)ctx, p, n);
+    wuji_vr_sha_abs += mach_absolute_time() - t0;
+    return 1;
 }
 static int wuji_vr_end(void *ctx, uint8_t digest[32])
 {
@@ -93,6 +119,11 @@ static int wuji_vr_authenticate(void)
         struct pv_io io = {&context, wuji_vr_read, wuji_vr_begin, wuji_vr_update, wuji_vr_end};
         uint64_t started = mach_absolute_time(), elapsed;
         wuji_ufs_hex("vr: scan begin window", i);
+        wuji_vr_read_abs = wuji_vr_sha_abs = 0;
+        if (i == 0) {
+            wuji_vr_scan_bytes = 0;
+            wuji_vr_next_report = WUJI_VR_REPORT_BYTES;
+        }
         phase = "allocation";
         if (count > (SIZE_MAX - PV_PREFIX_BYTES) / 32 ||
             kmem_alloc(kernel_map, &va, bytes, KMA_NONE, VM_KERN_MEMORY_BSD) != KERN_SUCCESS || !va) goto fail;
@@ -114,6 +145,8 @@ static int wuji_vr_authenticate(void)
         absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed);
         wuji_ufs_hex("vr: scan done window", i);
         wuji_ufs_hex("vr: scan elapsed ms", elapsed / 1000000);
+        wuji_ufs_hex("vr: scan read ms", wuji_vr_ms(wuji_vr_read_abs));
+        wuji_ufs_hex("vr: scan sha256 ms", wuji_vr_ms(wuji_vr_sha_abs));
     }
     wuji_vr[0].authenticated = wuji_vr[1].authenticated = 1;
     wuji_fbcon_mark("vr: both windows authenticated\n");

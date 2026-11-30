@@ -1,11 +1,12 @@
 From: UniXNU-wuji
-Subject: wuji UFS pinned-file root driver, verified root and support files
+Subject: wuji UFS pinned-file root driver, verified root, support files and root binding
 
-The complete offline-stage wuji_ufs installation: the legacy-UTRL polling driver
-(rd=wujiufs0), MOCK extents placeholder, VerifiedRoot adapter/core/crypto, board
-support stubs, conf/files compile registrations and the IOFindBSDRoot hook.
-Generated from the installed xnu work tree; supersedes running patch-wuji-ufs.py
-by hand (the script stays as documentation of the pieces).
+The complete wuji_ufs installation: the legacy-UTRL polling driver (rd=wujiufs0),
+Plan A linear userdata extents, VerifiedRoot adapter/core/crypto, board support,
+conf/files registrations, the IOFindBSDRoot hook, and the bsd_init root
+authentication binding: when the APFS seal check fails, accept the root only if
+it is the read-only wujiufs0 OS window that passed the full signed scan
+(wuji_ufs_root_authorized). Generated from the installed xnu work tree.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 19b4065..978e35e 100644
@@ -67,10 +68,10 @@ index 0000000..ef89d33
 +#endif
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..5df91c0
+index 0000000..006d1d0
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2583 @@
+@@ -0,0 +1,2649 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -343,6 +344,27 @@ index 0000000..5df91c0
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +}
 +
++/* Per-command reset of exactly the descriptor bytes one transfer uses: UTRD
++ * slot 0, the command UPIU, the response UPIU area (RUL = 512) and one PRDT
++ * entry. The full 8 KiB clear (ufs_zero_control) stays for adoption; per
++ * command it was ~2K uncached stores for 64 meaningful bytes. */
++static void
++ufs_zero_descriptors(void)
++{
++	volatile uint32_t *word = (volatile uint32_t *)wuji_ufs.ctrl;
++	size_t i;
++
++	for (i = UTRD_OFF / 4; i < (UTRD_OFF + 32) / 4; i++) {
++		word[i] = 0;
++	}
++	for (i = UCD_OFF / 4; i < (UCD_OFF + 32) / 4; i++) {
++		word[i] = 0;
++	}
++	for (i = (UCD_OFF + RSP_OFF) / 4; i < (UCD_OFF + PRDT_OFF + 16) / 4; i++) {
++		word[i] = 0;
++	}
++}
++
 +static void
 +ufs_zero_control(void)
 +{
@@ -398,7 +420,7 @@ index 0000000..5df91c0
 +		wuji_ufs.diag_cmds--;
 +	}
 +
-+	ufs_zero_control();
++	ufs_zero_descriptors();
 +
 +	ucd[0] = 0x01;                        /* COMMAND UPIU */
 +	ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;  /* W: data out, R: data in */
@@ -433,12 +455,16 @@ index 0000000..5df91c0
 +	ufs_write(UFS_IS, 0xffffffffU);
 +	ufs_write(UFS_UTRLDBR, 1);
 +
-+	for (loops = 0; loops < 20000; loops++) {
++	/* Poll in small quanta: the old 2000-isb quantum added up to one full
++	 * quantum of latency to every 8 KiB command. 2,500,000 x 16 keeps the same
++	 * 40M-isb budget, and each loop also pays a doorbell read, so the timeout
++	 * is never shorter than before. */
++	for (loops = 0; loops < 2500000U; loops++) {
 +		if ((ufs_read(UFS_UTRLDBR) & 1U) == 0) {
 +			done = TRUE;
 +			break;
 +		}
-+		ufs_spin(2000);
++		ufs_spin(16);
 +	}
 +	if (!done) {
 +		wuji_ufs_hex("ufs: timeout db", ufs_read(UFS_UTRLDBR));
@@ -635,6 +661,24 @@ index 0000000..5df91c0
 + * per-block remainder.
 + */
 +#include "wuji_verified_root_runtime.inc"
++
++/*
++ * Root authentication for bsd_init's FSIOC_KERNEL_ROOTAUTH gate. True only for the
++ * published OS window (wujiufs0, minor 0) after both windows passed the full
++ * signed VerifiedRoot scan. That is a sound substitute for APFS seal checking
++ * because every later read of this device is hash-checked against the same
++ * authenticated table in wuji_ufs_strategy (EAUTH on mismatch) and writes are
++ * refused (EROFS): the mounted root can only ever see the signed bytes.
++ */
++int wuji_ufs_root_authorized(dev_t device);
++int
++wuji_ufs_root_authorized(dev_t device)
++{
++	return wuji_ufs.ready && wuji_ufs.bmajor >= 0 &&
++	    device != NODEV && major(device) == wuji_ufs.bmajor && minor(device) == 0 &&
++	    wuji_ufs.win[0].valid && wuji_vr[0].authenticated &&
++	    wuji_vr[0].view.generation == 1;
++}
 +
 +static int
 +ufs_find_apfs_partition(void)
@@ -1946,8 +1990,30 @@ index 0000000..5df91c0
 +		uint64_t fw_list = ((uint64_t)ufs_read(UFS_UTRLBAU) << 32) |
 +		    (uint64_t)ufs_read(UFS_UTRLBA);
 +
++		uint32_t kernel_dma = 0;
++
 +		wuji_ufs_hex("ufs: fw list", fw_list);
-+		if (fw_list != 0 && (fw_list & 0xfffU) == 0 &&
++		/*
++		 * wuji_ufs_dma=1: try the kernel descriptor bank (128 KiB per command, 16x
++		 * fewer commands, cacheable memory) instead of the 8 KiB firmware data area.
++		 * Opt-in because pudding saw a kernel buffer reset the SoC before the SMMU
++		 * stream bypass existed; a failure shows within seconds, before the scan.
++		 */
++		PE_parse_boot_argn("wuji_ufs_dma", &kernel_dma, sizeof(kernel_dma));
++		if (kernel_dma == 1 &&
++		    kmem_alloc_contig(kernel_map, &ctrl_va, CTRL_BYTES, 0x3fff, 0, 0,
++		    KMA_NONE, VM_KERN_MEMORY_BSD) == KERN_SUCCESS) {
++			ctrl_pa = kvtophys(ctrl_va);
++			if (ctrl_pa == 0 || ((ctrl_pa + CTRL_BYTES - 1) >> 32 && !(cap & UFS_CAP_64ADDR))) {
++				wuji_ufs_hex("ufs: kdma bad pa", ctrl_pa);
++				kmem_free(kernel_map, ctrl_va, CTRL_BYTES);
++				ctrl_va = 0;
++				ctrl_pa = 0;
++			} else {
++				wuji_ufs_hex("ufs: kdma pa", ctrl_pa);
++			}
++		}
++		if (ctrl_va == 0 && fw_list != 0 && (fw_list & 0xfffU) == 0 &&
 +		    fw_list != 0xffffffffffffffffULL) {
 +			/*
 +			 * The request list the bootloader handed over is the one
@@ -1987,6 +2053,7 @@ index 0000000..5df91c0
 +	wuji_ufs.bounce = (uint8_t *)bounce_va;
 +
 +	wuji_ufs_hex("ufs: dma pa", (uint64_t)ctrl_pa);
++	wuji_ufs_hex("ufs: dma blk/cmd", wuji_ufs.dma_blocks);
 +
 +	smmu_error = ufs_smmu_bypass();
 +	if (smmu_error != NULL) {
@@ -2268,11 +2335,11 @@ index 0000000..5df91c0
 +	if (error) return error;
 +	error = ufs_find_apfs_partition();
 +	if (error) {
-+		wuji_ufs_hex("root: no apfs partition, err", (uint64_t)(int64_t)error);
++		wuji_ufs_hex("root: no apfs err", (uint64_t)(int64_t)error);
 +		wuji_vr_discard();
 +		return error;
 +	}
-+	wuji_ufs_hex("root: apfs container at byte", wuji_ufs.base_byte);
++	wuji_ufs_hex("root: apfs at byte", wuji_ufs.base_byte);
 +	wuji_ufs.win[0].base_byte = wuji_ufs.base_byte;
 +	wuji_ufs.win[0].blocks = wuji_ufs.blocks;
 +	wuji_ufs.win[0].valid = 1;
@@ -2301,7 +2368,7 @@ index 0000000..5df91c0
 +	    "rwujiufs1");
 +
 +	wuji_ufs.ready = TRUE;
-+	wuji_ufs_hex("root: wujiufs0 published, major", (uint64_t)wuji_ufs.bmajor);
++	wuji_ufs_hex("root: wujiufs0 major", (uint64_t)wuji_ufs.bmajor);
 +	wuji_ufs_hex("ufs: blocks", wuji_ufs.blocks);
 +	wuji_log_start();
 +	wuji_fbcon_mark("MARK-77 log\n");
@@ -3182,10 +3249,10 @@ index 0000000..00204cc
 +#endif
 diff --git a/bsd/dev/wuji_verified_root_runtime.inc b/bsd/dev/wuji_verified_root_runtime.inc
 new file mode 100644
-index 0000000..7b04bf1
+index 0000000..6b20702
 --- /dev/null
 +++ b/bsd/dev/wuji_verified_root_runtime.inc
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,199 @@
 +/* Included only in wuji_ufs.c, after its read-only file-block transport. */
 +extern const struct vr_crypto vr_xnu_crypto;
 +extern int wuji_owner_crypto_ready(void);
@@ -3198,10 +3265,22 @@ index 0000000..7b04bf1
 +    int authenticated;
 +} wuji_vr[2];
 +
++/* Scan accounting (mach absolute time): where the full scan spends its time. */
++static uint64_t wuji_vr_read_abs, wuji_vr_sha_abs, wuji_vr_scan_bytes, wuji_vr_next_report;
++#define WUJI_VR_REPORT_BYTES (1ULL << 30)
++static uint64_t wuji_vr_ms(uint64_t abs)
++{
++    uint64_t ns;
++    absolutetime_to_nanoseconds(abs, &ns);
++    return ns / 1000000;
++}
 +static int wuji_vr_hash(const void *p, size_t n, uint8_t out[32])
 +{
-+    return wuji_owner_crypto_ready() && vr_xnu_crypto.sha256 &&
++    uint64_t t0 = mach_absolute_time();
++    int ok = wuji_owner_crypto_ready() && vr_xnu_crypto.sha256 &&
 +        vr_xnu_crypto.sha256(p, n, out);
++    wuji_vr_sha_abs += mach_absolute_time() - t0;
++    return ok;
 +}
 +static int wuji_vr_rsa(const uint8_t key[VR_KEY_BYTES], const uint8_t digest[32],
 +    const uint8_t signature[VR_SIGNATURE_BYTES])
@@ -3212,10 +3291,20 @@ index 0000000..7b04bf1
 +static const struct vr_crypto wuji_vr_crypto = {wuji_vr_hash, wuji_vr_rsa};
 +static int wuji_vr_read(void *ctx, uint64_t block, uint32_t count, uint8_t *dst)
 +{
++    uint64_t t0;
++    int ok;
 +    (void)ctx;
-+    return count && count <= DATA_BYTES / VR_BLOCK_BYTES &&
-+        block < WUJI_UFS_IMAGE_BLOCKS && count <= WUJI_UFS_IMAGE_BLOCKS - block &&
-+        ufs_read_file_blocks(block, count, dst) == 0;
++    if (!(count && count <= DATA_BYTES / VR_BLOCK_BYTES &&
++        block < WUJI_UFS_IMAGE_BLOCKS && count <= WUJI_UFS_IMAGE_BLOCKS - block)) return 0;
++    t0 = mach_absolute_time();
++    ok = ufs_read_file_blocks(block, count, dst) == 0;
++    wuji_vr_read_abs += mach_absolute_time() - t0;
++    wuji_vr_scan_bytes += (uint64_t)count * VR_BLOCK_BYTES;
++    if (wuji_vr_scan_bytes >= wuji_vr_next_report) {
++        wuji_vr_next_report += WUJI_VR_REPORT_BYTES;
++        wuji_ufs_hex("vr: progress MiB", wuji_vr_scan_bytes >> 20);
++    }
++    return ok;
 +}
 +static int wuji_vr_begin(void *ctx)
 +{
@@ -3224,8 +3313,12 @@ index 0000000..7b04bf1
 +}
 +static int wuji_vr_update(void *ctx, const void *p, size_t n)
 +{
++    uint64_t t0;
 +    if (!wuji_owner_crypto_ready()) return 0;
-+    SHA256_Update((SHA256_CTX *)ctx, p, n); return 1;
++    t0 = mach_absolute_time();
++    SHA256_Update((SHA256_CTX *)ctx, p, n);
++    wuji_vr_sha_abs += mach_absolute_time() - t0;
++    return 1;
 +}
 +static int wuji_vr_end(void *ctx, uint8_t digest[32])
 +{
@@ -3281,6 +3374,11 @@ index 0000000..7b04bf1
 +        struct pv_io io = {&context, wuji_vr_read, wuji_vr_begin, wuji_vr_update, wuji_vr_end};
 +        uint64_t started = mach_absolute_time(), elapsed;
 +        wuji_ufs_hex("vr: scan begin window", i);
++        wuji_vr_read_abs = wuji_vr_sha_abs = 0;
++        if (i == 0) {
++            wuji_vr_scan_bytes = 0;
++            wuji_vr_next_report = WUJI_VR_REPORT_BYTES;
++        }
 +        phase = "allocation";
 +        if (count > (SIZE_MAX - PV_PREFIX_BYTES) / 32 ||
 +            kmem_alloc(kernel_map, &va, bytes, KMA_NONE, VM_KERN_MEMORY_BSD) != KERN_SUCCESS || !va) goto fail;
@@ -3302,6 +3400,8 @@ index 0000000..7b04bf1
 +        absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed);
 +        wuji_ufs_hex("vr: scan done window", i);
 +        wuji_ufs_hex("vr: scan elapsed ms", elapsed / 1000000);
++        wuji_ufs_hex("vr: scan read ms", wuji_vr_ms(wuji_vr_read_abs));
++        wuji_ufs_hex("vr: scan sha256 ms", wuji_vr_ms(wuji_vr_sha_abs));
 +    }
 +    wuji_vr[0].authenticated = wuji_vr[1].authenticated = 1;
 +    wuji_fbcon_mark("vr: both windows authenticated\n");
@@ -3352,6 +3452,47 @@ index 0000000..7b04bf1
 +    bcopy(wuji_vr[w].envelope_sha384, out, 48);
 +    return 1;
 +}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index f394e74..4921435 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1095,6 +1095,36 @@ bsd_init(void)
+ #endif
+ 				native_owner_root_checkpoint(autherr, owner, device);
+ 			}
++#endif
++#if !defined(XNU_OWNER_ROOT_TRUST) || !XNU_OWNER_ROOT_TRUST
++			/*
++			 * WUJI: the root is wujiufs0, whose two windows passed the full signed
++			 * VerifiedRoot scan before the device was published and whose every read
++			 * is hash-checked against that table. Accept it in place of the APFS seal
++			 * only for that exact device, read-only and mounted from rootdev;
++			 * anything else still takes the panic below.
++			 */
++			if (autherr && !owner_authorized) {
++				extern int wuji_ufs_root_authorized(dev_t);
++				mount_t wuji_root_mount = vnode_mount(rootvnode);
++				vnode_t wuji_devvp = wuji_root_mount ? vfs_devvp(wuji_root_mount) : NULLVP;
++				dev_t wuji_device = wuji_devvp != NULLVP ? vnode_specrdev(wuji_devvp) : NODEV;
++				int wuji_ro = wuji_root_mount != NULL && (vfs_flags(wuji_root_mount) & MNT_RDONLY) != 0;
++				int wuji_ok = wuji_ro && wuji_devvp != NULLVP && wuji_device == rootdev &&
++				    wuji_ufs_root_authorized(wuji_device);
++
++				if (wuji_devvp != NULLVP) {
++					vnode_put(wuji_devvp);
++				}
++				printf("wuji: rootauth apple_err=%d ro=%d devvp=%d dev=0x%x rootdev=0x%x\n",
++				    autherr, wuji_ro, wuji_devvp != NULLVP, (unsigned)wuji_device, (unsigned)rootdev);
++				if (wuji_ok) {
++					owner_authorized = 1;
++					printf("wuji: rootauth accepted via VerifiedRoot\n");
++				} else {
++					printf("wuji: rootauth refused\n");
++				}
++			}
+ #endif
+ 			if (autherr && !owner_authorized) {
+ 				panic("rootvp not authenticated after mounting");
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index 67ea6a8..d2e8421 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp

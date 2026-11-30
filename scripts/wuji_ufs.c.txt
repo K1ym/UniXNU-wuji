@@ -270,6 +270,27 @@ ufs_cache_invalidate(const void *start, size_t length)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+/* Per-command reset of exactly the descriptor bytes one transfer uses: UTRD
+ * slot 0, the command UPIU, the response UPIU area (RUL = 512) and one PRDT
+ * entry. The full 8 KiB clear (ufs_zero_control) stays for adoption; per
+ * command it was ~2K uncached stores for 64 meaningful bytes. */
+static void
+ufs_zero_descriptors(void)
+{
+	volatile uint32_t *word = (volatile uint32_t *)wuji_ufs.ctrl;
+	size_t i;
+
+	for (i = UTRD_OFF / 4; i < (UTRD_OFF + 32) / 4; i++) {
+		word[i] = 0;
+	}
+	for (i = UCD_OFF / 4; i < (UCD_OFF + 32) / 4; i++) {
+		word[i] = 0;
+	}
+	for (i = (UCD_OFF + RSP_OFF) / 4; i < (UCD_OFF + PRDT_OFF + 16) / 4; i++) {
+		word[i] = 0;
+	}
+}
+
 static void
 ufs_zero_control(void)
 {
@@ -325,7 +346,7 @@ ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
 		wuji_ufs.diag_cmds--;
 	}
 
-	ufs_zero_control();
+	ufs_zero_descriptors();
 
 	ucd[0] = 0x01;                        /* COMMAND UPIU */
 	ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;  /* W: data out, R: data in */
@@ -360,12 +381,16 @@ ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
 	ufs_write(UFS_IS, 0xffffffffU);
 	ufs_write(UFS_UTRLDBR, 1);
 
-	for (loops = 0; loops < 20000; loops++) {
+	/* Poll in small quanta: the old 2000-isb quantum added up to one full
+	 * quantum of latency to every 8 KiB command. 2,500,000 x 16 keeps the same
+	 * 40M-isb budget, and each loop also pays a doorbell read, so the timeout
+	 * is never shorter than before. */
+	for (loops = 0; loops < 2500000U; loops++) {
 		if ((ufs_read(UFS_UTRLDBR) & 1U) == 0) {
 			done = TRUE;
 			break;
 		}
-		ufs_spin(2000);
+		ufs_spin(16);
 	}
 	if (!done) {
 		wuji_ufs_hex("ufs: timeout db", ufs_read(UFS_UTRLDBR));
@@ -562,6 +587,24 @@ ufs_read_file_blocks(uint64_t file_block, uint32_t blocks, uint8_t *dst)
  * per-block remainder.
  */
 #include "wuji_verified_root_runtime.inc"
+
+/*
+ * Root authentication for bsd_init's FSIOC_KERNEL_ROOTAUTH gate. True only for the
+ * published OS window (wujiufs0, minor 0) after both windows passed the full
+ * signed VerifiedRoot scan. That is a sound substitute for APFS seal checking
+ * because every later read of this device is hash-checked against the same
+ * authenticated table in wuji_ufs_strategy (EAUTH on mismatch) and writes are
+ * refused (EROFS): the mounted root can only ever see the signed bytes.
+ */
+int wuji_ufs_root_authorized(dev_t device);
+int
+wuji_ufs_root_authorized(dev_t device)
+{
+	return wuji_ufs.ready && wuji_ufs.bmajor >= 0 &&
+	    device != NODEV && major(device) == wuji_ufs.bmajor && minor(device) == 0 &&
+	    wuji_ufs.win[0].valid && wuji_vr[0].authenticated &&
+	    wuji_vr[0].view.generation == 1;
+}
 
 static int
 ufs_find_apfs_partition(void)
@@ -1873,8 +1916,30 @@ wuji_ufs_adopt(void)
 		uint64_t fw_list = ((uint64_t)ufs_read(UFS_UTRLBAU) << 32) |
 		    (uint64_t)ufs_read(UFS_UTRLBA);
 
+		uint32_t kernel_dma = 0;
+
 		wuji_ufs_hex("ufs: fw list", fw_list);
-		if (fw_list != 0 && (fw_list & 0xfffU) == 0 &&
+		/*
+		 * wuji_ufs_dma=1: try the kernel descriptor bank (128 KiB per command, 16x
+		 * fewer commands, cacheable memory) instead of the 8 KiB firmware data area.
+		 * Opt-in because pudding saw a kernel buffer reset the SoC before the SMMU
+		 * stream bypass existed; a failure shows within seconds, before the scan.
+		 */
+		PE_parse_boot_argn("wuji_ufs_dma", &kernel_dma, sizeof(kernel_dma));
+		if (kernel_dma == 1 &&
+		    kmem_alloc_contig(kernel_map, &ctrl_va, CTRL_BYTES, 0x3fff, 0, 0,
+		    KMA_NONE, VM_KERN_MEMORY_BSD) == KERN_SUCCESS) {
+			ctrl_pa = kvtophys(ctrl_va);
+			if (ctrl_pa == 0 || ((ctrl_pa + CTRL_BYTES - 1) >> 32 && !(cap & UFS_CAP_64ADDR))) {
+				wuji_ufs_hex("ufs: kdma bad pa", ctrl_pa);
+				kmem_free(kernel_map, ctrl_va, CTRL_BYTES);
+				ctrl_va = 0;
+				ctrl_pa = 0;
+			} else {
+				wuji_ufs_hex("ufs: kdma pa", ctrl_pa);
+			}
+		}
+		if (ctrl_va == 0 && fw_list != 0 && (fw_list & 0xfffU) == 0 &&
 		    fw_list != 0xffffffffffffffffULL) {
 			/*
 			 * The request list the bootloader handed over is the one
@@ -1914,6 +1979,7 @@ wuji_ufs_adopt(void)
 	wuji_ufs.bounce = (uint8_t *)bounce_va;
 
 	wuji_ufs_hex("ufs: dma pa", (uint64_t)ctrl_pa);
+	wuji_ufs_hex("ufs: dma blk/cmd", wuji_ufs.dma_blocks);
 
 	smmu_error = ufs_smmu_bypass();
 	if (smmu_error != NULL) {
@@ -2195,11 +2261,11 @@ wuji_ufs_probe(void)
 	if (error) return error;
 	error = ufs_find_apfs_partition();
 	if (error) {
-		wuji_ufs_hex("root: no apfs partition, err", (uint64_t)(int64_t)error);
+		wuji_ufs_hex("root: no apfs err", (uint64_t)(int64_t)error);
 		wuji_vr_discard();
 		return error;
 	}
-	wuji_ufs_hex("root: apfs container at byte", wuji_ufs.base_byte);
+	wuji_ufs_hex("root: apfs at byte", wuji_ufs.base_byte);
 	wuji_ufs.win[0].base_byte = wuji_ufs.base_byte;
 	wuji_ufs.win[0].blocks = wuji_ufs.blocks;
 	wuji_ufs.win[0].valid = 1;
@@ -2228,7 +2294,7 @@ wuji_ufs_probe(void)
 	    "rwujiufs1");
 
 	wuji_ufs.ready = TRUE;
-	wuji_ufs_hex("root: wujiufs0 published, major", (uint64_t)wuji_ufs.bmajor);
+	wuji_ufs_hex("root: wujiufs0 major", (uint64_t)wuji_ufs.bmajor);
 	wuji_ufs_hex("ufs: blocks", wuji_ufs.blocks);
 	wuji_log_start();
 	wuji_fbcon_mark("MARK-77 log\n");
