@@ -33,7 +33,7 @@
     timer {
         compatible = "arm,armv8-timer";
         interrupts = <1 13 0xff08>, <1 14 0xff08>, <1 11 0xff08>, <1 10 0xff08>;
-        clock-frequency = <19200000>;
+        clock-frequency = <0x124f800>;   // 19.2 MHz, matches the vendor and live FDT
     };
 
     soc {
