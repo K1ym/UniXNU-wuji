@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// SM8850 (canoe) shared resources. Values are copied from the stock TB324ZC vendor DTB
+// "Qualcomm Technologies, Inc. Canoe v2 SoC" (vendor_boot_a DTB index 8, msm-id <0x294 0x20000>,
+// ZUXOS 2.0.10.262). Interrupt specifiers use the vendor 3-cell GICv3 format.
+/ {
+    compatible = "qcom,canoe", "qcom,sm8850";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        // /soc/timer clock-frequency 0x124f800
+        timebase-frequency = <19200000>;
+        // cpu-map: cluster0 = cpu@0..cpu@500 (6 cores, capacity-dmips-mhz 1792),
+        //          cluster1 = cpu@10000, cpu@10100 (2 cores, capacity-dmips-mhz 1894)
+        cpu0: cpu@0 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x0>; enable-method = "psci"; };
+        cpu1: cpu@100 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x100>; enable-method = "psci"; };
+        cpu2: cpu@200 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x200>; enable-method = "psci"; };
+        cpu3: cpu@300 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x300>; enable-method = "psci"; };
+        cpu4: cpu@400 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x400>; enable-method = "psci"; };
+        cpu5: cpu@500 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x500>; enable-method = "psci"; };
+        cpu6: cpu@10000 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x10000>; enable-method = "psci"; };
+        cpu7: cpu@10100 { device_type = "cpu"; compatible = "arm,armv8"; reg = <0 0x10100>; enable-method = "psci"; };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 0xff08>, <1 14 0xff08>, <1 11 0xff08>, <1 10 0xff08>;
+        clock-frequency = <19200000>;
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        gic: interrupt-controller@17000000 {
+            compatible = "arm,gic-v3";
+            unixnu,adt-name = "intc";
+            reg = <0 0x17000000 0 0x10000>, <0 0x17080000 0 0x200000>;
+            #interrupt-cells = <3>;
+            #address-cells = <0>;
+            interrupt-controller;
+            #redistributor-regions = <1>;
+            redistributor-stride = <0 0x40000>;
+            interrupts = <1 9 4>;
+        };
+
+        // Vendor DT: reg <0 0x0f000000 0 0x202000>. Live finding: the register block starts at
+        // 0x0f100000 and reading 0x0f000000 hangs and resets. The size keeps the vendor end
+        // address 0x0f202000 and is not measured.
+        tlmm: pinctrl@f100000 {
+            compatible = "qcom,canoe-tlmm";
+            reg = <0 0x0f100000 0 0x102000>;
+            interrupts = <0 208 4>;
+            gpio-controller;
+            #gpio-cells = <2>;
+            interrupt-controller;
+            #interrupt-cells = <2>;
+            status = "disabled";
+        };
+
+        // Global fault interrupt only; context-bank interrupts are in the vendor DTB.
+        apps_smmu: iommu@15000000 {
+            compatible = "qcom,qsmmu-v500";
+            reg = <0 0x15000000 0 0x100000>;
+            #iommu-cells = <2>;
+            #global-interrupts = <1>;
+            interrupts = <0 65 4>;
+            status = "disabled";
+        };
+
+        ufs: ufshc@1d84000 {
+            compatible = "qcom,ufshc";
+            unixnu,adt-name = "ufshc";
+            reg = <0 0x1d84000 0 0x3000>, <0 0x1d88000 0 0x18000>, <0 0x1da5000 0 0x2000>, <0 0x1da4000 0 0x10>;
+            reg-names = "ufs_mem", "ice", "mcq_sqd", "mcq_vs";
+            interrupts = <0 265 4>;
+            iommus = <&apps_smmu 0x60 0x0>;
+            lanes-per-direction = <2>;
+            dma-coherent;
+            status = "disabled";
+        };
+
+        // The vendor ufsphy_mem node carries no compatible string.
+        ufsphy: phy@1d80000 {
+            unixnu,adt-name = "ufsphy";
+            reg = <0 0x1d80000 0 0x2000>;
+            reg-names = "phy_mem";
+            status = "disabled";
+        };
+
+        gpu: gpu@3d00000 {
+            compatible = "qcom,adreno-gpu-gen8-2-1", "qcom,kgsl-3d0";
+            reg = <0 0x3d00000 0 0x40000>, <0 0x3d50000 0 0x10000>, <0 0x3d61000 0 0x3000>, <0 0x3d9e000 0 0x2000>;
+            reg-names = "kgsl_3d0_reg_memory", "rscc", "cx_dbgc", "cx_misc";
+            interrupts = <0 300 4>, <0 80 4>;
+            interrupt-names = "kgsl_3d0_irq", "cx_host_irq";
+            qcom,chipid = <0x44050a01>;
+            qcom,gpu-model = "Adreno840v2";
+            qcom,ubwc-mode = <6>;
+            status = "disabled";
+        };
+
+        gmu: gmu@3d37000 {
+            compatible = "qcom,gen8-gmu";
+            reg = <0 0x3d37000 0 0x68000>, <0 0x3d40000 0 0x10000>;
+            reg-names = "gmu", "gmu_ao_blk_dec0";
+            interrupts = <0 304 4>, <0 305 4>;
+            interrupt-names = "hfi", "gmu";
+            iommus = <&gpu_smmu 5 0>;
+            status = "disabled";
+        };
+
+        gpu_smmu: iommu@3da0000 {
+            compatible = "qcom,qsmmu-v500", "qcom,adreno-smmu";
+            reg = <0 0x3da0000 0 0x40000>;
+            #iommu-cells = <2>;
+            #global-interrupts = <1>;
+            interrupts = <0 674 4>;
+            status = "disabled";
+        };
+
+        qupv3_4: geniqup@1ac0000 {
+            compatible = "qcom,geni-se-qup";
+            reg = <0 0x1ac0000 0 0x2000>;
+            #address-cells = <2>;
+            #size-cells = <2>;
+            ranges;
+            status = "disabled";
+
+            // QUP SE19
+            spi19: spi@1a80000 {
+                compatible = "qcom,spi-geni";
+                reg = <0 0x1a80000 0 0x4000>;
+                interrupts = <0 856 4>;
+                #address-cells = <1>;
+                #size-cells = <0>;
+                status = "disabled";
+            };
+        };
+
+        spmi_arb: arbiter@c400000 {
+            compatible = "qcom,canoe-spmi-pmic-arb";
+            reg = <0 0x0c400000 0 0x3000>, <0 0x0c900000 0 0x400000>, <0 0x0c4c0000 0 0x400000>, <0 0x0c403000 0 0x8000>;
+            reg-names = "core", "chnls", "obsrvr", "chnl_map";
+            #address-cells = <2>;
+            #size-cells = <2>;
+            ranges;
+            status = "disabled";
+
+            spmi0: spmi@c426000 {
+                reg = <0 0x0c426000 0 0x4000>, <0 0x0c8c0000 0 0x10000>, <0 0x0c42a000 0 0x8000>;
+                reg-names = "cnfg", "intr", "chnl_owner";
+                #address-cells = <2>;
+                #size-cells = <0>;
+                status = "disabled";
+            };
+        };
+
+        // MDSS (qcom,sde-kms, 0x09800000) is intentionally not described: its top block must
+        // not be read before the display clocks are on.
+    };
+};

@@ -1,0 +1,6 @@
+# Local transition SoC layer (same approach as pudding and elden) until a reviewed
+# UniXNU-sm8850-common is published; then replace local with git + a 40-character commit.
+[[source]]
+name = "sm8850"
+kind = "soc"
+local = "soc/sm8850"

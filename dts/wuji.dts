@@ -1,0 +1,114 @@
+/dts-v1/;
+/include/ "sm8850.dtsi"
+
+/ {
+    model = "Lenovo Legion Y700 Wuji (TB324ZC)";
+    compatible = "lenovo,wuji", "qcom,canoe", "qcom,sm8850";
+
+    // 12 GiB DDR (androidboot.hwboardid SM8850P_12+256_01), two banks measured on the live device:
+    //   low  0x0_8000_0000 .. 0x1_0000_0000   2 GiB  (hypervisor, PIL, TZ and display carve-outs)
+    //   high 0x8_8000_0000 .. 0xB_0000_0000  10 GiB
+    // The ADT handoff accepts exactly one contiguous enabled DRAM range
+    // (UniXNU scripts/unixnu/devicetree.py), so the high bank is the XNU range and the
+    // low bank is described but disabled.
+    memory@880000000 {
+        device_type = "memory";
+        reg = <0x8 0x80000000 0x2 0x80000000>;
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x80000000>;
+        status = "disabled";
+    };
+
+    // Values from the stock Canoe v2 DTB /reserved-memory and the xbl_config UEFI memory map.
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        hyp_region: gunyah-hyp@80000000 {
+            reg = <0x0 0x80000000 0x0 0xe00000>;
+            no-map;
+        };
+
+        smem_region: smem@81d00000 {
+            reg = <0x0 0x81d00000 0x0 0x200000>;
+            no-map;
+        };
+
+        qdss_apps_region: qdss-apps@82800000 {
+            reg = <0x0 0x82800000 0x0 0x2000000>;
+        };
+
+        mpss_region: mpss@8aa00000 {
+            reg = <0x0 0x8aa00000 0x0 0xeb00000>;
+            no-map;
+        };
+
+        // zap shader: kgsl zap-shader memory-region
+        gpu_microcode_region: gpu-microcode@9959a000 {
+            reg = <0x0 0x9959a000 0x0 0x2000>;
+            no-map;
+        };
+
+        cdsp_region: cdsp@9b500000 {
+            reg = <0x0 0x9b500000 0x0 0x1900000>;
+            no-map;
+        };
+
+        adspslpi_region: adspslpi@a1400000 {
+            reg = <0x0 0xa1400000 0x0 0x4600000>;
+            no-map;
+        };
+
+        // UEFI memory map Display_Demura
+        demura_region: display-demura@a7d00000 {
+            reg = <0x0 0xa7d00000 0x0 0x2c80000>;
+            no-map;
+        };
+
+        tz_merged_region: tz-merged@d8000000 {
+            reg = <0x0 0xd8000000 0x0 0x800000>;
+            no-map;
+        };
+
+        oem_vm_region: oem-vm@f7c00000 {
+            reg = <0x0 0xf7c00000 0x0 0x4c00000>;
+        };
+
+        // UEFI memory map Display_Reserved; bootimg.dtb_node points the firmware here.
+        splash_region: splash@fc800000 {
+            label = "cont_splash_region";
+            reg = <0x0 0xfc800000 0x0 0x2b00000>;
+            no-map;
+        };
+
+        // 96 MiB at the start of the high bank; Linux excludes it from MemTotal.
+        lcp_dare_region: lcp-dare@880000000 {
+            reg = <0x8 0x80000000 0x0 0x6000000>;
+        };
+    };
+};
+
+// All 8 cores (vendor DTB cpu-map: 6 + 2, PSCI over SMC).
+&cpu0 { status = "okay"; };
+&cpu1 { status = "okay"; };
+&cpu2 { status = "okay"; };
+&cpu3 { status = "okay"; };
+&cpu4 { status = "okay"; };
+&cpu5 { status = "okay"; };
+&cpu6 { status = "okay"; };
+&cpu7 { status = "okay"; };
+
+// --- Pending stages (enable when a selected component consumes them) ---
+// Storage: &ufs / &ufsphy / &apps_smmu; UFS stream ID 0x60 on apps_smmu.
+// Display: RM693A0 Tianma AMOLED (msm_drm.dsi_display0=qcom,mdss_dsi_wuji_rm693a0_tianma_dvt2_cmd),
+//   1600x2560 portrait, 360 dpi, command mode, DSC 1.1 10 bpc / 8 bpp (slice 800x256),
+//   165/144/120/60/30 Hz, DCS backlight 0..0xfff, reset pmh0110 GPIO10, TE TLMM GPIO86.
+//   NT36523 in the stock DTBO is a placeholder and is ignored.
+// Touch: Goodix GT9976N (+ gt9976n_stylus_input) on &spi19 (QUP SE19, 0x1a80000), 30 MHz, mode 0,
+//   reset TLMM GPIO7, IRQ TLMM GPIO158 (falling), range 16000 x 25600, iovdd L4B.
+// Keys: vol+ TLMM GPIO101 active-low; power / vol- on PMK8850 PON (pon_hlos@1300) via &spmi0.
+// GPU: Adreno840v2, chipid 0x44050a01, UBWC 6, firmware gen80200_* (proprietary-files.txt).

@@ -1,0 +1,9 @@
+# Required firmware inputs: relative path | source | SHA-256 | consumer
+# Source image: TB324ZC ZUXOS 2.0.10.262 (fingerprint Lenovo/TB324ZC/TB324ZC:16/BQ2A.250831.001/
+# ZUXOS_2.0.10.262_260919_PRC:user/release-keys), super.img dynamic partition vendor_a, read-only extraction.
+# Live device kgsl uses the gen80200 set (Adreno840v2, chipid 0x44050a01).
+# Local copies live in the Git-ignored .cache/firmware/wuji-gpu/; no firmware is committed.
+vendor/firmware/gen80200_gmu.bin | ZUXOS 2.0.10.262 vendor_a:/firmware/gen80200_gmu.bin (114231 B) | 259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c | GPU GMU (planned Adreno840 driver)
+vendor/firmware/gen80200_sqe.fw | ZUXOS 2.0.10.262 vendor_a:/firmware/gen80200_sqe.fw (121172 B) | 1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d | GPU SQE microcode (planned Adreno840 driver)
+vendor/firmware/gen80200_zap.mbn | ZUXOS 2.0.10.262 vendor_a:/firmware/gen80200_zap.mbn (12288 B) | 218140bf234184d45a03558793c863b5d66dde7a6c20d0d0d3c067d8ab8e425b | GPU zap shader, loaded into gpu_microcode_region 0x9959a000
+vendor/firmware/gen80200_aqe.fw | ZUXOS 2.0.10.262 vendor_a:/firmware/gen80200_aqe.fw (25880 B) | ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68 | GPU AQE microcode (planned Adreno840 driver)

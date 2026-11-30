@@ -1,0 +1,13 @@
+schema_version = 2
+
+[soc]
+name = "sm8850"
+description = "Qualcomm SM8850 (canoe), local transition layer carried in UniXNU-wuji"
+# Hardware values come from the stock TB324ZC vendor DTB, not from a public source tree:
+# vendor_boot_a.img DTB index 8 "Qualcomm Technologies, Inc. Canoe v2 SoC", msm-id <0x294 0x20000>,
+# firmware ZUXOS 2.0.10.262 (the live device selects dtb_idx 8).
+source_repository = "https://github.com/UniXNU/UniXNU"
+source_revision = "47657585ad2b357de7d544e7bd94057d0cef6c13"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform"]
