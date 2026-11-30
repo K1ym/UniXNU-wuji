@@ -22,3 +22,18 @@ not be read before clocks (hazard noted in AGENTS.md); PE_current_console handof
 M1 firmware GOP (SimpleFbDxe).
 
 # M3.2 SM8850 UFS plan (analysis, see report)
+
+## M3.1 progress update (same day)
+- Candidate mechanism cracked: the full-prelink kernel.json IS the emit plan (extents, original_executable_sha256).
+  Wired as build/xnu-prelink/native-owner-mobile-graphics-candidate.macho + .json.
+- audit-mobile-graphics-legacy.py passes: "PASS: original Legacy has 358 slots with nine abstract leaves"
+  after seeding the device-independent runtime checkpoint constant (documented in this file).
+- build-gop-legacy-display.py (with xcrun ar rcs -> xcrun libtool -static fix applied in scripts/) now generates
+  OriginalLegacyFramebufferABI.h (358-slot class) and compiles NativeLegacyDisplay.
+- REMAINING compile blockers (12 errors, two classes):
+  1. 'missing field kt_zshared initializer' [-Werror,-Wmissing-designated-field-initializers] from
+     _KALLOC_TYPE_DEFINE in the xnu-10063 kalloc headers: the driver replay drops -W flags from the xnu
+     compile record and the appended list lacks -Wno-missing-designated-field-initializers.
+  2. 'use of undeclared identifier queuedAfter' in NativeLegacyDisplay.cpp:607 - the generated ABI header does
+     not provide queue helpers; revision skew between sheng's build-gop script and the pinned GopFramebuffer
+     component (96c18349) needs alignment (porting task).
