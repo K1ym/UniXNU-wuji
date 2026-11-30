@@ -1,0 +1,21 @@
+unixnu: on Linux the kernel step uses the toolchain of scripts/linux/setup-toolchain.py; --skip-setup and seed-data-grow need macOS hdiutil
+== userdata payload
+== ipsw: remote https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
+== ipsw: extracting OS (044-76040-038.dmg, 4918 MiB)
+== ipsw: OS - up to 64 parallel ranges - 8 MiB per range
+== ipsw: OS - 12.7% - 624.0/4918.5 MiB - 58.5 MiB/s - elapsed 10s - ETA 73s
+== ipsw: OS - 36.1% - 1776.0/4918.5 MiB - 83.4 MiB/s - elapsed 21s - ETA 37s
+== ipsw: OS - 59.5% - 2928.0/4918.5 MiB - 92.6 MiB/s - elapsed 31s - ETA 21s
+== ipsw: OS - 85.7% - 4216.0/4918.5 MiB - 96.2 MiB/s - elapsed 43s - ETA 7s
+== ipsw: OS - 100.0% - 4918.5/4918.5 MiB - 104.5 MiB/s - elapsed 47s - ETA 0s
+== ipsw: extracting Cryptex1,SystemOS (044-76034-038.dmg, 3150 MiB)
+== ipsw: Cryptex1,SystemOS - up to 64 parallel ranges - 8 MiB per range
+== ipsw: Cryptex1,SystemOS - 29.2% - 920.0/3150.0 MiB - 91.7 MiB/s - elapsed 10s - ETA 24s
+== ipsw: Cryptex1,SystemOS - 100.0% - 3150.0/3150.0 MiB - 157.9 MiB/s - elapsed 19s - ETA 0s
+== userdata: image 9382658048 bytes (8.74 GiB) in a partition of 228265373696 bytes
+== userdata: OS from 044-76040-038.dmg
+== userdata: SystemOS from 044-76034-038.dmg
+== userdata: OS 6077580800 bytes at 0x100000 sha256 e5634d04a8ac35f024845f583394e0a35deb26a04cb0c00286a8674e25a9a4f2
+== userdata: SystemOS 3303014400 bytes at 0x16a600000 sha256 b4908cde41d23e6bc05e6af51a2c9eeb00cf0f863a6a18b1600c96a3fd70414f
+== userdata: /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/userdata/userdata-root.img
+== flash it yourself with: fastboot flash userdata /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/userdata/userdata-root.img
