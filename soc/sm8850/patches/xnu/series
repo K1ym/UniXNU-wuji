@@ -1,1 +1,7 @@
-# SM8850 patch paths, one per line in application order. None yet.
+# SM8850 (canoe) XNU patches in application order.
+# native-smp-secondary: secondary CPU boot entry on non-Apple platforms (same generation as sm8550).
+arch:../../../patches/xnu/native-smp-secondary.patch
+# sheng-platform-power: context-only inclusion. The patch is compile-gated by XNU_SHENG_PMGR
+# (unset), but the os-series zzz-boot-progress.patch hunk for bsd_init.c is written against a
+# tree that carries it. Without it the series cannot apply.
+arch:../../../patches/xnu/sheng-platform-power.patch
