@@ -70,15 +70,15 @@ paths = ["soc/sm8850/dts/**", "board.toml"]
 inputs = ["ufshc@1d84000 (qcom,ufshc): ufs_mem 0x1D84000, ice 0x1D88000, mcq 0x1DA5000 and 0x1DA4000, SPI 265, 2 lanes, apps_smmu SID 0x60; PHY 0x1D80000.", "userdata: LUN 0, /dev/block/sda14, 4096-byte LBAs, first 5661992, last 61390842."]
 configuration = ["board.toml [userdata] first_lba 5661992 last_lba 61390842 lba_bytes 4096; &ufs and &ufsphy stay disabled."]
 procedure = ["Select a UFS root strategy (pudding BSD pinned-file driver or ShengUfs) after the toolchain is installed."]
-findings = ["The userdata GPT entry is the 14th entry of LUN 0, matching the live sda14 node."]
+findings = ["The userdata GPT entry is the 14th entry of LUN 0, matching the live sda14 node.", "wuji_ufs offline stage complete 2026-11-30: 2573-line driver ported from pudding (legacy UTRL polling takeover, no MCQ init), strict GPT CRC/GUID/bounds validation of userdata 5661992..61390842, extents MOCK_EXTENTS placeholder, kernel compile+link+full prelink pass with 19 wuji_ufs symbols incl. wuji_ufs_rootdev; kernel.macho 51,122,176 B sha256 e58608f8bb148cd83b03e6381d9421433c24e138e50f883497737951de24d29d."]
 completion = ["The root volume mounts from userdata and persistent Data survives a reboot."]
 limits = ["No UFS driver is selected; VerifiedRoot is included but its inputs (volume UUID, extents) are not configured."]
-next_action = ["Evaluate ShengUfs and the pudding pinned-file approach against SM8850 UFS."]
+next_action = ["Evaluate ShengUfs and the pudding pinned-file approach against SM8850 UFS.", "On device: pin iosroot.img with F2FS_IOC_SET_PIN_FILE, export FIEMAP extents into scripts/wuji_ufs_extents.h replacing MOCK_EXTENTS, implement the owner/APFS-synth weak stubs for real, wire VerifiedRoot policies."]
 evidence = []
 
 [[area]]
 id = "display"
-status = "planned"
+status = "host-verified"
 components = []
 paths = ["dts/**"]
 inputs = ["Live cmdline msm_drm.dsi_display0=qcom,mdss_dsi_wuji_rm693a0_tianma_dvt2_cmd: RM693A0 Tianma AMOLED, 1600x2560 portrait, 360 dpi, command mode, DSC 1.1 10 bpc / 8 bpp, slice 800x256.", "Refresh 165/144/120/60/30 Hz, DCS backlight 0..0xfff, reset pmh0110 GPIO10, TE TLMM GPIO86, ESD reg 0x0A expects 0x9C/0xDC."]

@@ -21,13 +21,14 @@ SOURCES = [
     ("scripts/wuji_verified_root.h", "bsd/dev/wuji_verified_root.h"),
     ("scripts/wuji_verified_root_data.h", "bsd/dev/wuji_verified_root_data.h"),
     ("scripts/wuji_verified_root_runtime.inc", "bsd/dev/wuji_verified_root_runtime.inc"),
+    ("scripts/wuji_ufs_support.c", "bsd/dev/wuji_ufs_support.c"),
 ]
 ORIGINALS = [
-    ("include/verified_root.h", "bsd/dev/verified_root.h", "1d88a25956f3221cfa509ee51fe38d89b772b843cd3386e56245b93251a723db"),
-    ("src/verified_root.c", "bsd/dev/wuji_verified_root_core.c", "d3a07258f96664c24764e429a860a47998b28475b945c1ba2ec78f832606c149"),
+    ("include/verified_root.h", "bsd/dev/verified_root.h", "f2adaf66667c291123b850564a778db1618f96cd8d5b3c0122ac7d9c3882da9b"),
+    ("src/verified_root.c", "bsd/dev/wuji_verified_root_core.c", "9f61a30277c28eec8d11b4ac088275389917894349bb18e2cf09f697eec1e1e3"),
     ("adapters/xnu_crypto.c", "bsd/dev/wuji_verified_root_crypto.c", "af24f73b42dbbd3d99d346fda62596bd2f6e525d7185d435a712b2b8a66d21b7"),
 ]
-COMPILE_SOURCES = ["bsd/dev/wuji_ufs.c", "bsd/dev/wuji_verified_root_core.c",
+COMPILE_SOURCES = ["bsd/dev/wuji_ufs.c", "bsd/dev/wuji_ufs_support.c", "bsd/dev/wuji_verified_root_core.c",
                    "bsd/dev/wuji_verified_root_crypto.c"]
 
 HOOK = """
