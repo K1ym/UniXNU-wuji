@@ -68,6 +68,9 @@ lba_bytes = 4096
 # dtb = "build/wuji/wuji.dtb"
 dtb_node = [{ path = "/reserved-memory/splash_region", props = [{ name = "label", type = "s", value = "cont_splash_region" }, { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] }] }]
 
+[bootimg.image]
+kernel_compression = "none"
+
 [payload]
 volume = "WUJI"
 size_mib = 64
@@ -81,6 +84,7 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "wuji_defconfig"
+"macos-27.3-26C5035r" = "wuji_macos_defconfig"
 
 [payload.adt]
 chip_id = "207"
@@ -102,3 +106,44 @@ button-names = ["hold", "voldown", "volup"]
 
 [adt.buttons.u32]
 home-button-type = 2
+
+
+# ---- macOS dual profile (docs/porting/macos). The iPadOS values above never read these tables. ----
+
+[os_overrides."macos-27.3-26C5035r"]
+# Keys that only belong to the iPadOS setup: nothing in the base board is iPadOS-only besides the
+# payload kernel arguments, and arrays replace anyway. kernel.prelink.roots intentionally left to
+# the macOS profile (its long startup closure incl. the USB stacks).
+remove = []
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "wuji_macos_defconfig"
+# xnu-12377: no soc fragment (the sm8850 fragment only documents the disabled Adreno switch) and no
+# soc patch series: the xnu series entries point at xnu-10063 files. The xnu-12377 context patches
+# (native-smp-secondary, sheng-platform-power) live in the device layer instead.
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:SoftwareAES",
+  "component:AppleKeyStoreState",
+]
+
+[os_overrides."macos-27.3-26C5035r".payload]
+# The macOS kernel collection is about 137 MiB prelinked, so the FAT is large and compressed for
+# the boot image (ramdisk_compression uefi-chunks below).
+size_mib = 192
+kernel_args = ["vc-text=1", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "timebase-hz=24000000", "timebase-user=1"]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# T6050, the chip of Mac17,11.
+chip_id = "6050"
+
+[os_overrides."macos-27.3-26C5035r".bootimg.image]
+ramdisk_compression = "uefi-chunks"
+# 192 MiB of mostly-free FAT compresses far below the 96 MiB boot_a limit; cap the stream anyway.
+ramdisk_max_bytes = 100000000

@@ -1,0 +1,15 @@
+# Kernel configuration for macos-27.3-26C5035r (arm64e, xnu-12377): CONFIG_XNU_<NAME> becomes
+# XNU_<NAME> for the kernel build script. Minimal set for the first compile; chained fixups are
+# the arm64e standard (as in sheng_macos_defconfig).
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+# Storage/GPU stages pending.
+# CONFIG_XNU_NATIVE_UFS is not set
+# CONFIG_XNU_NATIVE_ADRENO is not set
+# The macOS owner-open patches reference the owner-root globals even without the storage stack;
+# device patch 0003 supplies them as inert globals while AUDIT/TRUST stay off for the minimal build.

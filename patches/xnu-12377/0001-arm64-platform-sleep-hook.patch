@@ -1,0 +1,32 @@
+From: UniXNU-wuji
+Subject: arm64 platform sleep hook for ArmCpu (xnu-12377)
+
+Same role as patches/xnu/0001-arm64-platform-sleep-hook.patch, adapted to the
+xnu-12377 cpu.c (identical context, shifted line numbers).
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1017,6 +1017,13 @@ cpu_cluster_id(void)
+ 	return getCpuDatap()->cpu_cluster_id;
+ }
+ 
++/* UniXNU board hook (drivers/ArmCpu platform-sleep): called at the head of
++ * ml_arm_sleep when ArmCpu assigns it (boot-arg platform-sleep=1 plus a
++ * registered wake-source board). NULL in every other configuration, and the
++ * stock sleep path below runs unchanged.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ __attribute__((noreturn))
+ void
+ ml_arm_sleep(void)
+@@ -1024,6 +1031,10 @@ ml_arm_sleep(void)
+ {
+ 	cpu_data_t              *cpu_data_ptr = getCpuDatap();
+ 
++	if (arm64_platform_sleep_hook != NULL) {
++		arm64_platform_sleep_hook(cpu_data_ptr == &BootCpuData);
++	}
++
+ 	if (cpu_data_ptr == &BootCpuData) {
+ 		cpu_data_t      *target_cdp;
+ 		int             cpu;

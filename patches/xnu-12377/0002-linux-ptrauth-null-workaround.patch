@@ -1,0 +1,35 @@
+From: UniXNU-wuji
+Subject: LINUX-ONLY WORKAROUND: drop the fourth __ptrauth argument
+
+EXPERIMENTAL, SEMANTIC-DIVERGENT, Linux-build only. xnu-12377 signs some kernel
+pointers with __ptrauth(key, 1, discriminator, "authenticates-null-values"). The
+fourth argument is an Apple downstream clang feature (Xcode 26); the pinned Linux
+clang (llvm 24.0.0git 58c46bae) rejects it: "'__ptrauth' qualifier must take
+between 1 and 3 arguments". With this patch the affected pointers are signed
+without null authentication (upstream default): null passes through unsigned.
+That is a deliberate semantic divergence on the validation path only; a kernel
+built this way can misbehave in paths that rely on authenticated nulls and must
+never be treated as a reference build. Remove when a clang with the fourth
+argument is available (or build on macOS with Xcode 26).
+--- a/libkern/os/base.h
++++ b/libkern/os/base.h
+@@ -355,7 +355,7 @@
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+ #define OS_PTRAUTH_SIGNED_PTR(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type))
+-#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type), "authenticates-null-values")
++#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type)) /* UNIXNU-LINUX-WA: no null-auth arg */
+ #define OS_PTRAUTH_DISCRIMINATOR(str) ptrauth_string_discriminator(str)
+ #define __ptrauth_only
+ #else //  __has_feature(ptrauth_calls)
+--- a/iokit/IOKit/IOCircularDataQueueImplementation.h
++++ b/iokit/IOKit/IOCircularDataQueueImplementation.h
+@@ -306,7 +306,7 @@
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+ #define OS_PTRAUTH_SIGNED_PTR(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type))
+-#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type), "authenticates-null-values")
++#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type)) /* UNIXNU-LINUX-WA: no null-auth arg */
+ #define OS_PTRAUTH_DISCRIMINATOR(str) ptrauth_string_discriminator(str)
+ #define __ptrauth_only
+ #else //  __has_feature(ptrauth_calls)

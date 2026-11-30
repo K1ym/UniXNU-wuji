@@ -1,0 +1,146 @@
+schema_version = 2
+
+[board]
+name = "wuji"
+soc = "SM8850"
+soc_source = "sm8850"
+os_profile = "ipados-17.7.11-21H461"
+# Live device (remote ADB, 2026-11-30): ro.product.device=TB324ZC, ro.product.board=wuji_prc_consumer_5G,
+# ro.board.platform=canoe, soc_id 660 (0x294) rev 2.0, androidboot.hwboardid=SM8850P_12+256_01,
+# dtb_idx 8 + dtbo_idx 35, slot _a, bootloader locked. Firmware ZUXOS 2.0.10.262 (Android 16).
+description = "Lenovo Legion Y700 Wuji (TB324ZC, qcom,canoe, SM8850, 12 GiB)"
+kit = "wuji"
+
+[components]
+# M0 core path. Every ID is registered in UniXNU components.toml.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot"]
+
+[kernel]
+defconfig = "wuji_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+# Arrays replace the inherited list: the arch archives are repeated in full, then the
+# kernel-stage components this board adds (AppleKeyStoreState). VerifiedRoot and
+# GopFramebuffer are embedded, XnuPrelink is a prelink tool, DarwinBoot is firmware.
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  "component:AppleKeyStoreState",
+]
+
+[device_tree]
+source = "device:dts/wuji.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# Mu-Silicium checkout ../uefi-wuji (Project-Silicium/Mu-Silicium 30cadfb4) with Platforms/Lenovo/wujiPkg,
+# based on OnePlus infinitiPkg (SM8850 Kaanapali). Stock UEFI modules live in the local, untracked
+# Binaries/wuji (extracted read-only from uefi_a.img); see Binaries/wuji/PATCHES.json.
+config = "wuji"
+dsc = "Platforms/Lenovo/wujiPkg/wuji.dsc"
+fd = "Build/wujiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+packages = ["{uefi}", "{uefi}/Platforms/Lenovo", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/Lenovo", "{uefi}/Silicium-ACPI/Silicon/Qualcomm"]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "0"
+DEVICE_MODEL = "wuji"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "wuji-m1"
+
+[userdata]
+# GPT of LUN 0 (gpt_main0.bin of the 2026-10-29 EDL readback; live: /dev/block/sda14, 14th entry).
+# 4096-byte LBAs: 55,728,851 blocks = 228,265,373,696 B (212.59 GiB).
+first_lba = 5661992
+last_lba = 61390842
+lba_bytes = 4096
+
+[bootimg]
+# Stock boot_a / vendor_boot_a are 96 MiB Android boot image v4 (page 4096, GKI: boot ramdisk 0).
+# The firmware DTB for the boot image is produced in M1.
+# dtb = "build/wuji/wuji.dtb"
+dtb_node = [{ path = "/reserved-memory/splash_region", props = [{ name = "label", type = "s", value = "cont_splash_region" }, { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] }] }]
+
+[payload]
+volume = "WUJI"
+size_mib = 64
+loader = "firmware"
+title = "UniXNU"
+tools = true
+kernel_args = ["-v", "serial=3"]
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-17.7.11-21H461" = "wuji_defconfig"
+"macos-27.3-26C5035r" = "wuji_macos_defconfig"
+
+[payload.adt]
+chip_id = "207"
+owned_memory_size = "0x100000000"
+unique_chip_id = "required"
+
+[adt.product.string]
+model = "lenovo,wuji"
+artwork-display-gamut = "sRGB"
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+# vol+ = TLMM GPIO 101 (dtbo_a_35 gpio_keys, live-confirmed); power and vol- = PMK8850 PON
+# (pon_hlos@1300, pwrkey KEY_POWER, resin KEY_VOLUMEDOWN).
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+
+# ---- macOS dual profile (docs/porting/macos). The iPadOS values above never read these tables. ----
+
+[os_overrides."macos-27.3-26C5035r"]
+# Keys that only belong to the iPadOS setup: nothing in the base board is iPadOS-only besides the
+# payload kernel arguments, and arrays replace anyway. kernel.prelink.roots intentionally left to
+# the macOS profile (its long startup closure incl. the USB stacks).
+remove = []
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "wuji_macos_defconfig"
+# xnu-12377: no soc fragment (the sm8850 fragment only documents the disabled Adreno switch) and no
+# soc patch series: the xnu series entries point at xnu-10063 files. The xnu-12377 context patches
+# (native-smp-secondary, sheng-platform-power) live in the device layer instead.
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:SoftwareAES",
+  "component:AppleKeyStoreState",
+]
+
+[os_overrides."macos-27.3-26C5035r".payload]
+# The macOS kernel collection is about 137 MiB prelinked, so the FAT is large and compressed for
+# the boot image (ramdisk_compression uefi-chunks below).
+size_mib = 192
+kernel_args = ["vc-text=1", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "timebase-hz=24000000", "timebase-user=1"]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# T6050, the chip of Mac17,11.
+chip_id = "6050"
+
+[os_overrides."macos-27.3-26C5035r".bootimg.image]
+ramdisk_compression = "uefi-chunks"
+# 192 MiB of mostly-free FAT compresses far below the 96 MiB boot_a limit; cap the stream anyway.
+ramdisk_max_bytes = 100000000

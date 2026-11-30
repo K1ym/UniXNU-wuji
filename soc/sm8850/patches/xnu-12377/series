@@ -1,0 +1,6 @@
+# SM8850 (canoe) XNU 12377 SoC patches in application order, mirroring UniXNU-sm8550-common.
+# native-smp-secondary boots secondary CPUs on non-Apple platforms; sheng-platform-power is the
+# compile-gated context the os-series zzz-boot-progress.patch needs at bsd_init.c. Both are the
+# sm8550-common xnu-12377 variants.
+native-smp-secondary.patch
+sheng-platform-power.patch
