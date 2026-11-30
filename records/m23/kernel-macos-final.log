@@ -1,0 +1,186 @@
+unixnu: on Linux the kernel step uses the toolchain of scripts/linux/setup-toolchain.py; --skip-setup and seed-data-grow need macOS hdiutil
+== submodules /home/lev/unixnu-work/UniXNU
+== tree /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree
+== kernel preflight: 8 selected components - archive inputs present
+== kernel: XNU
+== kernel: prepare XNU ac9718fb1af6
++ git clone --quiet --shared --no-checkout /home/lev/unixnu-work/UniXNU/out/feeds/xnu-3199e8bc /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/.cache/xnu-work
+== kernel: patch bcm2837-machine-config.patch
+== kernel: patch local-availability.patch
+== kernel: patch cxx-flag-dependencies.patch
+== kernel: patch external-archive-dependencies.patch
+== kernel: patch public-entitlements-header.patch
+== kernel: patch apple-only-cpu-tunables.patch
+== kernel: patch non-apple-cache-monitor.patch
+== kernel: patch native-4k-bootstrap-capacity.patch
+== kernel: patch native-dt-panic-region.patch
+== kernel: patch armvirt-platform-personality.patch
+== kernel: patch native-aes-personality.patch
+== kernel: patch null-root-media.patch
+== kernel: patch zzx-pmap-sync-64bit-pa.patch
+== kernel: patch native-quiet-managed-page-report.patch
+== kernel: patch native-priv-work-interval.patch
+== kernel: patch native-work-interval-instance.patch
+== kernel: patch native-work-interval-soft-fail.patch
+== kernel: patch kernel-sdk-root.patch
+== kernel: patch source-machine-layer.patch
+== kernel: patch native-pac-keys.patch
+== kernel: patch native-pac-arm64-user-jop.patch
+== kernel: patch native-at-par-sync.patch
+== kernel: patch public-entitlements-v2-header.patch
+== kernel: patch no-apple-cpu-counters.patch
+== kernel: patch apple-only-core-type.patch
+== kernel: patch public-pmap-sart.patch
+== kernel: patch public-pmap-without-monitor.patch
+== kernel: patch optional-kernel-support-archive.patch
+== kernel: patch public-missing-definitions.patch
+== kernel: patch source-corecrypto14-bootstrap.patch
+== kernel: patch source-pthread-bootstrap.patch
+== kernel: patch native-arm-pan.patch
+== kernel: patch mockfs-intermediate-lookup.patch
+== kernel: patch mockfs-memory-device-width.patch
+== kernel: patch mockfs-statfs.patch
+== kernel: patch mockfs-test-file.patch
+== kernel: patch mockfs-typed-allocation.patch
+== kernel: patch native-lookup-trace.patch
+== kernel: patch native-union-getattrlistbulk.patch
+== kernel: patch native-union-lower-directory.patch
+== kernel: patch native-union-statfs-fsid.patch
+== kernel: patch native-work-interval-trace.patch
+== kernel: patch offline-component-load-probes.patch
+== kernel: patch offline-legacy-start.patch
+== kernel: patch offline-native-gpu-broker.patch
+== kernel: patch offline-owner-boot-manifest.patch
+== kernel: patch offline-owner-cache-carrier.patch
+== kernel: patch offline-owner-root-binding-audit.patch
+== kernel: patch offline-owner-root-crypto-probe.patch
+== kernel: patch offline-owner-z-air-init.patch
+== kernel: patch zzw-native-adreno-sandbox-grant.patch
+== kernel: patch zzwb-native-sandbox-grant-set-properties.patch
+== kernel: patch zzyc-owner-skip-launch-constraints.patch
+== kernel: patch native-4k-user-abi.patch
+== kernel: patch native-4k-signature-hash-cache.patch
+== kernel: patch native-4k-shared-region-slide.patch
+== kernel: patch native-text-fixup.patch
+== kernel: patch non-apple-iommu-bootstrap.patch
+== kernel: patch offline-owner-systemos-mount.patch
+== kernel: patch zzy-native-gpu-addon-mount.patch
+== kernel: patch zzy-staged-system-apps.patch
+== kernel: patch zzyb-native-cryptex-os-view.patch
+== kernel: patch arm64e-threaded-starts.patch
+== kernel: patch native-security-init.patch
+== kernel: patch trustcache-runtime-layout.patch
+== kernel: patch fileset-unmapped-call.patch
+== kernel: patch native-4k-block-split.patch
+== kernel: patch native-modload-lock-order.patch
+== kernel: patch native-union-readdir-eof.patch
+== kernel: patch native-smp-secondary.patch
+== kernel: patch sheng-platform-power.patch
+== kernel: patch zzz-boot-progress.patch
+== kernel: patch darwin26-syscalls.patch
+== kernel: patch darwin26-kpi.patch
+== kernel: patch darwin26-shared-region.patch
+== kernel: patch macos-machine-config.patch
+== kernel: patch macos-disable-ios-cs-enforcement.patch
+== kernel: patch macos-target-kernel.patch
+== kernel: patch macos-darwin26-kpi.patch
+== kernel: patch macos-owner-data-firmlinks.patch
+== kernel: patch macos-shared-region-size.patch
+== kernel: patch macos-verbose-text-console.patch
+== kernel: patch macos-user-address-space.patch
+== kernel: patch macos-union-one-volume.patch
+== kernel: patch macos-union-shutdown.patch
+== kernel: patch macos-kqworkloop-limits.patch
+== kernel: patch macos-exec-log.patch
+== kernel: patch macos-apfs-boot-shim.patch
+== kernel: patch macos-read-only-system-volume.patch
+== kernel: patch macos-rw-held-report.patch
+== kernel: patch macos-end-rename-swap.patch
+== kernel: patch macos-service-port-derive-check.patch
+== kernel: patch macos-gpu-bundles.patch
+== kernel: patch macos-owner-root-authenticated-open.patch
+== kernel: patch macos-hardware-volume.patch
+== kernel: patch macos-droidvm-k27-parity.patch
+== kernel: patch macos-app-cryptex.patch
+== kernel: patch macos-vm-volume.patch
+== kernel: patch macos-addon-sbin.patch
+== kernel: patch window-memory-excluded-ranges.patch
+== kernel: patch xnuconfig-macos-memorystatus-policy.patch
+== kernel: patch xnuconfig-work-interval-counters.patch
+== kernel: patch xnuconfig-timebase-trap-count.patch
+== kernel: patch vfs-union-readdir-report.patch
+== kernel: patch vfs-union-below-walk.patch
+== kernel: patch vmwait-vnode-pager-peek-name.patch
+== kernel: patch kperf-timebase-scale-no-division.patch
+== kernel: patch kperf-static-if-builtin-args.patch
+== kernel: patch cshash-native4k-stats.patch
+== kernel: patch payload-boot-memory-report.patch
+== kernel: patch payload-addon-release.patch
+== kernel: patch cshash-native4k-parallel.patch
+== kernel: patch gpubundle-system-extensions-view.patch
+== kernel: patch timebase-user-scaled-read.patch
+== kernel: patch cshash-native4k-lazy.patch
+== kernel: patch gpucache-system-shader-cache-view.patch
+== kernel: patch payload-radix-root-at-startup.patch
+== kernel: patch cssha-digest-time.patch
+== kernel: patch gpupool-device-pager-close.patch
+== kernel: patch memwired-kc-segment-release.patch
+== kernel: patch memwired-booter-size-accounting.patch
+== kernel: patch memwired-cs-lazy-page-chunks.patch
+== kernel: patch platform-error-name-address.patch
+== kernel: patch window-outside-memory-adoption.patch
+== kernel: patch contig-search-report.patch
+== kernel: patch kmem-alloc-failure-report.patch
+== kernel: patch macos-4k-zone-va-budget.patch
+== kernel: patch macos-swapin-io-priority.patch
+== kernel: patch cshash-signed-text-revalidation.patch
+== kernel: patch cshash-compressed-text-revalidation.patch
+== kernel: patch macos-addon-applications.patch
+== kernel: patch macos-vmm-present-proc-filter.patch
+== kernel: patch macos-corebrightness-physical-blcontrol.patch
+== kernel: patch 0001-arm64-platform-sleep-hook.patch
+== kernel: patch 0002-linux-ptrauth-null-workaround.patch
+== kernel: patch 0003-owner-root-inert-globals.patch
+== kernel: patch 0004-native-exit-trace-weak-stub.patch
+== kernel: patch 0005-linux-no-pgo-validation.patch
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/prepare-xnu-source.py
+Restored 5 omitted public headers from Apple; blob hashes verified
+== kernel: prepare storage headers
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/prepare-storage-headers.py
+== kernel: archive-01-build-corecrypto-14
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-corecrypto-14.py
+== kernel: archive-02-build-corecrypto-14
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-corecrypto-14.py --namespace
+== kernel: component-ArmDTPlatform
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-arm-driver.py ArmDTPlatform
+== kernel: component-ArmCpu
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-arm-driver.py ArmCpu
+== kernel: archive-05-build-libpthread-kernel
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-libpthread-kernel.py
+== kernel: component-SoftwareAES
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-arm-driver.py SoftwareAES
+== kernel: component-AppleKeyStoreState
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-arm-driver.py AppleKeyStoreState
++ bash /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/scripts/build-xnu-4k-baseline.sh
+== kernel: prelink
+== ipsw: remote https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/kits/XnuPrelink/emit_prelink.py --kernel /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf --prelinked /home/lev/unixnu-work/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed --slide=0 --root com.apple.AppleFSCompression.AppleFSCompressionTypeZlib --root com.apple.AppleFSCompression.AppleFSCompressionTypeDataless --root com.apple.driver.AppleARMPlatform --root com.apple.driver.AppleARMWatchdogTimer --root com.apple.driver.AppleAudioClockLibs --root com.apple.driver.AppleCredentialManager --root com.apple.driver.AppleEffaceableStorage --root com.apple.driver.AppleIISController --root com.apple.driver.AppleM2ScalerCSCDriver --root com.apple.driver.AppleMobileFileIntegrity --root com.apple.driver.ApplePMGR --root com.apple.driver.IODARTFamily --root com.apple.filesystems.apfs --root com.apple.filesystems.hfs.kext --root com.apple.iokit.CoreAnalyticsFamily --root com.apple.iokit.IOAVFamily --root com.apple.iokit.IOAudio2Family --root com.apple.iokit.IOCECFamily --root com.apple.iokit.IOCryptoAcceleratorFamily --root com.apple.iokit.IOGPUFamily --root com.apple.iokit.IOHDCPFamily --root com.apple.iokit.IOMobileGraphicsFamily --root com.apple.iokit.IOReportFamily --root com.apple.iokit.IOSlowAdaptiveClockingFamily --root com.apple.iokit.IOStorageFamily --root com.apple.iokit.IOSurface --root com.apple.kec.Libm --root com.apple.kec.corecrypto --root com.apple.kext.AppleMatch --root com.apple.kext.CoreTrust --root com.apple.security.AppleImage4 --root com.apple.security.sandbox --root com.apple.security.quarantine --root com.apple.AppleSystemPolicy --root com.apple.iokit.IOHIDFamily --root com.apple.iokit.IOTimeSyncFamily --root com.apple.plugin.IOgPTPPlugin --root com.apple.driver.AppleDiskImages2 --root com.apple.driver.DiskImages --root com.apple.driver.DiskImages.FileBackingStore --root com.apple.driver.DiskImages.KernelBacked --root com.apple.driver.DiskImages.RAMBackingStore --root com.apple.driver.DiskImages.ReadWriteDiskImage --root com.apple.driver.DiskImages.UDIFDiskImage --root com.apple.driver.AppleMultitouchDriver --root com.apple.iokit.IONetworkingFamily --root com.apple.iokit.IOUSBDeviceFamily --root com.apple.driver.AppleUSBXDCI --root com.apple.driver.AppleUSBDeviceMux --root com.apple.iokit.IOUSBHostFamily --root com.apple.driver.usb.AppleUSBXHCI --root com.apple.driver.usb.AppleUSBHub --root com.apple.driver.usb.AppleUSBHostCompositeDevice --root com.apple.driver.usb.IOUSBHostHIDDevice --root com.apple.iokit.IOUSBMassStorageDriver --root com.apple.iokit.IOSCSIArchitectureModelFamily --root com.apple.iokit.IOSCSIBlockCommandsDevice --root com.apple.iokit.IOBluetoothFamily --root com.apple.iokit.IO80211Family --root com.apple.iokit.EndpointSecurity --root com.apple.driver.AppleHIDKeyboard --root com.apple.driver.AppleTopCaseHIDEventDriver --root com.apple.driver.AppleInputDeviceSupport --root com.apple.iokit.IOGraphicsFamily --root com.apple.driver.driverkit.serial --root com.apple.UVCService --root com.apple.driver.AppleFDEKeyStore --root com.apple.filesystems.lifs --root com.apple.driver.FairPlayIOKit --root !com.apple.driver.AppleOnboardSerial --root !com.apple.driver.AppleSMC --root !com.apple.driver.AppleSEPManager --root !com.apple.driver.IOSlaveProcessor --early-security-init com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4 --output /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/kernel/.prelink-0pne3af7/kernel.macho
+by name: 3430 functions, 287 data of 3856 kext-facing targets; 139 unpaired, 0 conflicts
+Traceback (most recent call last):
+  File "/home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/kits/XnuPrelink/emit_prelink.py", line 388, in <module>
+    main()
+  File "/home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/tree/kits/XnuPrelink/emit_prelink.py", line 370, in main
+    image, report = emit_images(original_data, native_data, pairing, args.root,
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/fileset_emit.py", line 720, in emit_images
+    emit.place_kernel()
+  File "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/fileset_segmented.py", line 35, in place_kernel
+    self.layout = Layout(self.cache, self.native, self.closure)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/fileset_layout.py", line 125, in __init__
+    fixup_count = len(cache.fixups()) + len(native.fixups())
+                                            ^^^^^^^^^^^^^^^
+  File "/home/lev/unixnu-work/UniXNU/kits/XnuPrelink/kc_image.py", line 139, in fixups
+    raise ValueError('Chained fixup imports are not supported')
+ValueError: Chained fixup imports are not supported
+unixnu: python3 failed (1); full log: /home/lev/unixnu-work/UniXNU/out/wuji/macos-27.3-26C5035r/wuji_macos/logs/prelink.log

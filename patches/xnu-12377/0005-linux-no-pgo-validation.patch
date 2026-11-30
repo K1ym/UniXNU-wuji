@@ -1,0 +1,25 @@
+From: UniXNU-wuji
+Subject: LINUX-VALIDATION-ONLY: drop pgo from the bcm2837 DEVELOPMENT profile
+
+Linux-build validation only, same scope as 0002. The bcm2837 machine config composes
+BSD_DEV with pgo, so OSKext links the LLVM profile runtime
+(__llvm_profile_get_size_for_buffer_internal/__write_buffer_internal). macOS Xcode's
+libcc_kext.a carries that runtime; the Linux toolchain libcc_kext.a does not, and
+building compiler-rt for arm64e is toolchain work we deliberately avoid. Removing
+pgo only drops kernel coverage instrumentation; it changes no runtime behavior.
+For production macOS kernels build on the macos-26 GitHub runner (Xcode 26),
+where this patch must not be needed.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index d8efa0e..84871f4 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -26,7 +26,7 @@
+ #  BSD_EXTRAS_DEBUG = [ config_coredump config_ucoredump ]
+ #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 BSD_EXTRAS_BASE ]
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+-#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs quota config_volfs config_mnt_suid config_ext_resolver config_searchfs config_firmlinks config_file_leases config_rosv_startup config_mount_vm config_mount_prebootrecovery config_appledouble nullfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
