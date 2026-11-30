@@ -1,0 +1,24 @@
+From: UniXNU-wuji
+Subject: Drop the physical-timer masking write under Gunyah (SM8850)
+
+_enable_virtual_timer() already enables the virtual timer; its precautionary
+CNTP_CTL_EL0 write traps under the Qualcomm Gunyah hypervisor and wedges the boot
+(on-device verified). The physical timer is unused on this platform.
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 2056712..5d44b0d 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2393,8 +2393,10 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
+-	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+-	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	/* SM8850 runs under Gunyah: writing the physical timer control traps to the
++	 * hypervisor and wedges the boot. The virtual timer is fully enabled above,
++	 * so the precautionary physical masking write is dropped on this platform. */
++	(void)cntvctl;
+ }
+ 
+ void

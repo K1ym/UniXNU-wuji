@@ -25,3 +25,16 @@ board-hook stub set complete the kernel links fully.
 ## Result
 kernel.macho 51,175,424 B sha256 b299c5799bc3fd1e1d567cf8fa1afaf4e1f69603efdbc2388035e60a71b1dbf5
 79 NativeLegacyDisplay + 19 wuji_ufs symbols linked, full prelink.
+
+## Resolution formalized (2026-11-30)
+- -g0 now formal in UniXNU scripts/build-arm-driver.py replay flags (strip hack removed);
+  build-gop-legacy-display.py archive step compiles+includes wuji_display_stubs.o.
+- CONFIG_XNU_DT_PANIC_REGION=y + CONFIG_XNU_NATIVE_ARCH_TIMER=y in wuji_defconfig.
+- soc/sm8850/patches/xnu/0003-gunyah-virtual-timer-only.patch: drops the CNTP_CTL_EL0
+  write in _enable_virtual_timer (Gunyah trap, on-device verified); llvm-objdump of
+  fiq_context_init confirms CNTV-only writes remain.
+- final kernel.macho 51,159,040 B sha256 527ad2e6374ae5e52792ab911b01f710305416e82143a9cb4a1f25601621c8b5
+  (79 NativeLegacyDisplay + 19 wuji_ufs symbols incl. wuji_ufs_rootdev).
+- NOTE: patch-wuji-ufs.py installs into the xnu work tree and MUST be re-run after any
+  patch-series change (fresh prepare wipes the tree); proper fix queued: move the driver
+  into the device patch series.

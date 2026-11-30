@@ -5,3 +5,4 @@ arch:../../../patches/xnu/native-smp-secondary.patch
 # (unset), but the os-series zzz-boot-progress.patch hunk for bsd_init.c is written against a
 # tree that carries it. Without it the series cannot apply.
 arch:../../../patches/xnu/sheng-platform-power.patch
+0003-gunyah-virtual-timer-only.patch

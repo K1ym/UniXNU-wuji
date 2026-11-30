@@ -212,9 +212,17 @@ def code(data, info):
     return data[sec['fileoff']:sec['fileoff'] + sec['size']]
 require(code(raw, image) == code(late.read_bytes(), macho(late.read_bytes())), 'Only owned initializer section registration changes')
 # Display-only archive for wuji M3.1: the driver object, its late-init variant and the original bindings.
+# board-hook offline stubs (scripts/wuji_display_stubs.c): the probe-implemented surface
+# complement of original-bindings.o, compiled with the same kernel target.
+stub_src = Path('/home/lev/unixnu-work/UniXNU-wuji/scripts/wuji_display_stubs.c')
+if not stub_src.exists():
+    stub_src = Path(__file__).resolve().parents[2] / 'UniXNU-wuji/scripts/wuji_display_stubs.c'
+stub_obj = OUT / 'wuji_display_stubs.o'
+subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', stub_src, '-o', stub_obj,
+                '-O2', '-fno-builtin', '-w'], check=True)
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'libtool', '-static', '-o', archive, late, OUT / 'original-bindings.o'], check=True)
+subprocess.run(['xcrun', 'libtool', '-static', '-o', archive, late, OUT / 'original-bindings.o', stub_obj], check=True)
 early = OUT / 'libNativeLegacyDisplay.a'
 early.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'libtool', '-static', '-o', early, obj, OUT / 'original-bindings.o'], check=True)

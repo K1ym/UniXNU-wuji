@@ -13,3 +13,8 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 # M3.1: GopFramebuffer legacy display backend (iPadOS 17 arm64 ABI, as sheng).
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+# On-device verified: without the DT panic region the boot wedges at the Apple fixed 0x3C0FC000.
+CONFIG_XNU_DT_PANIC_REGION=y
+
+# SM8850 Gunyah traps physical timer CNTP_* writes; the arch timer path must stay on.
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
