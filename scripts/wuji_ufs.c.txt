@@ -620,6 +620,28 @@ native_verified_block_root_authorized(dev_t device)
 	return wuji_ufs_root_authorized(device);
 }
 
+/* uuid_unparse_lower renders volume UUIDs lowercase while our pins are uppercase;
+ * compare case-insensitively. */
+static int
+wuji_uuid_eq(const char *a, const char *b)
+{
+	if (a == NULL || b == NULL) {
+		return 0;
+	}
+	while (*a && *b) {
+		char ca = *a, cb = *b;
+
+		if (ca >= 'A' && ca <= 'F') ca += 'a' - 'A';
+		if (cb >= 'A' && cb <= 'F') cb += 'a' - 'A';
+		if (ca != cb) {
+			return 0;
+		}
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
 /* The SystemOS cryptex lives in window 1 of the same authenticated image. */
 #define WUJI_SYSTEMOS_UUID "8846FE78-2910-4297-AF97-D59BB6F8FC16"
 #define WUJI_ROOTOS_UUID   "04769D26-2CA0-4825-B443-E2E5F88300F2"
@@ -633,9 +655,9 @@ native_verified_block_volume_device(const char *volume_uuid, dev_t *out_device, 
 	if (!wuji_ufs.ready || volume_uuid == NULL || out_device == NULL) {
 		return 0;
 	}
-	if (strcmp(volume_uuid, WUJI_SYSTEMOS_UUID) == 0) {
+	if (wuji_uuid_eq(volume_uuid, WUJI_SYSTEMOS_UUID)) {
 		window = 1;
-	} else if (strcmp(volume_uuid, WUJI_ROOTOS_UUID) == 0) {
+	} else if (wuji_uuid_eq(volume_uuid, WUJI_ROOTOS_UUID)) {
 		window = 0;
 	}
 	if (window < 0 || !wuji_ufs.win[window].valid || !wuji_vr[window].authenticated ||
@@ -658,9 +680,9 @@ native_verified_block_manifest_sha384(dev_t device, const char *volume_uuid, uin
 	if (digest == NULL || device == NODEV || volume_uuid == NULL) {
 		return 0;
 	}
-	if (strcmp(volume_uuid, WUJI_SYSTEMOS_UUID) == 0) {
+	if (wuji_uuid_eq(volume_uuid, WUJI_SYSTEMOS_UUID)) {
 		window = 1;
-	} else if (strcmp(volume_uuid, WUJI_ROOTOS_UUID) == 0) {
+	} else if (wuji_uuid_eq(volume_uuid, WUJI_ROOTOS_UUID)) {
 		window = 0;
 	}
 	if (window < 0 || device != makedev(wuji_ufs.bmajor, window) ||
@@ -1387,8 +1409,11 @@ wuji_cryptex_alias_lookup(vnode_t dvp, const char *name, size_t namelen,
 	vnode_t target = NULLVP;
 
 	if (namelen == 2 && name[0] == 'O' && name[1] == 'S') {
-		if (wuji_cryptex_alias_vp == NULLVP ||
-		    !wuji_path_is(dvp, "/System/Cryptexes")) {
+		if (wuji_cryptex_alias_vp == NULLVP) {
+			printf("wuji: alias miss OS: alias_vp NULL (cryptex not mounted)\n");
+			return ENOENT;
+		}
+		if (!wuji_path_is(dvp, "/System/Cryptexes")) {
 			return ENOENT;
 		}
 		target = wuji_cryptex_alias_vp;
@@ -1405,8 +1430,11 @@ wuji_cryptex_alias_lookup(vnode_t dvp, const char *name, size_t namelen,
 		wuji_fbcon_mark("alias seen ");
 		wuji_fbcon_mark(dbuf);
 		wuji_fbcon_mark("\n");
-		if (wuji_cache_dir_vp == NULLVP ||
-		    !wuji_path_is(dvp, "/System/Library/Caches")) {
+		if (wuji_cache_dir_vp == NULLVP) {
+			printf("wuji: alias miss com.apple.dyld: cache_dir_vp NULL (mount chain incomplete)\n");
+			return ENOENT;
+		}
+		if (!wuji_path_is(dvp, "/System/Library/Caches")) {
 			return ENOENT;
 		}
 		target = wuji_cache_dir_vp;
@@ -2487,11 +2515,17 @@ wuji_ufs_mount_cryptex(void)
 		    KERNEL_MOUNT_NOAUTH, ctx);
 		wuji_ufs_hex("cryptex mount rc", (uint64_t)(int64_t)error);
 		if (error == 0) {
-			if (strcmp(path, "/private/preboot") == 0) {
-				error = wuji_owner_publish_mounted_boot_manifest(path);
-				if (error != 0) return error;
-			}
 			mounted = 1;
+			if (strcmp(path, "/private/preboot") == 0) {
+				int publish_error = wuji_owner_publish_mounted_boot_manifest(path);
+
+				/* Publication and aliases are independent: a publish failure only means
+				 * the mount phase may exit 66 later; dyld must still get its cache. */
+				printf("wuji: boot manifest publish rc=%d\n", publish_error);
+				if (publish_error != 0) {
+					printf("wuji: WARNING: /chosen/boot-manifest-hash missing\n");
+				}
+			}
 			continue;
 		}
 	}
@@ -2610,9 +2644,9 @@ wuji_ufs_mount_cryptex(void)
 		int lrc;
 
 		lrc = vnode_lookup("/private/preboot", 0, &avp, ctx);
-		wuji_ufs_hex("alias root lk", (uint64_t)(int64_t)lrc);
+		printf("wuji: cryptex alias root lookup rc=%d vp=%d\n", lrc, avp != NULLVP);
 		lrc = vnode_lookup("/System/Cryptexes", 0, &pvp, ctx);
-		wuji_ufs_hex("alias parent lk", (uint64_t)(int64_t)lrc);
+		printf("wuji: cryptex alias parent lookup rc=%d vp=%d\n", lrc, pvp != NULLVP);
 		if (avp != NULLVP && pvp != NULLVP) {
 			wuji_cryptex_alias_vp = avp;
 			wuji_cryptex_alias_parent = pvp;
@@ -2634,9 +2668,9 @@ wuji_ufs_mount_cryptex(void)
 
 		drc = vnode_lookup("/private/preboot/System/Library/Caches/com.apple.dyld",
 		    0, &dvp, ctx);
-		wuji_ufs_hex("cache dir lk", (uint64_t)(int64_t)drc);
+		printf("wuji: cryptex cache dir lookup rc=%d vp=%d\n", drc, dvp != NULLVP);
 		drc = vnode_lookup("/System/Library/Caches", 0, &cpvp, ctx);
-		wuji_ufs_hex("cache parent lk", (uint64_t)(int64_t)drc);
+		printf("wuji: cache parent lookup rc=%d vp=%d\n", drc, cpvp != NULLVP);
 		if (dvp != NULLVP && cpvp != NULLVP) {
 			wuji_cache_dir_vp = dvp;
 			wuji_cache_parent = cpvp;
