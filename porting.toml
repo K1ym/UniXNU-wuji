@@ -78,7 +78,7 @@ evidence = []
 
 [[area]]
 id = "display"
-status = "host-verified"
+status = "planned"
 components = []
 paths = ["dts/**"]
 inputs = ["Live cmdline msm_drm.dsi_display0=qcom,mdss_dsi_wuji_rm693a0_tianma_dvt2_cmd: RM693A0 Tianma AMOLED, 1600x2560 portrait, 360 dpi, command mode, DSC 1.1 10 bpc / 8 bpp, slice 800x256.", "Refresh 165/144/120/60/30 Hz, DCS backlight 0..0xfff, reset pmh0110 GPIO10, TE TLMM GPIO86, ESD reg 0x0A expects 0x9C/0xDC."]
