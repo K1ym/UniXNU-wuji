@@ -76,8 +76,9 @@ volume = "WUJI"
 size_mib = 64
 loader = "firmware"
 title = "UniXNU"
+timeout = 3
 tools = true
-kernel_args = ["-v", "serial=3"]
+kernel_args = ["-v", "vc-text=1", "debug=0x14e", "rd=wujiufs0", "-apfs_shared_datavolume"]
 
 [package]
 unixnu = "../UniXNU"

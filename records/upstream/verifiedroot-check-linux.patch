@@ -1,0 +1,18 @@
+diff --git a/tests/check.py b/tests/check.py
+index cee0baf..c24df76 100644
+--- a/tests/check.py
++++ b/tests/check.py
+@@ -35,8 +35,11 @@ spec.loader.exec_module(manifest)
+ data = bytes((i * 23 + i // 4096) & 255 for i in range(4096 * 3 + 512))
+ record = manifest.make(io.BytesIO(data), len(data), keys / 'owner.pem', keys / 'owner-public.pem',
+                        uuid.UUID('01e286f1-f4dd-4b2f-99d9-4973337fc788'), 7, out / 'signed')
+-library = out / 'verified-root.dylib'
+-subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
++linux = __import__('platform').system() == 'Linux'
++library = out / ('verified-root.so' if linux else 'verified-root.dylib')
++compile_cmd = (['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC'] if linux
++               else ['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib'])
++subprocess.run([*compile_cmd,
+                 '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
+                 ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)
+ sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()

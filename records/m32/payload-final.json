@@ -1,0 +1,14 @@
+{
+  "kernel_sha256": "3d38e94249b7314853e9cb1f0cab728d2b59e995c48625a2ada5422f7bf054fa",
+  "payload_kernel_sha256": "3d38e94249b7314853e9cb1f0cab728d2b59e995c48625a2ada5422f7bf054fa",
+  "adt_sha256": "09e8bf9d795b0b8cad9a5252fbcb9d921504a3956ba13e05f7d338df8fb49021",
+  "kernel_args": "-v vc-text=1 debug=0x14e rd=wujiufs0 -apfs_shared_datavolume",
+  "trust_cache_sha256": "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
+  "gpu_addon_sha256": null,
+  "data_ramdisk_sha256": null,
+  "skip_setup": false,
+  "panic_screen": false,
+  "payload_sha256": "5eeb7e70115313cfeeecfb60d865c91e66765b7af3a25e3828eb8046a38098be",
+  "payload_bytes": 67108864,
+  "hardware_tested": false
+}

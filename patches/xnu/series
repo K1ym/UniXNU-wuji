@@ -1,3 +1,4 @@
 # Board patch paths, one per line in application order.
 0001-arm64-platform-sleep-hook.patch
 0002-wuji-ufs-driver.patch
+0003-ipados17-vc-text-console.patch

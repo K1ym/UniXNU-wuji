@@ -1,0 +1,23 @@
+From: UniXNU-wuji (on-device verified 2026-11-30)
+Subject: devicetree: export AAPL,phandle next to phandle
+
+IODTMapInterruptsSharing -> IODTFindInterruptParent -> FindPHandle only knows nodes that carry
+AAPL,phandle (gIODTPHandleKey) and #interrupt-cells.  The generator emitted plain phandle, so every
+interrupt-parent resolved to NULL and IODTGetICellCounts(NULL) faulted inside IODeviceTreeAlloc
+(wuji hang in InitIOKit; same root cause documented for kebab/venus/houji).  Together with
+dropping the GIC's own interrupts (UniXNU-wuji 289cc37) the wuji kernel passes InitIOKit,
+ConfigureIOKit and reaches bsd_init.
+
+--- a/scripts/unixnu/devicetree.py	2026-11-30 22:44:13.538442733 +0800
++++ b/scripts/unixnu/devicetree.py	2026-11-30 22:44:13.550459792 +0800
+@@ -217,6 +217,10 @@
+             properties.append((key, raw))
+         elif key in U32:
+             properties.append((key, struct.pack('<I', entry.scalar(key))))
++            if key == 'phandle':
++                # IOKit registers and resolves interrupt parents only through AAPL,phandle
++                # (IODeviceTreeSupport.cpp AddPHandle/FindPHandle); without it interrupt-parent is NULL.
++                properties.append(('AAPL,phandle', struct.pack('<I', entry.scalar(key))))
+         elif key in U64:
+             cells = entry.cells(key)
+             if len(cells) not in (1, 2):
