@@ -1,0 +1,17 @@
+{
+  "kernel_sha256": "6fd955d7a65d4dae82b7d7389d064af7c7038a359275c1c977d342887f17387a",
+  "ramdisk_bytes": 40054936,
+  "header_version": 4,
+  "kernel_address": "0x0",
+  "tags_address": "0x0",
+  "ramdisk_encoding": "uefi-chunks",
+  "ramdisk_decoded_bytes": 201326592,
+  "image_sha256": "d4e7b907398add383195a9e7947c07a391869229b27d3406273c5387751f636b",
+  "image_bytes": 44269568,
+  "fd_sha256": "2aad2041c8507243e15eb76559cbb6542fb6a68d0a84b1f215836ee1cd56ce30",
+  "dtb_sha256": "ac44c854586ebc851d8712a39f6118a62f01e132875eaa156ac44bebacc908be",
+  "shim_bytes": 112,
+  "hardware_tested": false,
+  "compatibility": {},
+  "selected_fd_sha256": "2aad2041c8507243e15eb76559cbb6542fb6a68d0a84b1f215836ee1cd56ce30"
+}

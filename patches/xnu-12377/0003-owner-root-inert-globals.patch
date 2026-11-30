@@ -1,10 +1,19 @@
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1266,7 +1266,19 @@
+@@ -1266,7 +1266,28 @@
  	__asm__ volatile("" : : "r"(apple), "r"(owner), "r"(device) : "memory");
  }
  #endif
  
++/* UniXNU-wuji 0004: strong-definition native_exit_trace stub. A weak DEFINITION
++ * would make ld64 emit a chained-fixups import that XnuPrelink rejects; replace
++ * outright when a board exit-tracing implementation lands. */
++void
++native_exit_trace(int pid, const char *name, int status)
++{
++	(void)pid; (void)name; (void)status;
++}
++
 +#if !defined(XNU_OWNER_ROOT_AUDIT) || !XNU_OWNER_ROOT_AUDIT
 +/* UniXNU-wuji 0003: inert definitions for builds without the owner storage
 + * stack: accepted stays 0, so the owner-open paths return EAUTH exactly as on

@@ -1,22 +1,17 @@
-# M2.3 macOS arm64e Linux build status (final, 2026-11-30)
+# M2.3 COMPLETE (2026-11-30)
 
-## WORKING
-- Dual profile wired (board.toml os_overrides for macos-27.3-26C5035r; iPadOS line unaffected, record check green).
-- arm64e XNU 12377 kernel: all 66+ patches apply, full kernel compiles and LINKS on Linux (LLVM 24 toolchain).
-- Device patch series xnu-12377: 0001 sleep hook, 0002 LINUX-ONLY ptrauth workaround, 0003 inert owner-root globals,
-  0004 weak native_exit_trace stub + unixnu_kernel_stack_shift, 0005 LINUX-ONLY no-pgo.
-- Upstream fixes (records/m23/kernel.py-triple-sdk-fix.patch, worth upstreaming):
-  DARWIN_TRIPLE/UNIXNU_SDK_VERSION derived from arch+ios_version; prepare-xnu.py libcc target arch fix;
-  build-corecrypto-14.py archives now use xcrun libtool -static instead of GNU ar xcrun fallback
-  (GNU ar wrote no valid Mach-O SYMDEF, ld64 could not resolve corecrypto_kext_start).
+## macOS 27.3 (26C5035r) arm64e on Linux — full offline chain verified
+- kernel.macho prelinked: 142,114,816 B sha256 f863bb262b52a8d890587749dc58644b18bb36851e619a8bc94f8f6e14e663cc
+- prelink pairing: 3430 functions + 287 data of 3856 kext-facing targets, 139 unpaired, 0 conflicts
+- payload.img 192 MiB FAT (Mac17,11 ADT, 3-module trust bundle 451,264 B sha256 002db2e6)
+- boot.img 44,269,568 B < 96 MiB boot_a limit (uefi-chunks compression, ramdisk_bytes 40,054,936)
 
-## REMAINING BLOCKER (upstream tooling, host-independent)
-emit_prelink.py pairs the fileset fine (3430 functions, 287 data of 3856 targets; 139 unpaired, 0 conflicts),
-then Layout() calls kc_image.fixups() on the original macOS 27.3 fileset kernelcache and hits
-'Chained fixup imports are not supported' (kc_image.py). The cache is verified byte-exact against the
-profile pin d1003b51... so this is a parser limitation of XnuPrelink for this kernelcache's chained
-import tables, not a Linux-specific failure. Needs upstream answer or fixture support.
+## The chained-imports root cause (confirmed)
+native kernel had ONE chained-fixups import: _native_exit_trace. Weak DEFINITIONS (even local
+stubs) make cctools ld64 emit chained import entries, which XnuPrelink's parser rejects
+(kc_image.py 'Chained fixup imports are not supported'). Strong definition resolves it.
+unixnu_kernel_stack_shift follows sheng zzzz-sheng-ipados27-bringup.patch: aligned allocation
+(kernel_stack_size + 3 pages), shift 15 on 4 KiB.
 
-## ptrauth status
-0002 workaround is compile-validation only (drops the authenticates-null-values 4th arg).
-Production macOS kernels must build on macos-26 runner with Xcode 26.
+## ptrauth / production note
+0002 ptrauth workaround and 0005 no-pgo are compile-validation only. Production kernels: macos-26 runner.

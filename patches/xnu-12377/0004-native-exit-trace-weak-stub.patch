@@ -1,32 +1,26 @@
 From: UniXNU-wuji
-Subject: Weak native_exit_trace stub and unixnu_kernel_stack_shift publication
+Subject: native_exit_trace strong-definition stub
 
-Two small definitions the macOS xnu-12377 link and prelink need: a weak
-native_exit_trace stub for the cctools ld64 kernel link (Apple ld64 resolves
-undefined weak imports to NULL; the Linux ld64 does not), and the
-unixnu_kernel_stack_shift data symbol the prelink AMFI binding expects (kernel
-stacks are allocated aligned to their 16 KiB size, so the shift is 14 while
-PAGE_SHIFT_CONST stays 12 for page arithmetic).
+A strong-definition stub for the cctools ld64 kernel link: weak definitions
+make ld64 emit chained-fixups imports that XnuPrelink cannot parse. Replace
+outright when a board exit-tracing implementation lands.
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4369b03..d217849 100644
+index 92874c6..a316ce7 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1254,6 +1254,18 @@ int unixnu_kernel_stack_shift = 14;
- 	bsd_init_kprintf("done\n");
+@@ -1252,6 +1252,15 @@ native_exit_trace(int pid, const char *name, int status)
  }
  
-+/* UniXNU-wuji 0004: weak stub so the cctools ld64 kernel link resolves
-+ * native_exit_trace (declared weak_import by macos-droidvm-k27-parity.patch).
-+ * A board exit-tracing implementation overrides it when one lands. */
-+__attribute__((weak)) void
+ /* UniXNU-wuji 0006: stack allocation alignment shift for the prelink AMFI binding. */
++/* UniXNU-wuji 0004: strong-definition stub. A weak DEFINITION would make ld64
++ * emit a chained-fixups import that XnuPrelink rejects; replace outright when a
++ * board exit-tracing implementation lands. */
++void
 +native_exit_trace(int pid, const char *name, int status)
 +{
 +	(void)pid; (void)name; (void)status;
 +}
-+
-+/* UniXNU-wuji 0006: stack allocation alignment shift for the prelink AMFI binding. */
-+int unixnu_kernel_stack_shift = 14;
 +
  #if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
  #if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST

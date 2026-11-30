@@ -2,5 +2,5 @@
 0001-arm64-platform-sleep-hook.patch
 0002-linux-ptrauth-null-workaround.patch
 0003-owner-root-inert-globals.patch
-0004-native-exit-trace-weak-stub.patch
 0005-linux-no-pgo-validation.patch
+0006-unixnu-kernel-stack-shift.patch

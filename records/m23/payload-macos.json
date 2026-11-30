@@ -1,0 +1,14 @@
+{
+  "kernel_sha256": "f863bb262b52a8d890587749dc58644b18bb36851e619a8bc94f8f6e14e663cc",
+  "payload_kernel_sha256": "f863bb262b52a8d890587749dc58644b18bb36851e619a8bc94f8f6e14e663cc",
+  "adt_sha256": "fe318fbf4d08625ef86738345fffa930dc7f70ae62094bff064f00b07e19557b",
+  "kernel_args": "vc-text=1 debug=0x14e kt_fixed_zones=120 -no_slto_panic timebase-hz=24000000 timebase-user=1",
+  "trust_cache_sha256": "002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6",
+  "gpu_addon_sha256": null,
+  "data_ramdisk_sha256": null,
+  "skip_setup": false,
+  "panic_screen": false,
+  "payload_sha256": "5598f9ec3b3c555125b4784f037da7f27c85767a347b85e0989ef140bbbfc2af",
+  "payload_bytes": 201326592,
+  "hardware_tested": false
+}
