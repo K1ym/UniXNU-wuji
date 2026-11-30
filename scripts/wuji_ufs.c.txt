@@ -2190,10 +2190,16 @@ wuji_ufs_probe(void)
 	wuji_fbcon_mark("ufs: manifest ok\n");
 
 	/* Authenticate both ORIGINAL windows before parsing or publishing either device. */
+	wuji_fbcon_mark("vr: authenticate begin (full scan of both windows)\n");
 	error = wuji_vr_authenticate();
 	if (error) return error;
 	error = ufs_find_apfs_partition();
-	if (error) { wuji_vr_discard(); return error; }
+	if (error) {
+		wuji_ufs_hex("root: no apfs partition, err", (uint64_t)(int64_t)error);
+		wuji_vr_discard();
+		return error;
+	}
+	wuji_ufs_hex("root: apfs container at byte", wuji_ufs.base_byte);
 	wuji_ufs.win[0].base_byte = wuji_ufs.base_byte;
 	wuji_ufs.win[0].blocks = wuji_ufs.blocks;
 	wuji_ufs.win[0].valid = 1;
@@ -2203,10 +2209,12 @@ wuji_ufs_probe(void)
 
 	wuji_ufs.bmajor = bdevsw_add(-1, &wuji_ufs_bdevsw);
 	if (wuji_ufs.bmajor < 0) {
+		wuji_fbcon_mark("root: bdevsw_add failed\n");
 		return ENXIO;
 	}
 	wuji_ufs.cmajor = cdevsw_add_with_bdev(-1, &wuji_ufs_cdevsw, wuji_ufs.bmajor);
 	if (wuji_ufs.cmajor < 0) {
+		wuji_fbcon_mark("root: cdevsw_add failed\n");
 		return ENXIO;
 	}
 
@@ -2220,6 +2228,7 @@ wuji_ufs_probe(void)
 	    "rwujiufs1");
 
 	wuji_ufs.ready = TRUE;
+	wuji_ufs_hex("root: wujiufs0 published, major", (uint64_t)wuji_ufs.bmajor);
 	wuji_ufs_hex("ufs: blocks", wuji_ufs.blocks);
 	wuji_log_start();
 	wuji_fbcon_mark("MARK-77 log\n");
@@ -2569,5 +2578,6 @@ wuji_ufs_rootdev(dev_t *dev)
 	}
 	*dev = wuji_ufs.bdev;
 	lck_mtx_unlock(&wuji_ufs_lock);
+	wuji_fbcon_mark("root: handing wujiufs0 to vfs_mountroot\n");
 	return 0;
 }

@@ -32,3 +32,14 @@
 - final kernel.macho 51,163,136 B sha256 71992b54c3ab5009c91fb17e375c0dea372d0734076b3ed458747a779d790291
   (79 display + 29 ufs + 15 verified-root symbols).
 - Data seed: macOS-only (hdiutil APFS); cannot build on WSL2. Compressed-size headroom noted.
+
+## M3 boot 1 fix (2026-11-30 23:50)
+Device reached manifest ok then panicked: "vr: crypto not ready" -> IOFindBSDRoot err 88 (EAUTH).
+Cause: offline stub wuji_owner_crypto_ready() { return 0; }.
+Fix: strong definition checking g_crypto_funcs and every member the SHA256/SHA384/RSA wrappers
+dereference (ccdigest_init/update, ccsha256_di, ccsha384_di, ccrsa_make_pub_fn, ccrsa_verify_pkcs1v15_fn),
+logs the first missing member, never latches true. tests/test_wuji_crypto_ready.c 13/13.
+Milestone logs added: vr authenticate begin / both windows authenticated / root apfs container /
+wujiufs0 published / handing to vfs_mountroot.
+Known not-yet-wired: wuji_ufs_mount_cryptex has no caller (SystemOS cryptex not mounted, dyld cache
+expected missing later); no boot-manifest-hash in /chosen (vermeer/sirius saw mount exit 66 without it).

@@ -53,7 +53,54 @@ wuji_log_copy(uint64_t offset, void *dst, size_t len)
 }
 
 __attribute__((weak)) void wuji_panic_snapshot_append_to_log(void) {}
-__attribute__((weak)) int wuji_owner_crypto_ready(void) { return 0; }
+/*
+ * Real readiness of the libkern crypto bridge that wuji_vr uses.
+ * SHA256_Init/Update/Final and SHA384_Init/Update/Final (corecrypto_sha2.c), rsa_make_pub /
+ * rsa_verify_pkcs1v15 (corecrypto_rsa.c) all dispatch through g_crypto_funcs,
+ * which com.apple.kec.corecrypto installs with register_crypto_functions() when it
+ * starts. Every pointer those wrappers dereference must be non-NULL, otherwise the
+ * verifier would fault instead of failing closed. Strong definition on purpose
+ * (a weak definition becomes a chained-fixups import XnuPrelink rejects).
+ */
+#include <libkern/crypto/register_crypto.h>
+extern crypto_functions_t g_crypto_funcs;
+
+int wuji_owner_crypto_ready(void);
+int
+wuji_owner_crypto_ready(void)
+{
+	static int reported;
+	const char *missing = NULL;
+	crypto_functions_t f = g_crypto_funcs;
+
+	if (f == NULL) {
+		missing = "g_crypto_funcs";
+	} else if (f->ccdigest_init_fn == NULL || f->ccdigest_update_fn == NULL) {
+		missing = "ccdigest_init/update";
+	} else if (f->ccsha256_di == NULL) {
+		missing = "ccsha256_di";
+	} else if (f->ccsha384_di == NULL) {
+		missing = "ccsha384_di";
+	} else if (f->ccrsa_make_pub_fn == NULL) {
+		missing = "ccrsa_make_pub_fn";
+	} else if (f->ccrsa_verify_pkcs1v15_fn == NULL) {
+		missing = "ccrsa_verify_pkcs1v15_fn";
+	}
+	if (missing != NULL) {
+		if (!reported) {
+			reported = 1;
+			wuji_fbcon_mark("vr: crypto missing ");
+			wuji_fbcon_mark(missing);
+			wuji_fbcon_mark("\n");
+		}
+		return 0;
+	}
+	if (reported != 2) {
+		reported = 2;
+		wuji_fbcon_mark("vr: crypto ready (g_crypto_funcs)\n");
+	}
+	return 1;
+}
 __attribute__((weak)) int wuji_owner_publish_mounted_boot_manifest(const char *path)
 {
 	(void)path;

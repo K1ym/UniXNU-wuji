@@ -65,7 +65,7 @@ static int wuji_vr_authenticate(void)
     const char *phase = "header";
     wuji_vr_discard();
     if (!wuji_owner_crypto_ready()) {
-        wuji_fbcon_mark("vr: crypto not ready");
+        wuji_fbcon_mark("vr: crypto not ready\n");
         return EAUTH;
     }
     if (
@@ -116,10 +116,12 @@ static int wuji_vr_authenticate(void)
         wuji_ufs_hex("vr: scan elapsed ms", elapsed / 1000000);
     }
     wuji_vr[0].authenticated = wuji_vr[1].authenticated = 1;
+    wuji_fbcon_mark("vr: both windows authenticated\n");
     return 0;
 fail:
     wuji_fbcon_mark("vr: failed ");
     wuji_fbcon_mark(phase);
+    wuji_fbcon_mark("\n");
     wuji_ufs_hex("vr: error", EAUTH);
     wuji_vr_discard();
     return EAUTH;

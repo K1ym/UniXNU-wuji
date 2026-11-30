@@ -67,10 +67,10 @@ index 0000000..ef89d33
 +#endif
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..38d2068
+index 0000000..5df91c0
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2573 @@
+@@ -0,0 +1,2583 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -2263,10 +2263,16 @@ index 0000000..38d2068
 +	wuji_fbcon_mark("ufs: manifest ok\n");
 +
 +	/* Authenticate both ORIGINAL windows before parsing or publishing either device. */
++	wuji_fbcon_mark("vr: authenticate begin (full scan of both windows)\n");
 +	error = wuji_vr_authenticate();
 +	if (error) return error;
 +	error = ufs_find_apfs_partition();
-+	if (error) { wuji_vr_discard(); return error; }
++	if (error) {
++		wuji_ufs_hex("root: no apfs partition, err", (uint64_t)(int64_t)error);
++		wuji_vr_discard();
++		return error;
++	}
++	wuji_ufs_hex("root: apfs container at byte", wuji_ufs.base_byte);
 +	wuji_ufs.win[0].base_byte = wuji_ufs.base_byte;
 +	wuji_ufs.win[0].blocks = wuji_ufs.blocks;
 +	wuji_ufs.win[0].valid = 1;
@@ -2276,10 +2282,12 @@ index 0000000..38d2068
 +
 +	wuji_ufs.bmajor = bdevsw_add(-1, &wuji_ufs_bdevsw);
 +	if (wuji_ufs.bmajor < 0) {
++		wuji_fbcon_mark("root: bdevsw_add failed\n");
 +		return ENXIO;
 +	}
 +	wuji_ufs.cmajor = cdevsw_add_with_bdev(-1, &wuji_ufs_cdevsw, wuji_ufs.bmajor);
 +	if (wuji_ufs.cmajor < 0) {
++		wuji_fbcon_mark("root: cdevsw_add failed\n");
 +		return ENXIO;
 +	}
 +
@@ -2293,6 +2301,7 @@ index 0000000..38d2068
 +	    "rwujiufs1");
 +
 +	wuji_ufs.ready = TRUE;
++	wuji_ufs_hex("root: wujiufs0 published, major", (uint64_t)wuji_ufs.bmajor);
 +	wuji_ufs_hex("ufs: blocks", wuji_ufs.blocks);
 +	wuji_log_start();
 +	wuji_fbcon_mark("MARK-77 log\n");
@@ -2642,6 +2651,7 @@ index 0000000..38d2068
 +	}
 +	*dev = wuji_ufs.bdev;
 +	lck_mtx_unlock(&wuji_ufs_lock);
++	wuji_fbcon_mark("root: handing wujiufs0 to vfs_mountroot\n");
 +	return 0;
 +}
 diff --git a/bsd/dev/wuji_ufs_extents.h b/bsd/dev/wuji_ufs_extents.h
@@ -2672,10 +2682,10 @@ index 0000000..739b038
 +};
 diff --git a/bsd/dev/wuji_ufs_support.c b/bsd/dev/wuji_ufs_support.c
 new file mode 100644
-index 0000000..5e20e2e
+index 0000000..3723a03
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs_support.c
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,119 @@
 +/*
 + * WUJI UFS SUPPORT - board externs for wuji_ufs.c (offline bring-up stage).
 + * fbcon markers degrade to printf; sc536/debugger gates closed; minimal static
@@ -2731,7 +2741,54 @@ index 0000000..5e20e2e
 +}
 +
 +__attribute__((weak)) void wuji_panic_snapshot_append_to_log(void) {}
-+__attribute__((weak)) int wuji_owner_crypto_ready(void) { return 0; }
++/*
++ * Real readiness of the libkern crypto bridge that wuji_vr uses.
++ * SHA256_Init/Update/Final and SHA384_Init/Update/Final (corecrypto_sha2.c), rsa_make_pub /
++ * rsa_verify_pkcs1v15 (corecrypto_rsa.c) all dispatch through g_crypto_funcs,
++ * which com.apple.kec.corecrypto installs with register_crypto_functions() when it
++ * starts. Every pointer those wrappers dereference must be non-NULL, otherwise the
++ * verifier would fault instead of failing closed. Strong definition on purpose
++ * (a weak definition becomes a chained-fixups import XnuPrelink rejects).
++ */
++#include <libkern/crypto/register_crypto.h>
++extern crypto_functions_t g_crypto_funcs;
++
++int wuji_owner_crypto_ready(void);
++int
++wuji_owner_crypto_ready(void)
++{
++	static int reported;
++	const char *missing = NULL;
++	crypto_functions_t f = g_crypto_funcs;
++
++	if (f == NULL) {
++		missing = "g_crypto_funcs";
++	} else if (f->ccdigest_init_fn == NULL || f->ccdigest_update_fn == NULL) {
++		missing = "ccdigest_init/update";
++	} else if (f->ccsha256_di == NULL) {
++		missing = "ccsha256_di";
++	} else if (f->ccsha384_di == NULL) {
++		missing = "ccsha384_di";
++	} else if (f->ccrsa_make_pub_fn == NULL) {
++		missing = "ccrsa_make_pub_fn";
++	} else if (f->ccrsa_verify_pkcs1v15_fn == NULL) {
++		missing = "ccrsa_verify_pkcs1v15_fn";
++	}
++	if (missing != NULL) {
++		if (!reported) {
++			reported = 1;
++			wuji_fbcon_mark("vr: crypto missing ");
++			wuji_fbcon_mark(missing);
++			wuji_fbcon_mark("\n");
++		}
++		return 0;
++	}
++	if (reported != 2) {
++		reported = 2;
++		wuji_fbcon_mark("vr: crypto ready (g_crypto_funcs)\n");
++	}
++	return 1;
++}
 +__attribute__((weak)) int wuji_owner_publish_mounted_boot_manifest(const char *path)
 +{
 +	(void)path;
@@ -3125,10 +3182,10 @@ index 0000000..00204cc
 +#endif
 diff --git a/bsd/dev/wuji_verified_root_runtime.inc b/bsd/dev/wuji_verified_root_runtime.inc
 new file mode 100644
-index 0000000..d7b048a
+index 0000000..7b04bf1
 --- /dev/null
 +++ b/bsd/dev/wuji_verified_root_runtime.inc
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,166 @@
 +/* Included only in wuji_ufs.c, after its read-only file-block transport. */
 +extern const struct vr_crypto vr_xnu_crypto;
 +extern int wuji_owner_crypto_ready(void);
@@ -3196,7 +3253,7 @@ index 0000000..d7b048a
 +    const char *phase = "header";
 +    wuji_vr_discard();
 +    if (!wuji_owner_crypto_ready()) {
-+        wuji_fbcon_mark("vr: crypto not ready");
++        wuji_fbcon_mark("vr: crypto not ready\n");
 +        return EAUTH;
 +    }
 +    if (
@@ -3247,10 +3304,12 @@ index 0000000..d7b048a
 +        wuji_ufs_hex("vr: scan elapsed ms", elapsed / 1000000);
 +    }
 +    wuji_vr[0].authenticated = wuji_vr[1].authenticated = 1;
++    wuji_fbcon_mark("vr: both windows authenticated\n");
 +    return 0;
 +fail:
 +    wuji_fbcon_mark("vr: failed ");
 +    wuji_fbcon_mark(phase);
++    wuji_fbcon_mark("\n");
 +    wuji_ufs_hex("vr: error", EAUTH);
 +    wuji_vr_discard();
 +    return EAUTH;
