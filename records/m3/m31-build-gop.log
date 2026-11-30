@@ -1,0 +1,42 @@
+unixnu: on Linux the kernel step uses the toolchain of scripts/linux/setup-toolchain.py; --skip-setup and seed-data-grow need macOS hdiutil
+== submodules /home/lev/unixnu-work/UniXNU
+== tree /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree
+== kernel preflight: 8 selected components - archive inputs present
+== kernel: XNU
+== kernel: prepare storage headers
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/prepare-storage-headers.py
+== kernel: archive-01-build-corecrypto-14
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-corecrypto-14.py
+== kernel: archive-02-build-corecrypto-14
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-corecrypto-14.py --namespace
+== kernel: component-ArmDTPlatform
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-arm-driver.py ArmDTPlatform
+== kernel: component-ArmCpu
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-arm-driver.py ArmCpu
+== kernel: component-SoftwareAES
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-arm-driver.py SoftwareAES
+== kernel: archive-06-build-software-aes-bindings
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-software-aes-bindings.py
+== kernel: archive-07-build-mockfs-fixture
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-mockfs-fixture.py
+== kernel: archive-08-build-libpthread-kernel
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-libpthread-kernel.py
+== kernel: component-AppleKeyStoreState
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-arm-driver.py AppleKeyStoreState
+== kernel: archive-10-build-gop-legacy-display
++ python3 /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-gop-legacy-display.py
+No reference candidate available
+Traceback (most recent call last):
+  File "/home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-gop-legacy-display.py", line 21, in <module>
+    print(run(['python3',ROOT/'scripts/audit-mobile-graphics-legacy.py'],text=True),end='')
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/build-gop-legacy-display.py", line 17, in run
+    def run(cmd,**kw):return subprocess.check_output([str(x) for x in cmd],timeout=90,**kw)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 466, in check_output
+    return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 571, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '['python3', '/home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/tree/scripts/audit-mobile-graphics-legacy.py']' returned non-zero exit status 1.
+unixnu: python3 failed (1); full log: /home/lev/unixnu-work/UniXNU/out/wuji/ipados-17.7.11-21H461/wuji/logs/archive-10-build-gop-legacy-display.log

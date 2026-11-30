@@ -32,6 +32,7 @@ archives = [
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
+  "build-gop-legacy-display.py",
 ]
 
 [device_tree]
@@ -131,6 +132,7 @@ archives = [
   "build-libpthread-kernel.py",
   "component:SoftwareAES",
   "component:AppleKeyStoreState",
+  "build-gop-legacy-display.py",
 ]
 
 [os_overrides."macos-27.3-26C5035r".payload]
