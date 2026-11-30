@@ -52,6 +52,11 @@ public:
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));return request;
  }
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+2960,sizeof(next));return next;
+ }
  // The real normal scanout backend removes its pending head before calling
  // slot 295. Slot 312 is a discard path (terminal state 8), not presentation.
  // The queue is a tail queue (head at +5480, tail pointer at +5488, each request's next at +2960 and previous-link at +2968): taking the head
@@ -197,153 +202,34 @@ require(read(0xfffffff005777e9c,16)==bytes.fromhex('080040f908e142f900013fd6c000
 asm=OUT/'original-bindings.S';asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name,va in sorted(bindings.items())))
 sdk=run(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
 run(['xcrun','clang','-target',TRIPLE,'-isysroot',sdk,'-c',asm,'-o',OUT/'original-bindings.o'])
-llvm=Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin';late=OUT/'NativeLegacyDisplay.late.o'
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp',obj,late])
-def code(data,info):
-    sec=next(s for g in info['segments'] for s in g['sections'] if s['name']=='__text');return data[sec['fileoff']:sec['fileoff']+sec['size']]
-require(code(raw,image)==code(late.read_bytes(),macho(late.read_bytes())),'Only owned initializer section registration changes')
-r=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-cmd=[];args=r['arguments'];i=0;source=ROOT/'kits/sheng/LegacyDisplayProbe.cpp'
-while i<len(args):
-    value=args[i]
-    if value==r['file']:cmd.append(str(source))
-    elif value=='-o':cmd+=['-o',str(OUT/'LegacyDisplayProbe.o')];i+=1
-    elif value=='-Xclang' and args[i+1].startswith('-W'):i+=1
-    elif not value.startswith('-W'):cmd.append(value)
-    i+=1
-cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier','-Wno-c99-designator','-Wno-reorder-init-list',
-      '-Wno-deprecated-enum-enum-conversion','-I',str(ROOT/'.cache/xnu-work/osfmk')]
-run(cmd,cwd=r['directory'])
-hid_source=ROOT/'kits/sheng/HidInputProbe.cpp'
-hid_obj=OUT/'HidInputProbe.o'
-hid_cmd=[str(hid_source) if str(arg)==str(source) else str(hid_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]
-run(hid_cmd,cwd=r['directory'])
-keystore_source=ROOT/'kits/sheng/KeyStoreProbe.cpp'
-keystore_obj=OUT/'KeyStoreProbe.o'
-keystore_cmd=[str(keystore_source) if str(arg)==str(source) else str(keystore_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]
-run(keystore_cmd,cwd=r['directory'])
-process_source=ROOT/'kits/sheng/BootProcessProbe.c'
-process_obj=OUT/'BootProcessProbe.o'
-pr=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
-process_cmd=[];pa=pr['arguments'];j=0
-while j<len(pa):
-    value=pa[j]
-    if value==pr['file']:process_cmd.append(str(process_source))
-    elif value in ('-o','-MF','-MT','-MJ'):
-        if value=='-o':process_cmd+=['-o',str(process_obj)]
-        j+=1
-    elif value=='-Xclang' and pa[j+1].startswith('-W'):j+=1
-    elif not value.startswith('-W'):process_cmd.append(value)
-    j+=1
-process_cmd+=['-Wall','-Wextra','-Werror','-mgeneral-regs-only','-I',str(ROOT/'.cache/xnu-work/osfmk')]
-run(process_cmd,cwd=pr['directory'])
-trace_source=ROOT/'kits/sheng/BootUiTraceProbe.c'
-trace_obj=OUT/'BootUiTraceProbe.o'
-trace_cmd=[str(trace_source) if arg==str(process_source) else str(trace_obj) if arg==str(process_obj) else arg for arg in process_cmd]
-run(trace_cmd,cwd=pr['directory'])
-# UFS diagnostic log writer (log=1) and the guarded fastboot reset (autoreset=<seconds>).
-log_source=ROOT/'kits/sheng/BootLog.c'
-log_obj=OUT/'BootLog.o'
-run([str(log_source) if arg==str(process_source) else str(log_obj) if arg==str(process_obj) else arg for arg in process_cmd]+['-I',str(ROOT/'kits/sheng')],cwd=pr['directory'])
-reset_source=ROOT/'kits/sheng/BootReset.c'
-reset_obj=OUT/'BootReset.o'
-run([str(reset_source) if arg==str(process_source) else str(reset_obj) if arg==str(process_obj) else arg for arg in process_cmd]+['-I',str(ROOT/'kits/sheng')],cwd=pr['directory'])
-# Default-off touch bring-up: C++ board probe plus the generic GENI SPI and Novatek protocol/touch libraries, compiled with the
-# kernel C flags, and the firmware object generated from the copy kept outside Git.
-cmd+=['-I',str(ROOT/'kits/sheng'),'-I',str(ROOT/'kits/Sm8550Platform'),'-I',str(ROOT/'drivers/QcomGeniSpi'),'-I',str(ROOT/'drivers/ShengNovatekTouch'),'-I',str(ROOT/'drivers/ShengUfs')]
-touch_dir=OUT/'touch';touch_dir.mkdir(exist_ok=True)
-touch_cpp=ROOT/'kits/sheng/TouchProbe.cpp';touch_cpp_obj=touch_dir/'TouchProbe.o'
-cpufreq_cpp=ROOT/'kits/sheng/CpuFreqProbe.cpp';cpufreq_obj=touch_dir/'CpuFreqProbe.o'
-gpupower_cpp=ROOT/'kits/sheng/GpuPowerProbe.cpp';gpupower_obj=touch_dir/'GpuPowerProbe.o'
-wifi_cpp=ROOT/'kits/sheng/WifiProbe.cpp';wifi_obj=touch_dir/'WifiProbe.o'
-# The WiFi network side (interface, registry entries, Apple80211 requests): its classes are registered late, like the brightness service's.
-wifinet_cpp=ROOT/'kits/sheng/WifiNet.cpp';wifinet_obj=touch_dir/'WifiNet.o';wifinet_late=touch_dir/'WifiNet.late.o'
-# The WiFi module (Ath12kWifi): the board code includes its interface header, and its objects join the archive.
-import os
-nativewifi=Path(os.environ.get('ATH12K_WIFI_DIR') or os.environ.get('NATIVE_WIFI_DIR') or ROOT/'drivers/Ath12kWifi')
-require((nativewifi/'include/nw_abi.h').exists(),'Ath12kWifi module directory (set ATH12K_WIFI_DIR)')
-# The audio DSP bring-up (adsp): the driver and its protocol cores (firmware images, SMEM, SMP2P, GLINK, AOSS QMP, RPMh). The
-# firmware file reader is BSD code and is built with the boot progress archive; the FAT reader it uses for the firmware partition is here.
-adsp_cpp=ROOT/'kits/sheng/AdspProbe.cpp';adsp_obj=touch_dir/'AdspProbe.o'
-adsp_c=[ROOT/'kits/sheng'/(n+'.c') for n in ('QcomMdt','FatVolume','QcomQrtr','ShengQrtr','QcomSmem','QcomSmp2p','QcomGlink','QcomQmp','QcomRpmh','ShengBattmgr','ShengGpr','ShengAudioReach','ShengCs35l43','MhiBoot')]
-# Speaker playback (audio): amplifiers over I2C, then the speaker graphs on the audio DSP.
-audio_cpp=ROOT/'kits/sheng/AudioProbe.cpp';audio_obj=touch_dir/'AudioProbe.o'
-buttons_cpp=ROOT/'kits/sheng/ButtonProbe.cpp';buttons_obj=touch_dir/'ButtonProbe.o'
-backlight_cpp=ROOT/'kits/sheng/BacklightProbe.cpp';backlight_obj=touch_dir/'BacklightProbe.o'
-dpu_cpp=ROOT/'kits/sheng/DisplayTimingProbe.cpp';dpu_obj=touch_dir/'DisplayTimingProbe.o'
-# The brightness service class: its static initializer leaves __mod_init_func and runs from BacklightProbe.cpp between preModLoad and
-# postModLoad, as the other late classes do.
-backlight_class_cpp=ROOT/'kits/sheng/AppleARMBacklight.cpp';backlight_class_obj=touch_dir/'AppleARMBacklight.o'
-backlight_class_late=touch_dir/'AppleARMBacklight.late.o'
-# The battery power source (battery, values from the audio DSP's battery manager): its class is staged the same way.
-battery_cpp=ROOT/'kits/sheng/BatteryProbe.cpp';battery_obj=touch_dir/'BatteryProbe.o'
-battery_class_cpp=ROOT/'kits/sheng/ShengBattery.cpp';battery_class_obj=touch_dir/'ShengBattery.o'
-battery_class_late=touch_dir/'ShengBattery.late.o'
-# The audio service class the audio server plug-in opens (audio): staged the same way.
-audio_class_cpp=ROOT/'kits/sheng/ShengAudioService.cpp';audio_class_obj=touch_dir/'ShengAudioService.o'
-audio_class_late=touch_dir/'ShengAudioService.late.o'
-# The event-driven GENI I2C core the brightness service drives its two engines with.
-backlight_c=[ROOT/'kits/sheng/GeniI2c.c']
-run([str(touch_cpp) if str(arg)==str(source) else str(touch_cpp_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(gpupower_cpp) if str(arg)==str(source) else str(gpupower_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+['-I',str(ROOT/'drivers/Adreno740'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'kits/AdrenoFirmware'),'-I',str(ROOT/'kits/AdrenoPM4')],cwd=r['directory'])
-run([str(cpufreq_cpp) if str(arg)==str(source) else str(cpufreq_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(wifi_cpp) if str(arg)==str(source) else str(wifi_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+['-I',str(nativewifi/'include')],cwd=r['directory'])
-run([str(wifinet_cpp) if str(arg)==str(source) else str(wifinet_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+['-I',str(nativewifi/'include')],cwd=r['directory'])
-run([str(adsp_cpp) if str(arg)==str(source) else str(adsp_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(audio_cpp) if str(arg)==str(source) else str(audio_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(buttons_cpp) if str(arg)==str(source) else str(buttons_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(backlight_cpp) if str(arg)==str(source) else str(backlight_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(dpu_cpp) if str(arg)==str(source) else str(dpu_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(backlight_class_cpp) if str(arg)==str(source) else str(backlight_class_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(battery_cpp) if str(arg)==str(source) else str(battery_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(battery_class_cpp) if str(arg)==str(source) else str(battery_class_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-run([str(audio_class_cpp) if str(arg)==str(source) else str(audio_class_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-print(run(['python3',ROOT/'scripts/gen-touch-firmware.py'],text=True),end='')
-touch_c=[ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/ShengNovatekTouch/NvtProtocol.c',
-         ROOT/'drivers/ShengNovatekTouch/NvtTouchCore.c',ROOT/'build/native-touch/NvtFirmware.c']
-touch_objs=[]
-for src in touch_c+adsp_c+backlight_c:
-    obj=touch_dir/(src.stem+'.o');touch_objs.append(obj)
-    run([str(src) if arg==str(process_source) else str(obj) if arg==str(process_obj) else arg for arg in process_cmd],cwd=pr['directory'])
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_AppleARMBacklight.cpp',
-     backlight_class_obj,backlight_class_late])
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',wifinet_obj,wifinet_late])
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp',
-     battery_class_obj,battery_class_late])
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
-     audio_class_obj,audio_class_late])
-wifi_module_objs=[Path(l.split(' ',1)[1]) for l in subprocess.check_output(['python3',ROOT/'scripts/build-ath12k-wifi.py',nativewifi,touch_dir/'ath12k-wifi'],text=True,timeout=600).splitlines() if l.startswith('OBJ ')]
-archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
-print(run(['python3',ROOT/'scripts/build-sheng-hid-input.py'],text=True),end='')
-hid_dir=ROOT/'build/sheng-hid-input'
-print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeKeyStoreEvents'],text=True),end='')
-keyevents=ROOT/'build/apple-key-store-state'
-keyevents_late=keyevents/'NativeKeyStoreEvents.late.o'
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
-     '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
-     keyevents/'NativeKeyStoreEvents.o',keyevents_late])
-require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
-        code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
-run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',hid_obj,keystore_obj,process_obj,trace_obj,log_obj,reset_obj,
-     hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',keyevents_late,touch_cpp_obj,cpufreq_obj,gpupower_obj,wifi_obj,wifinet_late,adsp_obj,audio_obj,buttons_obj,backlight_obj,dpu_obj,backlight_class_late,battery_obj,battery_class_late,audio_class_late,*touch_objs,*wifi_module_objs])
-sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
-         ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,hid_source,keystore_source,process_source,trace_source,log_source,reset_source,ROOT/'kits/sheng/BootResetCore.h',ROOT/'kits/sheng/BootUiTraceCore.h',ROOT/'kits/sheng/BootUiTraceDetails.h',
-         ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',
-         ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',touch_cpp,cpufreq_cpp,wifi_cpp,adsp_cpp,*adsp_c,audio_cpp,buttons_cpp,backlight_cpp,backlight_class_cpp,*backlight_c,ROOT/'kits/sheng/GeniI2c.h',battery_cpp,battery_class_cpp,audio_class_cpp,ROOT/'kits/sheng/TouchBoard.h',
-         ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/QcomGeniSpi/GeniSpi.h',ROOT/'drivers/ShengNovatekTouch/NvtProtocol.c',
-         ROOT/'drivers/ShengNovatekTouch/NvtProtocol.h',ROOT/'drivers/ShengNovatekTouch/NvtTouchCore.c',ROOT/'drivers/ShengNovatekTouch/NvtTouchCore.h']
-print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
-gop=ROOT/'build/native-gop-presenter';gop_late=gop/'NativeGOPPresenter.late.o'
-run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
-     gop/'NativeGOPPresenter.o',gop_late])
-require(code((gop/'NativeGOPPresenter.o').read_bytes(),macho((gop/'NativeGOPPresenter.o').read_bytes()))==
-        code(gop_late.read_bytes(),macho(gop_late.read_bytes())),'Owned presenter instructions unchanged by late init staging')
-run(['xcrun','ar','rcs',archive,gop_late])
-sources.extend([ROOT/'drivers/GopFramebuffer/NativeGOPPresenter.cpp',ROOT/'drivers/GopFramebuffer/NativeGOPWire.h'])
-(OUT/'build-report.json').write_text(json.dumps(dict(
-    source_sha256={str(p.relative_to(ROOT)):sha(p) for p in sources},generated_abi_sha256=sha(OUT/'OriginalLegacyFramebufferABI.h'),
-    original_candidate_sha256=sha(candidate),original_audit_sha256=sha(ROOT/'build/display-analysis/mobile-graphics-legacy-abi.json'),
-    compiled_object_sha256=sha(obj),late_object_sha256=sha(late),archive_sha256=sha(archive),
-    bindings={n:hex(v) for n,v in bindings.items()},virtual_entries=358,owned_entries=owned,inherited_native_entries=native,
-    guarded_backend_leaves=[i for i in pure if i not in (213,337)],original_instructions_modified=False,driver_initialized=False,display_presented=False,desktop=False),indent=2)+'\n')
-print('Built genuine original Legacy inheritance/dispatch; seven backend leaves still guarded, runtime lifecycle unqualified')
+late = OUT / 'NativeLegacyDisplay.late.o'
+import sys as _sys
+_sys.path.insert(0, str(ROOT / 'scripts'))
+from macho_late_init import late_init_object
+late_init_object(obj, late, '__GLOBAL__sub_I_NativeLegacyDisplay.cpp')
+def code(data, info):
+    sec = next(s for g in info['segments'] for s in g['sections'] if s['name'] == '__text')
+    return data[sec['fileoff']:sec['fileoff'] + sec['size']]
+require(code(raw, image) == code(late.read_bytes(), macho(late.read_bytes())), 'Only owned initializer section registration changes')
+# Display-only archive for wuji M3.1: the driver object, its late-init variant and the original bindings.
+archive = OUT / 'libNativeLegacyDisplay.late.a'
+archive.unlink(missing_ok=True)
+subprocess.run(['xcrun', 'libtool', '-static', '-o', archive, late, OUT / 'original-bindings.o'], check=True)
+early = OUT / 'libNativeLegacyDisplay.a'
+early.unlink(missing_ok=True)
+subprocess.run(['xcrun', 'libtool', '-static', '-o', early, obj, OUT / 'original-bindings.o'], check=True)
+report = {
+    'source_sha256': {
+        'drivers/GopFramebuffer/NativeLegacyDisplay.cpp': sha(ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'),
+    },
+    'candidate_sha256': audit['candidate_sha256'],
+    'compiled_object_sha256': sha(obj),
+    'late_object_sha256': sha(late),
+    'archive_sha256': sha(archive),
+    'early_archive_sha256': sha(early),
+    'vtable_slots': 358,
+    'abstract_slots': pure,
+    'scope': 'display only: sheng probe objects (touch/wifi/adsp/audio/backlight/battery/buttons) intentionally excluded for wuji M3.1',
+}
+(OUT / 'build-report.json').write_text(json.dumps(report, indent=1) + '\n')
+print('wuji legacy display archive:', archive, '+', early)

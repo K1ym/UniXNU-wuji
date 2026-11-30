@@ -1,0 +1,341 @@
+/*
+ * WUJI RAM ROOT (read-only block device backed by RAM staged by the loader)
+ *
+ * The boot shim copies the root image from the boot image to a fixed physical
+ * address before firmware starts, and leaves a small handoff record one page
+ * below it:
+ *
+ *   0xD0FFF000  { u32 magic = 'PDRD' (0x44524450), u32 reserved,
+ *                 u64 size, u64 reserved }
+ *   0xD1000000  root image bytes (the whole region is DRAM, 32 MiB window)
+ *
+ * This file publishes the image as the BSD disk wujird0 so that vfs_mountroot
+ * can mount it (mockfs does that for a root that is a single executable, or for
+ * the bounded "N4KROOT" container).  Nothing here touches the flash: the UFS
+ * variant of this skeleton replaces wuji_rd_read() with polled SCSI reads.
+ *
+ * The device serves 512-byte logical sectors (DEV_BSIZE); the image itself is
+ * 4 KiB aligned and the kernel copies through an uncached mapping, so no cache
+ * maintenance is required on either side of the copy.
+ *
+ * Root on it with the boot argument rd=wujird0.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/buf.h>
+#include <sys/buf_internal.h>   /* struct buf is private in this kernel */
+#include <sys/conf.h>
+#include <sys/disk.h>
+#include <sys/errno.h>
+#include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <miscfs/devfs/devfs.h>
+#include <machine/machine_routines.h>
+#include <kern/locks.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+
+#define WUJI_RD_HDR_PA   0xD0FFF000ULL
+#define WUJI_RD_DATA_PA  0xD1000000ULL
+#define WUJI_RD_WINDOW   (32ULL * 1024 * 1024)
+
+#define WUJI_RD_MAGIC    0x44524450U     /* "PDRD" */
+
+/* This kernel exports biodone() but only declares the buf_biodone() alias, and
+ * the arm64 machine_routines header is not reachable through <machine/...>. */
+/* the kernel exports the KPI name, biodone() itself is not linked */
+extern vm_offset_t ml_io_map(vm_offset_t paddr, vm_size_t size);
+extern void wuji_fbcon_mark(const char *s);
+
+struct wuji_rd_handoff {
+	uint32_t magic;
+	uint32_t reserved;
+	uint64_t size;
+	uint64_t reserved2;
+};
+
+static struct {
+	boolean_t   ready;
+	uint64_t    size;          /* bytes of staged image, 512-byte multiple */
+	uint32_t    nblocks;       /* 512-byte blocks */
+	vm_offset_t base;          /* kernel mapping of WUJI_RD_DATA_PA */
+	dev_t       bdev;
+	int         bmajor;
+	int         cmajor;
+} wuji_rd;
+
+static LCK_GRP_DECLARE(wuji_rd_lock_grp, "wuji-rd");
+static LCK_MTX_DECLARE(wuji_rd_lock, &wuji_rd_lock_grp);
+
+/* ---- block device entry points ---------------------------------------- */
+
+static int
+wuji_rd_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+{
+	wuji_fbcon_mark("[rd] open enter\n");
+	if (!wuji_rd.ready) {
+		wuji_fbcon_mark("[rd] open not ready\n");
+		return ENXIO;
+	}
+	if ((flags & FWRITE) != 0) {
+		return EROFS;
+	}
+	return 0;
+}
+
+static int
+wuji_rd_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+    __unused struct proc *p)
+{
+	return 0;
+}
+
+static void
+wuji_rd_strategy(struct buf *bp)
+{
+	uint64_t offset;
+	uint64_t length;
+	caddr_t vaddr = NULL;
+
+	if (!wuji_rd.ready) {
+		buf_seterror(bp, ENXIO);
+		goto done;
+	}
+	if ((buf_flags(bp) & B_READ) == 0) {
+		buf_seterror(bp, EROFS);
+		goto done;
+	}
+
+	offset = (uint64_t)buf_blkno(bp) * (uint64_t)DEV_BSIZE;
+	length = (uint64_t)buf_count(bp);
+
+	if (length > WUJI_RD_WINDOW || offset > wuji_rd.size ||
+	    length > wuji_rd.size - offset) {
+		buf_seterror(bp, EIO);
+		buf_setresid(bp, buf_count(bp));
+		goto done;
+	}
+
+	/*
+	 * I/O arriving from the cluster layer carries a UPL rather than a kernel
+	 * address, so bp->b_datap is NULL; the data pointer only exists after
+	 * buf_map().  Copying through b_datap faults at address zero.
+	 */
+	if (buf_map(bp, &vaddr) != 0 || vaddr == NULL) {
+		wuji_fbcon_mark("[rd] map failed\n");
+		buf_seterror(bp, EIO);
+		buf_setresid(bp, buf_count(bp));
+		goto done;
+	}
+
+	/* The mapping is uncached, so a plain copy is the whole transfer. */
+	bcopy((const void *)(wuji_rd.base + (vm_offset_t)offset), (void *)vaddr,
+	    (size_t)length);
+	buf_unmap(bp);
+	buf_setresid(bp, 0);
+
+done:
+	buf_biodone(bp);
+}
+
+static int
+wuji_rd_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = DEV_BSIZE;
+		return 0;
+
+	case DKIOCSETBLOCKSIZE:
+		/* spec_open() temporarily switches the device to 512 byte sectors and
+		 * then switches it back; a device that refuses either call makes the
+		 * open fail with ENXIO and bdevvp() panics. We only ever speak 512. */
+		if (*(uint32_t *)data != DEV_BSIZE) {
+			return EINVAL;
+		}
+		return 0;
+
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = wuji_rd.nblocks;
+		return 0;
+
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+	case DKIOCGETMAXSEGMENTCOUNTREAD:
+		*(uint64_t *)data = WUJI_RD_WINDOW / DEV_BSIZE;
+		return 0;
+
+	case DKIOCGETMAXBLOCKCOUNTWRITE:
+	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+		*(uint64_t *)data = 0;
+		return 0;
+
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = PAGE_SIZE;
+		return 0;
+
+	case DKIOCGETMEMDEVINFO:
+		/* Not a memory device from the vnode's point of view: mockfs then
+		 * reads through the normal strategy path. */
+		return EINVAL;
+
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0;
+		return 0;
+
+	case DKIOCISFORMATTED:
+		*(uint32_t *)data = 1;
+		return 0;
+
+	case DKIOCGETBSDUNIT:
+		*(uint32_t *)data = 0;
+		return 0;
+
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+wuji_rd_psize(__unused dev_t dev)
+{
+	if (!wuji_rd.ready) {
+		return -1;
+	}
+	return (int)MIN(wuji_rd.nblocks, (uint32_t)0x7FFFFFFF);
+}
+
+static int
+wuji_rd_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	return physio(wuji_rd_strategy, NULL, dev, B_READ, minphys, uio, DEV_BSIZE);
+}
+
+static int
+wuji_rd_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
+{
+	return EROFS;
+}
+
+static const struct bdevsw wuji_rd_bdevsw = {
+	.d_open     = wuji_rd_open,
+	.d_close    = wuji_rd_close,
+	.d_strategy = wuji_rd_strategy,
+	.d_ioctl    = wuji_rd_ioctl,
+	.d_dump     = eno_dump,
+	.d_psize    = wuji_rd_psize,
+	.d_type     = D_DISK,
+};
+
+static const struct cdevsw wuji_rd_cdevsw = {
+	.d_open       = wuji_rd_open,
+	.d_close      = wuji_rd_close,
+	.d_read       = wuji_rd_read,
+	.d_write      = wuji_rd_write,
+	.d_ioctl      = wuji_rd_ioctl,
+	.d_stop       = eno_stop,
+	.d_reset      = eno_reset,
+	.d_ttys       = NULL,
+	.d_select     = eno_select,
+	.d_mmap       = eno_mmap,
+	.d_strategy   = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type       = D_DISK,
+};
+
+/* ---- probe and registration ------------------------------------------- */
+
+static int
+wuji_rd_probe(void)
+{
+	const struct wuji_rd_handoff *handoff;
+	vm_offset_t hdr;
+	uint64_t size;
+
+	wuji_fbcon_mark("rd: probe enter");
+	hdr = ml_io_map(WUJI_RD_HDR_PA, PAGE_SIZE);
+	wuji_fbcon_mark(hdr ? "rd: header mapped" : "rd: header map failed");
+	if (hdr == 0) {
+		return ENOMEM;
+	}
+	handoff = (const struct wuji_rd_handoff *)hdr;
+
+	if (handoff->magic != WUJI_RD_MAGIC) {
+		printf("WUJI-RD: no handoff record at 0x%llx (magic 0x%x)\n",
+		    (uint64_t)WUJI_RD_HDR_PA, handoff->magic);
+		/*
+		 * The page came from io_submap via ml_io_map(); freeing it through
+		 * kernel_map would delete the submap's permanent reservation and
+		 * panic in vm_map_delete.  One page of IO space is cheap.
+		 */
+		return ENXIO;
+	}
+
+	size = handoff->size;
+
+	if (size == 0 || size > WUJI_RD_WINDOW || (size & (DEV_BSIZE - 1)) != 0) {
+		printf("WUJI-RD: staged size 0x%llx is not usable\n", size);
+		return EINVAL;
+	}
+
+	wuji_fbcon_mark("rd: magic ok");
+	wuji_rd.base = ml_io_map(WUJI_RD_DATA_PA, (vm_size_t)size);
+	wuji_fbcon_mark(wuji_rd.base ? "rd: data mapped" : "rd: data map failed");
+	if (wuji_rd.base == 0) {
+		printf("WUJI-RD: cannot map the staged image\n");
+		return ENOMEM;
+	}
+
+	wuji_rd.size = size;
+	wuji_rd.nblocks = (uint32_t)(size / DEV_BSIZE);
+
+	wuji_rd.bmajor = bdevsw_add(-1, &wuji_rd_bdevsw);
+	if (wuji_rd.bmajor < 0) {
+		printf("WUJI-RD: no free block device slot\n");
+		return ENXIO;
+	}
+	wuji_rd.cmajor = cdevsw_add_with_bdev(-1, &wuji_rd_cdevsw, wuji_rd.bmajor);
+	if (wuji_rd.cmajor < 0) {
+		printf("WUJI-RD: no free character device slot\n");
+		return ENXIO;
+	}
+
+	wuji_rd.bdev = makedev(wuji_rd.bmajor, 0);
+	devfs_make_node(wuji_rd.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "wujird0");
+	devfs_make_node(makedev(wuji_rd.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640,
+	    "rwujird0");
+
+	wuji_rd.ready = TRUE;
+
+	printf("WUJI-RD: %llu KiB staged at 0x%llx, wujird0 major %d, read-only\n",
+	    size >> 10, (uint64_t)WUJI_RD_DATA_PA, wuji_rd.bmajor);
+	return 0;
+}
+
+/*
+ * Called from IOFindBSDRoot() when the boot argument names this device.  The
+ * first call does the probe, later calls just hand back the device number.
+ */
+int wuji_rd_rootdev(dev_t *dev);
+
+int
+wuji_rd_rootdev(dev_t *dev)
+{
+	int error;
+
+	lck_mtx_lock(&wuji_rd_lock);
+	if (!wuji_rd.ready) {
+		error = wuji_rd_probe();
+		if (error) {
+			lck_mtx_unlock(&wuji_rd_lock);
+			return error;
+		}
+	}
+	*dev = wuji_rd.bdev;
+	lck_mtx_unlock(&wuji_rd_lock);
+	return 0;
+}

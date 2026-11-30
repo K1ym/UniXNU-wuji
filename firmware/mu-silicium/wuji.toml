@@ -5,8 +5,8 @@
 requires_kernel_header = true
 
 [uefi_fd]
-base = 0xC6800000
-size = 0x400000
+base = 0xC6900000
+size = 0x300000
 
 [boot_image_kernel]
 kernel_compression = "gzip"

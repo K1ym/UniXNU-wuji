@@ -37,3 +37,30 @@ M1 firmware GOP (SimpleFbDxe).
   2. 'use of undeclared identifier queuedAfter' in NativeLegacyDisplay.cpp:607 - the generated ABI header does
      not provide queue helpers; revision skew between sheng's build-gop script and the pinned GopFramebuffer
      component (96c18349) needs alignment (porting task).
+
+## M3.1 final state this round
+- Full ABI chain cracked offline: candidate wiring (prelink kernel.json = emit plan), audit PASS
+  (358 slots, 9 abstract leaves), codegen OriginalLegacyFramebufferABI.h with queuedAfter,
+  driver compiles -Werror clean, archives build via libtool.
+- build-arm-driver.py upstream fix: -Wno-missing-designated-field-initializers appended
+  (drivers replay drops xnu -W flags; xnu-10063 kalloc.h needs the suppression).
+- LINK BLOCKER isolated precisely: cctools-port ld64-956.6 segfaults reproducibly when the
+  500KB NativeLegacyDisplay object enters the kernel link (with or without original-bindings.o
+  or late-init staging). Kernel links fine without it (hash 938034b verified). Plain and
+  transformed objects both crash; ld -r accepts them individually. NOT memory, NOT parallelism.
+  Needs: cctools-port investigation or upstream comparison of sheng's exact link inputs.
+- Separately noted: LD_KERNEL_ARCHIVES inclusion evidence inconsistent in some runs - the
+  archive sometimes missing from link entirely (make dependency caching). Both issues documented.
+
+## M3.2a wuji_ufs status
+- scripts/wuji_ufs.c.txt: full port of pudding_ufs.c (2573 lines): same SM8850 legacy-UTRL
+  takeover (no MCQ init), ufshc 0x1D84000/0x3000, apps-smmu 0x15000000 stream 0x60,
+  rd=wujiufs0, userdata bounds 5661992..61390842 with strict GPT CRC/GUID/bounds validation.
+- scripts/wuji_ufs_extents.h: MOCK_EXTENTS placeholder (clearly marked, replace from device FIEMAP).
+- wuji_verified_root*.h/inc: ported verbatim (device-independent).
+- scripts/patch-wuji-ufs.py: installs driver into xnu tree (conf/files + IOKitBSDInit hook).
+- scripts/wuji_ufs_support.c: documented offline stubs for board externs.
+- tests/test_wuji_ufs.c: 16 ASan/UBSan checks ALL PASS (GPT crc positive/negative, signature,
+  header-size bounds, crc32 vector, le round-trips, userdata entry GUID/bounds/edge cases).
+- TODO next round: run patch-wuji-ufs.py + kernel compile, extent overlap/segmented-read tests,
+  log-write whitelist tests.
