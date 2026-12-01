@@ -355,32 +355,38 @@ bool
 wuji_goodix_validate_thp_frame(const uint8_t *frame_buf, size_t frame_len,
                                struct wuji_thp_frame_meta *meta_out)
 {
-	if (!frame_buf || frame_len < GT9976_THP_HDR_LEN + 6U) {
+	struct wuji_thp_frame_meta m;
+	for (size_t i = 0; i < sizeof(m); i++) ((uint8_t *)&m)[i] = 0;
+	if (!frame_buf || frame_len < GT9976_THP_HDR_LEN) {
+		m.fail_reason = WUJI_THP_FAIL_FLEN;
+		if (meta_out) *meta_out = m;
 		return false;
 	}
-	uint16_t flen = 0;
-	if (!wuji_goodix_check_thp_hdr(frame_buf, &flen)) {
+	m.head_seq = rd_le16(frame_buf + 1U);
+	m.frame_len = rd_le16(frame_buf + 3U);
+	m.sub_cnt = frame_buf[10];
+	if (wuji_goodix_sum16(frame_buf, 14U) != rd_le16(frame_buf + 14U)) {
+		m.fail_reason = WUJI_THP_FAIL_HDRSUM;
+		if (meta_out) *meta_out = m;
 		return false;
 	}
-	if ((size_t)flen > frame_len || flen < GT9976_THP_HDR_LEN + 6U) {
+	uint16_t flen = m.frame_len;
+	if (flen <= GT9976_THP_HDR_LEN + 6U || flen > 10240U || (size_t)flen > frame_len) {
+		m.fail_reason = WUJI_THP_FAIL_FLEN;
+		if (meta_out) *meta_out = m;
 		return false;
 	}
 	/* Verified from TB324ZC libgdix_tsa.so ParseFramedataThp4 (0x17c8f8..0x17c904):
 	 * head_seq = le16(frame + 1), tail_seq = le16(frame + flen - 6).
 	 * Mismatch means GT9976N overwrote the SRAM buffer mid-SPI-read (torn frame -> discard!). */
-	uint16_t head_seq = rd_le16(frame_buf + 1U);
-	uint16_t tail_seq = rd_le16(frame_buf + (size_t)flen - 6U);
-	if (meta_out) {
-		meta_out->frame_len  = flen;
-		meta_out->head_seq   = head_seq;
-		meta_out->tail_seq   = tail_seq;
-		meta_out->sub_cnt    = frame_buf[10];
-		meta_out->pkg_type   = 0U;
-		meta_out->mutual_len = 0U;
-	}
-	if (head_seq != tail_seq) {
+	m.tail_seq = rd_le16(frame_buf + (size_t)flen - 6U);
+	if (m.head_seq != m.tail_seq) {
+		m.fail_reason = WUJI_THP_FAIL_SEQ;
+		if (meta_out) *meta_out = m;
 		return false;
 	}
+	m.fail_reason = WUJI_THP_FAIL_NONE;
+	if (meta_out) *meta_out = m;
 	return true;
 }
 
@@ -422,6 +428,7 @@ wuji_goodix_extract_thp_mutual_ex(const uint8_t *frame_buf, size_t frame_len,
 			}
 			off += (size_t)pkg_len;
 		}
+		meta.fail_reason = WUJI_THP_FAIL_SUB;
 		if (meta_out) *meta_out = meta;
 		return NULL;
 	}
@@ -432,6 +439,7 @@ wuji_goodix_extract_thp_mutual_ex(const uint8_t *frame_buf, size_t frame_len,
 		if (meta_out) *meta_out = meta;
 		return (const int16_t *)(frame_buf + GT9976_THP_HDR_LEN);
 	}
+	meta.fail_reason = WUJI_THP_FAIL_SUB;
 	if (meta_out) *meta_out = meta;
 	return NULL;
 }
@@ -1170,6 +1178,16 @@ uint32_t
 wuji_tlmm_build_gpio_cfg(uint32_t old_cfg, bool output, uint32_t pull, uint32_t drv_str)
 {
 	uint32_t cfg = (pull & 3U) | ((drv_str & 7U) << 6) | (output ? (1U << 9) : 0U);
+	if ((old_cfg & WUJI_TLMM_EGPIO_PRESENT) != 0U) {
+		cfg |= WUJI_TLMM_EGPIO_ENABLE;
+	}
+	return cfg;
+}
+
+uint32_t
+wuji_tlmm_build_func_cfg(uint32_t old_cfg, uint32_t func, uint32_t pull, uint32_t drv_str)
+{
+	uint32_t cfg = (pull & 3U) | ((func & 0xFU) << 2) | ((drv_str & 7U) << 6);
 	if ((old_cfg & WUJI_TLMM_EGPIO_PRESENT) != 0U) {
 		cfg |= WUJI_TLMM_EGPIO_ENABLE;
 	}

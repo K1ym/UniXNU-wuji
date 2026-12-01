@@ -639,3 +639,20 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho` (AMFI no-PMGR): `a533a483b8a344e5be888d4a327fe1df67e3aa3049760791a706fe09324b2851`
   - `kernel.macho.adt`: `fc3a30abbcfb7af821cda6005c0ce1a680970576d566e1f43465f993632ed850`
   - `payload.img` (verbose `-v vc-text=1`): `2b002bc9463fb1075505d696a98a892c8eebbf1bfd7bde5f2704781490cf2e57`
+
+### r36 (SM8850 GCC QUP4 clocks + QUP4 SE19 hardware SPI 9.6 MHz to eliminate THP4 read tearing + fail/seq/us diagnostics)
+- Real-hardware `r35` confirmed 0 ghost touches (`tch=0/0`), while `wuji: tch-cal: ok=0 torn=2160` pinpointed why no frames passed: bit-bang GPIO-SPI over Device-nGnRnE TLMM MMIO took ~20 ms per ~2.7 KB THP4 frame (>8.33 ms 120 Hz scan period), causing 100% mid-read SRAM overwrites (`head_seq != tail_seq`).
+- Offline verification against stock TB324ZC `gt9976n_thp_core.ko` (`goodix_thp_get_frame`, `goodix_poll_rawdata`), `gcc-canoe.ko`, `pinctrl-canoe.ko`, and `canoe_v2.dts`:
+  1. **THP4 header & tail-seq confirmed**: `goodix_thp_get_frame` + `goodix_poll_rawdata` + `libgdix_tsa.so` `ParseFramedataThp4` all agree on `sum16(hdr[0..13]) == le16(hdr[14..15])`, byte-length `flen = le16(hdr[3..4])`, and torn-frame guard `head_seq = le16(buf+1) == tail_seq = le16(buf+flen-6)`. GT9976N firmware on TB324ZC is pure THP raw-frame (`f=c=0x10474`).
+  2. **SM8850 GCC QUP4 SE19 clocks (`gcc-canoe.ko`, zero GDSC required)**: Program `gcc_qupv3_wrap4_s0_clk_src` RCG2 (`0x001A9014`) to 19.2 MHz `bi_tcxo` (`CFG=0, UPDATE=1`, zero PLL dependency), vote all 5 branches in `GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3` (`0x00152018` bits `[26:22] = 0x07C00000`), and poll `CLK_OFF == 0` on all 5 CBCRs (`0x23548`, `0x2354C`, `0x23550`, `0x23564`, `0xA9004`) BEFORE touching QUP4 MMIO (prevents SM8850 NoC hang).
+  3. **QUP4 SE19 hardware SPI (`0x01A80000` + wrapper `0x01AC0000`, `pinctrl-canoe.ko`)**: Mux `GPIO 48..51` to `func = 1` (`qup4_se0_l0..l3`, 6 mA, preserving `EGPIO_ENABLE` bit 12 via `wuji_tlmm_build_func_cfg()`), run `QcomGeniSpi` FIFO PIO at **9.6 MHz** (fallback **4.8 MHz**, ~2.3–4.5 ms per 2.7 KB frame < 8.33 ms scan period) with `gt_link_test` verification and automatic clean fallback to GPIO-SPI (overrideable via `wuji-touch-geni=0`).
+  4. **Exact rejection telemetry**: Added `fail_reason` (`1=hdrsum, 2=flen, 3=seq, 4=sub`), `hseq`, `tseq`, `bus`, and single-frame read duration `us` to single-line `wuji: tch-cal:`. `WujiHidInput` HID descriptor left 100% untouched.
+- Gate verification:
+  - Gate 1/2: `__mod_init_func` unchanged (`99 = 97+1+1`), `_geni_spi_init`, `_geni_spi_transfer`, `_wuji_tlmm_build_func_cfg`, `_wuji_goodix_validate_thp_frame`, `wuji: tch-cal:` verified; ADT `cpu0..cpu7` verified.
+  - Gate 3/4/5/6: Single verbose `payload.img` verified via `mcopy` (kernel + trustcache + ADT + handoff parity).
+  - Gate 7 & 8 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites PASS (`test_wuji_goodix_hid` **54/54**).
+- Artifacts:
+  - `kernel.macho` (raw): `ff724f5205ba847517c4d5e5367c59cbf0c16f8400dc11cf4e9646bdc516d8f0`
+  - `kernel.macho` (AMFI no-PMGR): `7a9465c6255aa2d69b2af48ac75be78e8f47648dfc2bc112ce6646dc915fcbcb`
+  - `kernel.macho.adt`: `2d76e2578256ff2572fc0d00f81d651997bfd94b0b4ffa7e5271bbdded82e2a0`
+  - `payload.img` (verbose `-v vc-text=1`): `9fcb1854bcf760acc7d3c2e5ca4cb356a64e43547aeeee87e49209ada560a966`

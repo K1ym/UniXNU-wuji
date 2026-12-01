@@ -410,6 +410,34 @@ main(void)
 		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1);
 		assert(f44.pts[0].x <= 25U && f44.pts[0].y <= 25U);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 46/46 PASS\n");
+	/* 12. r36 fail_reason diagnostics (1=hdrsum, 2=flen, 3=seq, 4=sub) & TLMM func mux EGPIO preservation */
+	{
+		uint8_t bad[64];
+		memset(bad, 0, sizeof(bad));
+		bad[0] = 0x80U; wr_le16(bad + 1U, 0x0102U); wr_le16(bad + 3U, 64U); bad[10] = 1U;
+		wr_le16(bad + 14U, (uint16_t)(wuji_goodix_sum16(bad, 14U) ^ 1U));
+		struct wuji_thp_frame_meta m;
+		assert(!wuji_goodix_validate_thp_frame(bad, sizeof(bad), &m) && m.fail_reason == WUJI_THP_FAIL_HDRSUM);
+
+		wr_le16(bad + 3U, 4000U); /* flen > buffer */
+		wr_le16(bad + 14U, wuji_goodix_sum16(bad, 14U));
+		assert(!wuji_goodix_validate_thp_frame(bad, sizeof(bad), &m) && m.fail_reason == WUJI_THP_FAIL_FLEN);
+
+		wr_le16(bad + 3U, 64U);
+		wr_le16(bad + 14U, wuji_goodix_sum16(bad, 14U));
+		wr_le16(bad + 64U - 6U, 0x0105U); /* tail_seq != head_seq */
+		assert(!wuji_goodix_validate_thp_frame(bad, sizeof(bad), &m) && m.fail_reason == WUJI_THP_FAIL_SEQ);
+		assert(m.head_seq == 0x0102U && m.tail_seq == 0x0105U);
+
+		wr_le16(bad + 64U - 6U, 0x0102U); /* valid seq, but no 0x000A sub-package */
+		wr_le16(bad + 16U, 20U); wr_le16(bad + 18U, GT9976_THP_PKG_SELF);
+		assert(wuji_goodix_extract_thp_mutual_ex(bad, sizeof(bad), 44U, 28U, &m) == NULL && m.fail_reason == WUJI_THP_FAIL_SUB);
+
+		/* GPIO 48..51 qup4_se0_l0..l3: func=1, pull=0, drv=2 (6mA), preserve EGPIO_ENABLE (bit 12) */
+		assert(wuji_tlmm_build_func_cfg(0x1B40U, 1U, 0U, 2U) == 0x1084U);
+		assert(wuji_tlmm_build_func_cfg(0x0940U, 1U, 0U, 2U) == 0x1084U);
+		assert(wuji_tlmm_build_func_cfg(0x0000U, 1U, 0U, 2U) == 0x0084U);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 54/54 PASS\n");
 	return 0;
 }

@@ -98,11 +98,18 @@ struct wuji_goodix_ic_info {
 	bool     valid;
 };
 
+#define WUJI_THP_FAIL_NONE       0U
+#define WUJI_THP_FAIL_HDRSUM     1U
+#define WUJI_THP_FAIL_FLEN       2U
+#define WUJI_THP_FAIL_SEQ        3U
+#define WUJI_THP_FAIL_SUB        4U
+
 struct wuji_thp_frame_meta {
 	uint16_t frame_len;
 	uint16_t head_seq;
 	uint16_t tail_seq;
 	uint8_t  sub_cnt;
+	uint8_t  fail_reason; /* 0=ok, 1=hdrsum, 2=flen, 3=seq(torn), 4=sub */
 	uint16_t pkg_type;
 	uint16_t mutual_len;
 };
@@ -235,6 +242,7 @@ bool     wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
 #define WUJI_TLMM_EGPIO_PRESENT    (1U << 11)
 #define WUJI_TLMM_EGPIO_ENABLE     (1U << 12)
 uint32_t wuji_tlmm_build_gpio_cfg(uint32_t old_cfg, bool output, uint32_t pull, uint32_t drv_str);
+uint32_t wuji_tlmm_build_func_cfg(uint32_t old_cfg, uint32_t func, uint32_t pull, uint32_t drv_str);
 
 #ifdef __cplusplus
 }

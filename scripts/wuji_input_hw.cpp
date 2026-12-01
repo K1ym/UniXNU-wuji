@@ -36,7 +36,20 @@ static constexpr uint32_t kGpioSpiCs        = 51U;
 static constexpr uint32_t kGpioVolUp        = 101U; /* Active-low */
 static constexpr uint32_t kGpioTouchIrq     = 158U; /* Falling-edge / active-low */
 
-/* QUPv3 SE19 (opt-in ONLY via boot-arg wuji-touch-geni=1; unclocked access hangs SM8850 NoC!) */
+/* QUPv3 Wrapper 4 & SE19 (spi@1a80000) + GCC QUP4 clocks (verified from gcc-canoe.ko & canoe_v2.dts) */
+static constexpr uint64_t kGccBase          = 0x00100000ULL;
+static constexpr uint64_t kGccMapSize       = 0x000B0000ULL; /* Covers 0x23548..0xA9020 */
+static constexpr uint32_t kGccQup4VoteReg   = 0x00052018U;   /* GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3 */
+static constexpr uint32_t kGccQup4VoteMask  = 0x07C00000U;   /* bits 22..26: m_ahb,s_ahb,core,core_2x,s0 */
+static constexpr uint32_t kGccQup4CbcrMAhb  = 0x00023548U;
+static constexpr uint32_t kGccQup4CbcrSAhb  = 0x0002354CU;
+static constexpr uint32_t kGccQup4CbcrCore  = 0x00023550U;
+static constexpr uint32_t kGccQup4CbcrC2x   = 0x00023564U;
+static constexpr uint32_t kGccQup4CbcrS0    = 0x000A9004U;
+static constexpr uint32_t kGccQup4S0CmdRcgr = 0x000A9014U;
+static constexpr uint32_t kGccQup4S0CfgRcgr = 0x000A9018U;
+static constexpr uint64_t kQup4WrapBase     = 0x01AC0000ULL;
+static constexpr uint64_t kQup4WrapSize     = 0x00002000ULL;
 static constexpr uint64_t kQupSe19Base      = 0x01A80000ULL;
 static constexpr uint64_t kQupSe19Size      = 0x00004000ULL;
 
@@ -76,6 +89,8 @@ enum WujiBusMode {
 struct WujiInputState {
 	IOMemoryMap *tlmmMap;
 	volatile uint8_t *tlmm;
+	IOMemoryMap *wrap4Map;
+	volatile uint8_t *wrap4;
 	IOMemoryMap *se19Map;
 	volatile uint8_t *se19;
 	IOMemoryMap *ponObsMap;
@@ -111,10 +126,15 @@ struct WujiInputState {
 	uint16_t lastThpSeq;
 	uint16_t knownThpLen;
 	bool hasThpSeq;
-	/* r35 THP4 calibration & integrity telemetry (printed once in wuji: tch-cal:) */
+	/* r35/r36 THP4 calibration & integrity telemetry (printed once in wuji: tch-cal:) */
 	struct wuji_thp_frame_meta lastMeta;
+	struct wuji_thp_frame_meta failMeta;
 	volatile uint32_t thpOkFrames;
 	volatile uint32_t thpTornDrops;
+	volatile uint32_t lastReadUs;
+	uint32_t geniFwRev;
+	uint32_t geniIfDis;
+	uint32_t geniSpeedHz;
 
 	volatile uint32_t tchFrames;
 	volatile uint32_t tchActive;
@@ -208,6 +228,15 @@ tlmm_config_gpio(uint32_t pin, bool output, uint32_t pull, uint32_t drv_str)
 	if (!gIn.tlmm || pin >= 256U) return;
 	uint32_t old_cfg = mmio_rd32(gIn.tlmm, pin * kTlmmPinStride + 0x0U);
 	uint32_t cfg = wuji_tlmm_build_gpio_cfg(old_cfg, output, pull, drv_str);
+	mmio_wr32(gIn.tlmm, pin * kTlmmPinStride + 0x0U, cfg);
+}
+
+static void
+tlmm_config_func(uint32_t pin, uint32_t func, uint32_t pull, uint32_t drv_str)
+{
+	if (!gIn.tlmm || pin >= 256U) return;
+	uint32_t old_cfg = mmio_rd32(gIn.tlmm, pin * kTlmmPinStride + 0x0U);
+	uint32_t cfg = wuji_tlmm_build_func_cfg(old_cfg, func, pull, drv_str);
 	mmio_wr32(gIn.tlmm, pin * kTlmmPinStride + 0x0U, cfg);
 }
 
@@ -551,10 +580,51 @@ snapshot_spmi_rails_obsrvr(void)
 	}
 }
 
-/* --- Opt-in QcomGeniSpi callbacks (only used when wuji-touch-geni=1) --- */
+/* --- QcomGeniSpi FIFO callbacks & safe SM8850 GCC QUP4 clock enable --- */
 static uint32_t se19_rd(void *ctx, uint32_t off) { return mmio_rd32(static_cast<volatile uint8_t *>(ctx), off); }
 static void     se19_wr(void *ctx, uint32_t off, uint32_t v) { mmio_wr32(static_cast<volatile uint8_t *>(ctx), off, v); }
-static void     se19_delay(void *, unsigned us) { IODelay(us); }
+
+static bool
+gcc_enable_qup4_se19_clocks(void)
+{
+	printf("wuji: in: S5b gcc-qup4\n");
+	volatile uint8_t *gcc = nullptr;
+	IOMemoryMap *map = map_phys_nc(kGccBase, kGccMapSize, &gcc);
+	if (!map) {
+		printf("wuji: in: S5b gcc map failed\n");
+		return false;
+	}
+	/* Program gcc_qupv3_wrap4_s0_clk_src RCG2 (0xA9014) to 19.2 MHz bi_tcxo (src=0, div=/1, no PLL needed) */
+	mmio_wr32(gcc, kGccQup4S0CfgRcgr, 0U);
+	mmio_wr32(gcc, kGccQup4S0CmdRcgr, mmio_rd32(gcc, kGccQup4S0CmdRcgr) | 1U);
+	for (unsigned i = 0; i < 2000U; i++) {
+		if ((mmio_rd32(gcc, kGccQup4S0CmdRcgr) & 1U) == 0U) break;
+		IODelay(1);
+	}
+	/* Vote all 5 QUP4 SE19 clocks in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3 (0x52018 bits 22..26) */
+	uint32_t vote = mmio_rd32(gcc, kGccQup4VoteReg);
+	mmio_wr32(gcc, kGccQup4VoteReg, vote | kGccQup4VoteMask);
+
+	/* Poll CLK_OFF (bit 31 == 0) on ALL 5 CBCRs before touching QUP4 MMIO (prevents NoC hang!) */
+	static const uint32_t kCbcrs[5] = {
+		kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4CbcrS0
+	};
+	uint32_t vals[5] = { 0, 0, 0, 0, 0 };
+	bool all_on = false;
+	for (unsigned t = 0; t < 2000U; t++) {
+		all_on = true;
+		for (unsigned k = 0; k < 5U; k++) {
+			vals[k] = mmio_rd32(gcc, kCbcrs[k]);
+			if ((vals[k] & (1U << 31)) != 0U) all_on = false;
+		}
+		if (all_on) break;
+		IODelay(1);
+	}
+	map->release();
+	printf("wuji: in: S5b gcc cbcr=%08x,%08x,%08x,%08x,%08x ok=%d\n",
+	    vals[0], vals[1], vals[2], vals[3], vals[4], all_on ? 1 : 0);
+	return all_on;
+}
 
 /* --- Default TLMM 4-wire Bit-Bang SPI Mode 0 (CPOL=0, CPHA=0, MSB-first, always clocked) --- */
 static void
@@ -750,14 +820,20 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 			 * are sampled in one contiguous transfer (<5 ms < 8.3 ms 120 Hz scan period). */
 			uint16_t flen = 0;
 			bool have_frame = false;
+			uint64_t t0 = mach_absolute_time();
+			size_t read_cap = 0;
 			if (irq_low && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
-				if (gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, gIn.knownThpLen) &&
-				    wuji_goodix_check_thp_hdr(gIn.thpBuf, &flen)) {
-					if (flen <= gIn.knownThpLen) {
-						have_frame = true;
-					} else if (flen <= sizeof(gIn.thpBuf)) {
-						gIn.knownThpLen = flen;
-						have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
+				if (gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, gIn.knownThpLen)) {
+					read_cap = gIn.knownThpLen;
+					if (wuji_goodix_check_thp_hdr(gIn.thpBuf, &flen)) {
+						if (flen <= gIn.knownThpLen) {
+							have_frame = true;
+						} else if (flen <= sizeof(gIn.thpBuf)) {
+							gIn.knownThpLen = flen;
+							t0 = mach_absolute_time();
+							have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
+							read_cap = flen;
+						}
 					}
 				}
 			} else {
@@ -766,20 +842,31 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				    wuji_goodix_check_thp_hdr(hdr, &flen) &&
 				    flen <= sizeof(gIn.thpBuf)) {
 					gIn.knownThpLen = flen;
+					t0 = mach_absolute_time();
 					have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
+					read_cap = flen;
 				}
 			}
 			if (have_frame) {
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				__atomic_store_n(&gIn.lastReadUs, (uint32_t)(ns / 1000ULL), __ATOMIC_RELAXED);
 				/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so IRQ releases & next frame arrives */
 				uint8_t zero = 0;
 				(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
 
 				struct wuji_thp_frame_meta meta;
 				const int16_t *grid = wuji_goodix_extract_thp_mutual_ex(
-				    gIn.thpBuf, flen, gIn.thp.rows, gIn.thp.cols, &meta);
+				    gIn.thpBuf, read_cap, gIn.thp.rows, gIn.thp.cols, &meta);
 				if (!grid) {
-					if (meta.head_seq != meta.tail_seq) {
+					if (meta.fail_reason == WUJI_THP_FAIL_SEQ) {
 						__atomic_fetch_add(&gIn.thpTornDrops, 1U, __ATOMIC_RELAXED);
+					}
+					if (gIn.failMeta.fail_reason == 0U) {
+						gIn.failMeta = meta;
+					}
+					if (__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED) == 0U) {
+						gIn.lastMeta = meta;
 					}
 				} else {
 					bool is_new = !gIn.hasThpSeq || (meta.head_seq != gIn.lastThpSeq);
@@ -1057,14 +1144,21 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.firstPkt8[2], (unsigned)gIn.firstPkt8[3],
 	    (unsigned)gIn.firstPkt8[4], (unsigned)gIn.firstPkt8[5],
 	    (unsigned)gIn.firstPkt8[6], (unsigned)gIn.firstPkt8[7]);
-	printf("wuji: tch-cal: flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u\n",
+	const char *cal_bus = (gIn.busMode == kBusGeniFifo) ? "fifo" :
+	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u\n",
+	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
 	    (int)gIn.thp.last_base_avg, (int)gIn.thp.last_min, (int)gIn.thp.last_max,
 	    (int)gIn.thp.last_idle_maxd,
 	    (unsigned)gIn.thp.last_touch_x, (unsigned)gIn.thp.last_touch_y,
 	    (unsigned)__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED));
+	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED),
+	    (unsigned)gIn.failMeta.fail_reason,
+	    (unsigned)gIn.failMeta.head_seq,
+	    (unsigned)gIn.failMeta.tail_seq,
+	    (unsigned)__atomic_load_n(&gIn.lastReadUs, __ATOMIC_RELAXED));
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
@@ -1090,7 +1184,7 @@ wuji_input_probe(void)
 	v = 0; if (PE_parse_boot_argn("touch-swap-xy", &v, sizeof(v)) && v) gIn.swapXy = true;
 	v = 0; if (PE_parse_boot_argn("touch-inv-x", &v, sizeof(v)) && v) gIn.invertX = true;
 	v = 0; if (PE_parse_boot_argn("touch-inv-y", &v, sizeof(v)) && v) gIn.invertY = true;
-	unsigned use_geni = 0;
+	unsigned use_geni = 1; /* r36: enable GCC-clocked QUP4 SE19 hardware SPI by default (wuji-touch-geni=0 forces GPIO-SPI) */
 	(void)PE_parse_boot_argn("wuji-touch-geni", &use_geni, sizeof(use_geni));
 
 	wuji_btn_debouncer_init(&gIn.btnDeb, 2U);
@@ -1135,28 +1229,63 @@ wuji_input_probe(void)
 		printf("wuji: in: S5 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
 
-	/* Opt-in GENI SE19 FIFO ONLY when explicitly requested via wuji-touch-geni=1 */
-	if (!gIn.linkOk && use_geni) {
-		printf("wuji: in: S5b geni-se19\n");
-		gIn.se19Map = map_phys_nc(kQupSe19Base, kQupSe19Size, &gIn.se19);
-		if (gIn.se19) {
+	/* S5b: Upgrade to hardware QUP4 SE19 SPI (9.6 MHz -> ~2.3 ms per 2.7 KB THP4 frame < 8.33 ms scan period)
+	 * ONLY after enabling & verifying all 5 GCC QUP4 CBCRs (CLK_OFF == 0). Falls back cleanly to GPIO-SPI on any error. */
+	if (gIn.linkOk && use_geni && gIn.tlmm && gcc_enable_qup4_se19_clocks()) {
+		printf("wuji: in: S5b geni-probe\n");
+		gIn.wrap4Map = map_phys_nc(kQup4WrapBase, kQup4WrapSize, &gIn.wrap4);
+		gIn.se19Map  = map_phys_nc(kQupSe19Base,  kQupSe19Size,  &gIn.se19);
+		bool geni_ok = false;
+		if (gIn.wrap4 && gIn.se19) {
 			uint32_t se_rev = mmio_rd32(gIn.se19, GENI_FW_REVISION_RO);
+			uint32_t if_dis = mmio_rd32(gIn.se19, GENI_IF_DISABLE_RO);
+			uint32_t q_ver  = mmio_rd32(gIn.wrap4, QUPV3_HW_VER_REG);
+			gIn.geniFwRev = se_rev;
+			gIn.geniIfDis = if_dis;
+			printf("wuji: in: S5b se fw=0x%08x ifd=0x%x ver=0x%08x\n", se_rev, if_dis, q_ver);
 			if (((se_rev >> GENI_FW_PROTO_SHIFT) & 0xFFU) == GENI_PROTO_SPI) {
+				/* Pinmux GPIO 48..51 -> func 1 (qup4_se0_l0..l3, 6 mA, no pull, preserving EGPIO_ENABLE bit 12) */
+				tlmm_config_func(kGpioSpiMiso, 1U, 0U, 2U);
+				tlmm_config_func(kGpioSpiMosi, 1U, 0U, 2U);
+				tlmm_config_func(kGpioSpiClk,  1U, 0U, 2U);
+				tlmm_config_func(kGpioSpiCs,   1U, 0U, 2U);
+				IODelay(20);
+
 				memset(&gIn.geni, 0, sizeof(gIn.geni));
 				gIn.geni.se.ctx              = const_cast<uint8_t *>(gIn.se19);
 				gIn.geni.se.rd               = se19_rd;
 				gIn.geni.se.wr               = se19_wr;
-				gIn.geni.se.delay_us         = se19_delay;
-				gIn.geni.poll_limit          = 200000U;
+				gIn.geni.se.delay_us         = nullptr; /* Pure spin-poll for full wire-speed FIFO refill */
+				gIn.geni.wrapper.ctx         = const_cast<uint8_t *>(gIn.wrap4);
+				gIn.geni.wrapper.rd          = se19_rd;
+				gIn.geni.wrapper.wr          = se19_wr;
+				gIn.geni.poll_limit          = 5000000U;
 				gIn.geni.poll_only           = 1;
 				gIn.geni.allow_fifo_disabled = 1;
-				if (geni_spi_init(&gIn.geni) == 0 &&
-				    geni_spi_setup(&gIn.geni, 0U, 0U) == 0 &&
-				    geni_spi_set_clock(&gIn.geni, 1000000U, 19200000U, 0U) == 0) {
-					gIn.busMode = kBusGeniFifo;
-					gIn.linkOk = gt_link_test(&rb0);
+				int irc = geni_spi_init(&gIn.geni);
+				if (irc == 0 && geni_spi_setup(&gIn.geni, 0U, 0U) == 0) {
+					static const uint32_t kSpeeds[2] = { 9600000U, 4800000U };
+					for (unsigned si = 0; si < 2U && !geni_ok; si++) {
+						if (geni_spi_set_clock(&gIn.geni, kSpeeds[si], 19200000U, 0U) == 0) {
+							gIn.busMode = kBusGeniFifo;
+							uint8_t rb_g = 0xFFU;
+							if (gt_link_test(&rb_g)) {
+								gIn.geniSpeedHz = kSpeeds[si];
+								rb0 = rb_g;
+								geni_ok = true;
+								printf("wuji: in: S5b geni-ok hz=%u rb=0x%02x\n", kSpeeds[si], (unsigned)rb_g);
+							}
+						}
+					}
+				} else {
+					printf("wuji: in: S5b geni_init err=%d\n", irc);
 				}
 			}
+		}
+		if (!geni_ok) {
+			printf("wuji: in: S5b geni fallback->gpio\n");
+			gpio_spi_init_pins();
+			gIn.busMode = kBusGpioSpi;
 		}
 	}
 
