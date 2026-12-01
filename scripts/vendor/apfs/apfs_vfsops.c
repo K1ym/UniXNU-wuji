@@ -1472,6 +1472,16 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 			if (error == 0) {
 				APFS_MP(mp)->am_owns_devvp = true;
 				APFS_MP(mp)->am_shares_devvp = shared;
+				/*
+				 * vfs_devvp() reads mp->mnt_devvp, and the cache carrier binds the
+				 * SystemOS mount through it; the root mount gets it from vfs_mountroot
+				 * but nothing else sets it for a kernel_mount.  The lookup iocount is
+				 * already held for the mount's lifetime, same as the mountroot path.
+				 */
+				if (mp->mnt_devvp == NULLVP) {
+					mp->mnt_devvp = vp;
+					vnode_setmountedon(mp->mnt_devvp);
+				}
 				/* what mount(8) and df show as where it came from */
 				if (vfs_statfs(mp)->f_mntfromname[0] == '\0' || container != 0 || volume >= 0) {
 					char opts[40] = "";

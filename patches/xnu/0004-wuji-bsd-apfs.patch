@@ -4,7 +4,8 @@ Subject: BSD read-only APFS reader (from UniXNU-pudding vendor/apfs, renamed)
 Generated against the series tree including 0002. The prelinked
 com.apple.filesystems.apfs kext only accepts IOKit IOMedia and refuses the BSD
 bdevsw root device; mockfs then swallows the root and exec fails ENOEXEC.
-Installs the BSD APFS reader, registered before mockfs in vfstable.
+Installs the BSD APFS reader, registered before mockfs in vfstable, with
+mp->mnt_devvp bound on kernel mounts so vfs_devvp reaches the cache device.
 
 diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 index a4d2504..4180b96 100644
@@ -6361,10 +6362,10 @@ index 0000000..d59ebb7
 +#endif /* _MISCFS_APFS_APFS_STORE_H_ */
 diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
 new file mode 100644
-index 0000000..baef617
+index 0000000..24e7bd6
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vfsops.c
-@@ -0,0 +1,1707 @@
+@@ -0,0 +1,1717 @@
 +/*
 + * apfs mount-level operations.  See apfs.h; the format is in apfs_lib.c.
 + */
@@ -7839,6 +7840,16 @@ index 0000000..baef617
 +			if (error == 0) {
 +				APFS_MP(mp)->am_owns_devvp = true;
 +				APFS_MP(mp)->am_shares_devvp = shared;
++				/*
++				 * vfs_devvp() reads mp->mnt_devvp, and the cache carrier binds the
++				 * SystemOS mount through it; the root mount gets it from vfs_mountroot
++				 * but nothing else sets it for a kernel_mount.  The lookup iocount is
++				 * already held for the mount's lifetime, same as the mountroot path.
++				 */
++				if (mp->mnt_devvp == NULLVP) {
++					mp->mnt_devvp = vp;
++					vnode_setmountedon(mp->mnt_devvp);
++				}
 +				/* what mount(8) and df show as where it came from */
 +				if (vfs_statfs(mp)->f_mntfromname[0] == '\0' || container != 0 || volume >= 0) {
 +					char opts[40] = "";

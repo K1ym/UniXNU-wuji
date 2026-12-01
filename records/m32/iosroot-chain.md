@@ -68,3 +68,11 @@ before mockfs in vfstable; rootauth hardened with fstype == apfs requirement; Sy
 IOKitBSDInit.cpp (ungated wuji port); owner bridges in wuji_ufs.c (volume_device, manifest_sha384,
 root_authorized). dma=1 is the default in kernel_args. 66/66 patches apply on exact pipeline
 replication; kernel links with 186 apfs + 30 wuji_ufs symbols.
+
+## M3-r5 (2026-12-01 08:25): shared cache carrier
+Device: dyld opened and read the full dyld_shared_cache_arm64 (22K io ops) but launchd blocked by
+shared_region: not on process' root volume nor preboot volume. Fixes: wuji_shared_cache_carrier in
+bsd/vm/vm_unix.c (ungated, strict binding: readonly apfs mounts, root==wujiufs0, cache==wujiufs1,
+authenticated parent dir, VR-authorized root; accept/refuse stage diagnostics); mp->mnt_devvp bound
+in vendor apfs_mount success path via vnode_setmountedon accessor (v_specflags is vnode-internal);
+uuid case-insensitive bridges verified both directions; io tick throttle 1K -> 16K prints.

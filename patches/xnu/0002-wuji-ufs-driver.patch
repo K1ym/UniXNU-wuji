@@ -1,11 +1,13 @@
 From: UniXNU-wuji
-Subject: wuji UFS root driver, verified root, root binding and boot manifest
+Subject: wuji UFS root driver, verified root, root binding, boot manifest and cache carrier
 
 Complete wuji_ufs installation generated against the exact series-patched xnu tree:
 legacy-UTRL driver (rd=wujiufs0), Plan A linear userdata extents, VerifiedRoot
 adapter/core/crypto, board support, conf/files registrations, IOFindBSDRoot hook,
 bsd_init root authentication binding and SystemOS prelaunch mount hook, owner
-bridge functions and the boot-manifest publisher in IOKitBSDInit.cpp.
+bridge functions, the boot-manifest publisher in IOKitBSDInit.cpp, and the
+shared-cache carrier acceptance in bsd/vm/vm_unix.c binding the SystemOS cryptex
+as the dyld cache carrier for the owner root.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 19b4065..978e35e 100644
@@ -67,7 +69,7 @@ index 0000000..ef89d33
 +#endif
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..af76045
+index 0000000..66804b9
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
 @@ -0,0 +1,2748 @@
@@ -1550,7 +1552,7 @@ index 0000000..af76045
 +	 * long fault storm looks like progress instead of a hang. */
 +	{
 +		static unsigned long wuji_io_count;
-+		if (((++wuji_io_count) & 0x3FF) == 0) {
++		if (((++wuji_io_count) & 0x3FFF) == 0) {
 +			wuji_fbcon_mark("io ticks\n");
 +			wuji_ufs_hex("io count", wuji_io_count);
 +		}
@@ -3621,6 +3623,126 @@ index f394e74..b694012 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index dcebcb8..c670ef7 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2284,6 +2284,86 @@ out:
+ }
+ #endif
+ 
++/*
++ * WUJI: accept the VerifiedRoot-authenticated SystemOS cryptex as a shared cache
++ * carrier (ungated equivalent of offline-owner-cache-carrier.patch, which is both
++ * macro-gated and limited to !CONFIG_CSR; this build is neither).  Strict binding:
++ * both mounts readonly apfs, the device of the root is wujiufs0, the device of the
++ * cache is wujiufs1, the cache file lives exactly in the authenticated
++ * /private/preboot/System/Library/Caches/com.apple.dyld directory, and the root is
++ * VerifiedRoot-authorized.  Diagnostics name the first failing check.
++ */
++extern int native_verified_block_root_authorized(dev_t);
++extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
++unsigned long wuji_cache_carrier_accepts = 0;
++unsigned long wuji_cache_carrier_rejects = 0;
++volatile dev_t wuji_cache_carrier_root_device = NODEV;
++volatile dev_t wuji_cache_carrier_file_device = NODEV;
++volatile int wuji_cache_carrier_stage = 0;
++
++static boolean_t
++wuji_shared_cache_carrier(vnode_t process_root, vnode_t file)
++{
++	const char *root_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2";
++	const char *cache_uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
++	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
++	vnode_t expected_parent = NULLVP, device_vnode;
++	dev_t root_device = NODEV, cache_device = NODEV, expected = NODEV;
++	char device_path[64];
++	boolean_t authorized = FALSE;
++	int stage = 1;
++
++	if (process_root != rootvnode || !file || vnode_vtype(file) != VREG) goto out;
++	mount_t root_mount = vnode_mount(process_root), cache_mount = vnode_mount(file);
++	stage = 2;
++	if (!root_mount || !cache_mount || root_mount == cache_mount) goto out;
++	stage = 3;
++	if (!(vfs_flags(root_mount) & MNT_RDONLY) || !(vfs_flags(cache_mount) & MNT_RDONLY)) goto out;
++	stage = 4;
++	if (strcmp(vfs_statfs(root_mount)->f_fstypename, "apfs") ||
++	    strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs")) goto out;
++	device_vnode = vfs_devvp(root_mount);
++	if (device_vnode) {
++		root_device = vnode_specrdev(device_vnode);
++		vnode_put(device_vnode);
++	}
++	device_vnode = vfs_devvp(cache_mount);
++	if (device_vnode) {
++		cache_device = vnode_specrdev(device_vnode);
++		vnode_put(device_vnode);
++	}
++	stage = 5;
++	if (root_device == NODEV || cache_device == NODEV) goto out;
++	stage = 6;
++	if (!native_verified_block_volume_device(root_uuid, &expected, device_path, sizeof(device_path)) ||
++	    expected != root_device) goto out;
++	stage = 7;
++	if (!native_verified_block_volume_device(cache_uuid, &expected, device_path, sizeof(device_path)) ||
++	    expected != cache_device) goto out;
++	stage = 8;
++	if (vnode_lookup(directory, 0, &expected_parent, vfs_context_current())) goto out;
++	stage = 9;
++	if (vnode_vtype(expected_parent) != VDIR || vnode_mount(expected_parent) != cache_mount ||
++	    vnode_parent(file) != expected_parent) goto out;
++	stage = 10;
++	authorized = native_verified_block_root_authorized(root_device) ? TRUE : FALSE;
++out:
++	if (expected_parent) vnode_put(expected_parent);
++	wuji_cache_carrier_root_device = root_device;
++	wuji_cache_carrier_file_device = cache_device;
++	wuji_cache_carrier_stage = stage;
++	if (authorized) {
++		os_atomic_inc(&wuji_cache_carrier_accepts, relaxed);
++		printf("wuji: shared_region carrier accepted root=0x%x cache=0x%x\n",
++		    (unsigned)root_device, (unsigned)cache_device);
++	} else {
++		os_atomic_inc(&wuji_cache_carrier_rejects, relaxed);
++		printf("wuji: shared_region carrier refused stage=%d root=0x%x cache=0x%x\n",
++		    stage, (unsigned)root_device, (unsigned)cache_device);
++	}
++	return authorized;
++}
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -2616,10 +2696,12 @@ after_root_check:
+ 		 * is either on the root volume or in the preboot cryptex volume.
+ 		 */
+ 		assert(rdir_vp != NULL);
++		boolean_t wuji_carrier = FALSE;
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
+ #endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
++			wuji_carrier = wuji_shared_cache_carrier(rdir_vp, srfmp->vp);
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
+ #endif
+@@ -2634,6 +2716,7 @@ after_root_check:
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			    && !owner_carrier
+ #endif
++			    && !wuji_carrier
+ 			    ) {
+ 				SHARED_REGION_TRACE_ERROR(
+ 					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+@@ -2657,6 +2740,7 @@ after_root_check:
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+ 		    && !owner_carrier
+ #endif
++		    && !wuji_carrier
+ 		    ) {
+ 			char **expected_scdir_path = is_driverkit ? driverkit_scdir_path : scdir_path;
+ 			struct vnode *scdir_vp = NULL;
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index 67ea6a8..b2649d4 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp

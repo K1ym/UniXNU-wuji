@@ -1477,7 +1477,7 @@ wuji_ufs_strategy(struct buf *bp)
 	 * long fault storm looks like progress instead of a hang. */
 	{
 		static unsigned long wuji_io_count;
-		if (((++wuji_io_count) & 0x3FF) == 0) {
+		if (((++wuji_io_count) & 0x3FFF) == 0) {
 			wuji_fbcon_mark("io ticks\n");
 			wuji_ufs_hex("io count", wuji_io_count);
 		}
