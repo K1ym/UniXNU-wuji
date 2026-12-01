@@ -820,6 +820,9 @@ wuji_print_proc_snapshot(void)
 /* --- r18: /private/var free-space probe, 8-tick heartbeat, and any-exit monitor --- */
 extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
 extern uint32_t processor_avail_count;
+extern volatile uint32_t armcpu_smp_step[8];
+extern volatile uint32_t armcpu_smp_fail[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
 
 static uint32_t
 wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
@@ -1264,6 +1267,15 @@ wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1
 	printf("wuji: hb t=%us cpus=%u frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
 	    (unsigned)t_sec, (unsigned)processor_avail_count, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
 	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud);
+	if (t_sec == 15U && processor_avail_count < 8U) {
+		printf("wuji: smp-diag: step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d\n",
+		    armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+		    armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
+		    armcpu_smp_fail[0], armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3],
+		    armcpu_smp_fail[4], armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7],
+		    armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
+		    armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
+	}
 
 	wuji_sample_proc_cpu(s.sb, &sb_ms, &sb_thr);
 	wuji_sample_proc_cpu(s.bb, &bb_ms, &bb_thr);

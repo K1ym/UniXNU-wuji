@@ -398,3 +398,18 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload-clean.img` (8-core SMP, clean screen without `-v vc-text=1`) SHA-256: `d086bf68f56482d8f89f385d59172a6d35e084e2fae9d029b4878ce4d176541d`
 - `kernel.macho` (AMFI-patched) SHA-256: `8d7ea1ca7b408856bf8f0c36caf87e332006d5e55ed2baffb076b75a1c98db34`
 - `kernel.macho.adt` SHA-256: `d5f2c9d234fdcab94ba25de856181567787317735a5160ef08688267f6108f64`
+
+### r25: Fix SMP early panic (remove `cluster-type` for `MAX_CPU_CLUSTERS=1`) & preserve AFF2 (`#0xFFFFFF`) in `start.s`
+- Real-hardware `r24` (`4e6208a`) hung at the DarwinBoot green square before console init due to two root causes:
+  1. `unixnu,cluster-type = "E"/"P"` produced 2 clusters while `board_config.h` defines `MAX_CPU_CLUSTERS = 1`, causing an early assertion in `ml_parse_cpu_topology()`.
+  2. `osfmk/arm64/start.s:149` masked `MPIDR_EL1` with `#0xFFFF`, truncating AFF2 bit 16 on SM8850 `cpu6 (0x10000)` and `cpu7 (0x10100)`.
+- Audited `drivers/ArmCpu/ArmCpu.cpp`: confirmed `wakeRedistributor`, `spiIpiConfigure`, and `signalCPU` already preserve full 24/32-bit affinity, and `armcpu-self-ipi=1` is required alongside `armcpu-spi-ipi=1` to clear `SIGPdisabled`.
+- Fixes:
+  - `soc/sm8850/dts/sm8850.dtsi`: removed `unixnu,cluster-type` so all 8 cores register cleanly in 1 SMP cluster.
+  - `patches/xnu/0002-wuji-ufs-driver.patch` (`osfmk/arm64/start.s`): changed `and x0, x15, #0xFFFF` to `and x0, x15, #0xFFFFFF` (verified binary opcodes `0xd53800af, 0x92405de0` in `kernel.macho`).
+  - `board.toml` & `scripts/wuji_var.c`: added `armcpu-diagnostics=1` (537 B cmdline) and one-shot `wuji: smp-diag:` at `t=15s` only if `cpus < 8`.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o`=64 B / `kpi_vfs.o`=448 B, AMFI `0xb40001e0` + binary `#0xffffff` + 8-CPU single-cluster ADT + dual payloads PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` (8-core SMP + `-v vc-text=1`) SHA-256: `a5e65c879455f9bf8f69519cd1dde4bf94c707a9d1bcfc3945dde12db90fcaa9`
+- `payload-clean.img` (8-core SMP, clean screen) SHA-256: `4c30f7e9c1e90757ad91f04a338a083658c066a4bae819dafe5d7c9f3ded58e2`
+- `kernel.macho` (AMFI-patched) SHA-256: `97420ee59bb7a3ccbaeb25d036274ca1984013ce2c2948f5e312678e6ae2497f`
+- `kernel.macho.adt` SHA-256: `08cb64574c199ff2a5d21e07daaa54b6b2104f0a8f0b3e918d890a8e880bae34`
