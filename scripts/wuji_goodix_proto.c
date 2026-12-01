@@ -802,3 +802,13 @@ wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
 	*off_out = (uint32_t)off;
 	return true;
 }
+
+uint32_t
+wuji_tlmm_build_gpio_cfg(uint32_t old_cfg, bool output, uint32_t pull, uint32_t drv_str)
+{
+	uint32_t cfg = (pull & 3U) | ((drv_str & 7U) << 6) | (output ? (1U << 9) : 0U);
+	if ((old_cfg & WUJI_TLMM_EGPIO_PRESENT) != 0U) {
+		cfg |= WUJI_TLMM_EGPIO_ENABLE;
+	}
+	return cfg;
+}

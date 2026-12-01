@@ -174,6 +174,13 @@ bool     wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
                                    bool is_obsrvr, uint8_t owner, uint32_t region_size,
                                    uint32_t *off_out);
 
+/* SM8850 (Canoe) TLMM eGPIO mux ownership (pinctrl-canoe.ko + pinctrl-msm.ko msm_pinmux_set_mux):
+ * When bit 11 (EGPIO_PRESENT) is 1 on a pin (GPIO 0..7, 28..29, 48..51, 163..216),
+ * bit 12 (EGPIO_ENABLE) MUST be 1 to route the pin to APPS/HLOS TLMM (0 routes away to remote eGPIO). */
+#define WUJI_TLMM_EGPIO_PRESENT    (1U << 11)
+#define WUJI_TLMM_EGPIO_ENABLE     (1U << 12)
+uint32_t wuji_tlmm_build_gpio_cfg(uint32_t old_cfg, bool output, uint32_t pull, uint32_t drv_str);
+
 #ifdef __cplusplus
 }
 #endif

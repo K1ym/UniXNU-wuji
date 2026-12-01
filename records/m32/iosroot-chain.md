@@ -581,3 +581,22 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `9cfb0f84c23a4c9b010ccfee7f37a4e3f3c8634fd8c6d0ccedb79c9e5cd6642a`
   - `payload.img` (verbose `-v vc-text=1`): `6500455adfa0aec91d595ac0b30d04cb012e1340c5523d983d43fd52500915ed`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `63e92591f6cb2a772eed733b151b93297ef9f93c7e0ac81a33093b9476083ccd`
+
+### r33 (Goodix GT9976N SM8850 TLMM eGPIO ownership fix + PMH0110 push-pull drive + L4B_E0/AVDD read-only SPMI electrical readback)
+- Real-hardware `r32` milestone: unlocked native 8-core iPadOS 17.7.11 Home Screen via `Vol+ & Vol-` (`Consumer Menu 0x40`), confirming all physical buttons (`Power`/`Vol+`/`Vol-`/Home chord) and `WujiHidInput -> IOHIDInterface -> IOHIDEventDriver` (`hid(desc=1,open=1,rep=5/0x0)`), leaving only GT9976N SPI returning `r14=00000000` with `cfg(7=b40 48=940 49=b40 50=b40 51=b40 miso=0)`.
+- Offline audit against stock TB324ZC `pinctrl-canoe.ko`, `pinctrl-msm.ko`, `pinctrl-spmi-gpio.ko`, `dtbo_a.img[35]`, `canoe_v2.dts`, `qcom_rpmh.ko`, `rpmh-regulator.ko`, and `gt9976n_thp_core.ko`:
+  1. **Root Cause (SM8850 TLMM eGPIO ownership bit 11/12)**: `pinctrl-canoe.ko` `egpio_groups` explicitly contains all 5 touch pins (`gpio7` RST, `gpio48` MISO, `gpio49` MOSI, `gpio50` CLK, `gpio51` CS) while excluding `gpio101` (Vol+) and `gpio158` (IRQ). `pinctrl-msm.ko` `msm_pinmux_set_mux()` proves that whenever `TLMM_GPIO_CFG` bit 11 (`0x800` `EGPIO_PRESENT`) is `1`, bit 12 (`0x1000` `EGPIO_ENABLE`) **MUST** be `1` to route the pin to APPS/HLOS TLMM (`0` routes the pin away to remote eGPIO/LPASS). `r32` wrote `0x340`/`0x140` with bit 12 = `0`, disconnecting all 5 touch pins from APPS TLMM. Fixed via freestanding `wuji_tlmm_build_gpio_cfg()` (reads `old_cfg`, sets bit 12 whenever bit 11 is set).
+  2. **Electrical Hardening (`avdd`: `pmh0110@8 GPIO8`, `SID=8, PID=0x8F`)**: Verified `pinctrl-spmi-gpio.ko` `pmic_gpio_config_set` writes `DIG_OUT_DRV_CTL (+0x45) = (out_buf_cfg << 4) | out_strength`. Explicitly wrote `+0x45 = 0x01` (CMOS push-pull, HIGH drive) before `EN_CTL (+0x46 = 0x80)`.
+  3. **Electrical Readback (`iovdd`: `L4B_E0` = `pmh0101@1 LDO4`, `SID=1, PID=0xC4` per DTBO #35 `periph-1c4-supply` + `avdd` `+0x08`/`+0x45`)**: Added zero-write read-only `obsrvr` snapshot (`snapshot_spmi_rails_obsrvr()`) printed unconditionally in `wuji: in-hw: l4b(ap=.. st=.. en=.. md=.. mv=..) avdd(st=.. rt=.. drv=.. 40=...) cfg(7=.. 48=.. 49=.. 50=.. 51=.. miso=..) r14=...`.
+  4. **Bit-Bang SPI Timing**: Hardened `gpio_spi_half_cycle()` (`32` nops) and `IODelay(2)` CS setup/hold; verified `goodix_thp_board_init` boots directly from internal flash (`0x10000` 5B link test -> `100 ms` -> `0x10014` 28B version).
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99 (`97 + 1 + 1`), 0 late-init leaks.
+  - Gate 2: All `r33/r32` input/HID/TLMM symbols (`_wuji_tlmm_build_gpio_cfg`, `_wuji_input_probe`, `_wuji_hid_input_*`, etc.) present in `kernel.macho.amfi`.
+  - Gate 3/4/5/6: Dual `payload.img` (`-v vc-text=1 dk=0` + 8-core SMP) & `payload-clean.img` (no `-v vc-text=1`, keeping `dk=0` + 8-core SMP) verified via `mcopy` (kernel + trustcache + ADT `cpu0..cpu7` + handoff parity).
+  - Gate 7 & 8 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites PASS (`test_wuji_goodix_hid` 30/30).
+- Artifacts:
+  - `kernel.macho` (raw): `90144f724d60b98e2c2cc1780236cf95b31878a96dee0d5d43ac7af67adc4221`
+  - `kernel.macho` (AMFI no-PMGR): `fb627d302f23fe1cd89451b5c13fb7281a211750db8e20f2a4149a71fe3212f0`
+  - `kernel.macho.adt`: `570f852dc52695b51d82786228bf4a3fa649429574db6c9039ddb35963eb5a5f`
+  - `payload.img` (verbose `-v vc-text=1`): `429b87d49e48c3cd5b9e391b7a9958e163b50429622fda9465beea777a057ad8`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `32c29774d611873a1a953e3534713a26d54cd24cf3d7492dc2c1c68b96d4ca2a`

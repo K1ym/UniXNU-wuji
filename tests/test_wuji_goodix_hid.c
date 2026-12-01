@@ -252,7 +252,16 @@ main(void)
 	wuji_hid_encode_button_report(WUJI_BTN_VOL_UP | WUJI_BTN_POWER, brpt);
 	assert(brpt[0] == WUJI_HID_REPORT_BUTTONS && brpt[1] == (WUJI_BTN_VOL_UP | WUJI_BTN_POWER));
 
-		test_cmd_db_and_spmi_v8_v7();
-	printf("goodix gt9976n + buttons + apple hid tests: 25/25 PASS\n");
+	test_cmd_db_and_spmi_v8_v7();
+
+	/* 9. SM8850 TLMM eGPIO ownership bit 11/12 (pinctrl-canoe.ko + pinctrl-msm.ko) */
+	/* eGPIO-capable pins (GPIO 7, 48..51) have bit 11=1 -> MUST set bit 12 (0x1000) for APPS TLMM */
+	assert(wuji_tlmm_build_gpio_cfg(0x0B40U, true,  0U, 5U) == 0x1340U);
+	assert(wuji_tlmm_build_gpio_cfg(0x0940U, false, 0U, 5U) == 0x1140U);
+	assert(wuji_tlmm_build_gpio_cfg(0x1B40U, true,  3U, 2U) == 0x1283U);
+	/* Non-eGPIO pins (GPIO 101 Vol+, GPIO 158 IRQ) have bit 11=0 -> bit 12 stays 0 */
+	assert(wuji_tlmm_build_gpio_cfg(0x0003U, false, 3U, 0U) == 0x0003U);
+	assert(wuji_tlmm_build_gpio_cfg(0x0000U, true,  0U, 5U) == 0x0340U);
+	printf("goodix gt9976n + buttons + apple hid tests: 30/30 PASS\n");
 	return 0;
 }

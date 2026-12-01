@@ -64,6 +64,8 @@ static constexpr uint8_t  kPmk8850Sid       = 0U;
 static constexpr uint8_t  kPonHlosPid       = 0x13U;
 static constexpr uint8_t  kPmh0110Sid       = 8U;
 static constexpr uint8_t  kPmh0110Gpio8Pid  = 0x8FU; /* pmh0110@8 pinctrl@8800 + 7*0x100 */
+static constexpr uint8_t  kPmh0101Sid       = 1U;
+static constexpr uint8_t  kPmh0101Ldo4Pid   = 0xC4U; /* pmh0101@1 L4B (periph-1c4-supply in DTBO #35) */
 
 enum WujiBusMode {
 	kBusNone = 0,
@@ -124,7 +126,10 @@ struct WujiInputState {
 	uint8_t  s6Rt, s6Ok;
 	uint32_t pollTicks;
 	/* Hardware readback evidence (printed once in wuji: in-hw: at hb t=15s) */
-	uint8_t  avddSubtype;
+	int32_t  l4bApid;
+	uint8_t  l4bStatus, l4bEn, l4bMode;
+	uint16_t l4bMv;
+	uint8_t  avddSubtype, avddStatus, avddDrv;
 	uint8_t  avddRegs[5]; /* +0x40, +0x41, +0x42, +0x44, +0x46 */
 	uint32_t cfgRst, cfg48, cfg49, cfg50, cfg51;
 	int8_t   misoLvl;
@@ -193,7 +198,8 @@ static void
 tlmm_config_gpio(uint32_t pin, bool output, uint32_t pull, uint32_t drv_str)
 {
 	if (!gIn.tlmm || pin >= 256U) return;
-	uint32_t cfg = (pull & 3U) | ((drv_str & 7U) << 6) | (output ? (1U << 9) : 0U);
+	uint32_t old_cfg = mmio_rd32(gIn.tlmm, pin * kTlmmPinStride + 0x0U);
+	uint32_t cfg = wuji_tlmm_build_gpio_cfg(old_cfg, output, pull, drv_str);
 	mmio_wr32(gIn.tlmm, pin * kTlmmPinStride + 0x0U, cfg);
 }
 
@@ -473,32 +479,68 @@ pmic_enable_touch_avdd(int32_t *apid_out, uint8_t *owner_out)
 
 	/* Stock pinctrl-spmi-gpio.ko LV/MV GPIO (PMH0110 GPIO8, touch_avdd_active):
 	 * DIG_VIN_CTL(+0x41)=0x01 (power-source 1), DIG_PULL_CTL(+0x42)=0x05 (no pull),
+	 * DIG_OUT_DRV_CTL(+0x45)=0x01 (CMOS push-pull 0<<4 | HIGH drive 1),
 	 * MODE_CTL(+0x40)=0x01 (LV/MV digital output!), DIG_OUT_SRC_CTL(+0x44)=0x80 (high, func 0),
 	 * EN_CTL(+0x46)=0x80 (enable). */
 	bool ok = spmi_chnl_write1(va, 0x41U, 0x01U) &&
 	          spmi_chnl_write1(va, 0x42U, 0x05U) &&
+	          spmi_chnl_write1(va, 0x45U, 0x01U) &&
 	          spmi_chnl_write1(va, 0x40U, 0x01U) &&
 	          spmi_chnl_write1(va, 0x44U, 0x80U) &&
 	          spmi_chnl_write1(va, 0x46U, 0x80U);
 	m->release();
+	return ok;
+}
 
-	/* Read back SUBTYPE(+0x05) and +0x40/+0x41/+0x42/+0x44/+0x46 via read-only obsrvr */
-	uint32_t obs_off = 0;
-	if (wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
-	                              true /* obsrvr */, owner, kSpmiObsrvrSize, &obs_off)) {
-		uint32_t obs_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U : 0x1000U;
-		volatile uint8_t *ova = nullptr;
-		IOMemoryMap *om = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)obs_off, obs_sz, &ova);
-		if (om) {
-			(void)spmi_obs_read1(ova, 0x05U, &gIn.avddSubtype);
-			static const uint8_t kOffs[5] = { 0x40U, 0x41U, 0x42U, 0x44U, 0x46U };
-			for (unsigned k = 0; k < 5U; k++) {
-				(void)spmi_obs_read1(ova, kOffs[k], &gIn.avddRegs[k]);
+static void
+snapshot_spmi_rails_obsrvr(void)
+{
+	/* 1. Read-only obsrvr electrical readback of pmh0101@1 LDO4 (L4B_E0, SID=1, PID=0xC4) */
+	uint8_t l4b_own = 0xFFU;
+	int32_t l4b_ap = spmi_find_apid(kPmh0101Sid, kPmh0101Ldo4Pid, &l4b_own);
+	gIn.l4bApid = l4b_ap;
+	if (l4b_ap >= 0) {
+		uint32_t obs_off = 0;
+		if (wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)l4b_ap, kSpmiAppsEe,
+		                              true /* obsrvr */, l4b_own, kSpmiObsrvrSize, &obs_off)) {
+			uint32_t obs_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U : 0x1000U;
+			volatile uint8_t *ova = nullptr;
+			IOMemoryMap *om = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)obs_off, obs_sz, &ova);
+			if (om) {
+				uint8_t vlb = 0, vub = 0;
+				(void)spmi_obs_read1(ova, 0x08U, &gIn.l4bStatus);
+				(void)spmi_obs_read1(ova, 0x40U, &vlb);
+				(void)spmi_obs_read1(ova, 0x41U, &vub);
+				(void)spmi_obs_read1(ova, 0x45U, &gIn.l4bMode);
+				(void)spmi_obs_read1(ova, 0x46U, &gIn.l4bEn);
+				gIn.l4bMv = (uint16_t)(((uint16_t)vub << 8) | (uint16_t)vlb);
+				om->release();
 			}
-			om->release();
 		}
 	}
-	return ok;
+
+	/* 2. Read-only obsrvr electrical readback of pmh0110@8 GPIO8 (avdd, SID=8, PID=0x8F) */
+	uint8_t av_own = 0xFFU;
+	int32_t av_ap = spmi_find_apid(kPmh0110Sid, kPmh0110Gpio8Pid, &av_own);
+	if (av_ap >= 0) {
+		uint32_t obs_off = 0;
+		if (wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)av_ap, kSpmiAppsEe,
+		                              true /* obsrvr */, av_own, kSpmiObsrvrSize, &obs_off)) {
+			uint32_t obs_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U : 0x1000U;
+			volatile uint8_t *ova = nullptr;
+			IOMemoryMap *om = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)obs_off, obs_sz, &ova);
+			if (om) {
+				(void)spmi_obs_read1(ova, 0x05U, &gIn.avddSubtype);
+				(void)spmi_obs_read1(ova, 0x08U, &gIn.avddStatus);
+				(void)spmi_obs_read1(ova, 0x45U, &gIn.avddDrv);
+				static const uint8_t kOffs[5] = { 0x40U, 0x41U, 0x42U, 0x44U, 0x46U };
+				for (unsigned k = 0; k < 5U; k++) {
+					(void)spmi_obs_read1(ova, kOffs[k], &gIn.avddRegs[k]);
+				}
+				om->release();
+			}
+		}
+	}
 }
 
 /* --- Opt-in QcomGeniSpi callbacks (only used when wuji-touch-geni=1) --- */
@@ -524,7 +566,7 @@ gpio_spi_init_pins(void)
 static inline void
 gpio_spi_half_cycle(void)
 {
-	for (int k = 0; k < 6; k++) {
+	for (int k = 0; k < 32; k++) {
 		__asm__ volatile("nop" ::: "memory");
 	}
 }
@@ -535,7 +577,7 @@ gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 	if (!gIn.tlmm) return -1;
 	tlmm_set_out(kGpioSpiClk, false);
 	tlmm_set_out(kGpioSpiCs,  false);
-	IODelay(1);
+	IODelay(2);
 
 	for (size_t i = 0; i < len; i++) {
 		uint8_t outb = tx ? tx[i] : 0xFFU;
@@ -554,7 +596,7 @@ gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 		if (rx) rx[i] = inb;
 	}
 
-	IODelay(1);
+	IODelay(2);
 	tlmm_set_out(kGpioSpiCs, true);
 	return 0;
 }
@@ -930,8 +972,10 @@ wuji_input_dump_summary(void)
 	    irq_lvl, (unsigned)polls,
 	    (int)gIn.s6Apid, (unsigned)gIn.s6Rt, (unsigned)gIn.s6Ok,
 	    (unsigned)h_desc, (unsigned)h_open, (unsigned)h_rep, (unsigned)h_err, h_drv);
-	printf("wuji: in-hw: avdd(st=%02x 40=%02x.%02x.%02x.%02x.%02x) cfg(7=%x 48=%x 49=%x 50=%x 51=%x miso=%d) r14=%02x%02x%02x%02x\n",
-	    (unsigned)gIn.avddSubtype,
+	printf("wuji: in-hw: l4b(ap=%d st=%02x en=%02x md=%02x mv=%u) avdd(st=%02x rt=%02x drv=%02x 40=%02x.%02x.%02x.%02x.%02x) cfg(7=%x 48=%x 49=%x 50=%x 51=%x miso=%d) r14=%02x%02x%02x%02x\n",
+	    (int)gIn.l4bApid, (unsigned)gIn.l4bStatus, (unsigned)gIn.l4bEn,
+	    (unsigned)gIn.l4bMode, (unsigned)gIn.l4bMv,
+	    (unsigned)gIn.avddSubtype, (unsigned)gIn.avddStatus, (unsigned)gIn.avddDrv,
 	    (unsigned)gIn.avddRegs[0], (unsigned)gIn.avddRegs[1], (unsigned)gIn.avddRegs[2],
 	    (unsigned)gIn.avddRegs[3], (unsigned)gIn.avddRegs[4],
 	    gIn.cfgRst, gIn.cfg48, gIn.cfg49, gIn.cfg50, gIn.cfg51, (int)gIn.misoLvl,
@@ -966,7 +1010,7 @@ wuji_input_probe(void)
 	(void)PE_parse_boot_argn("wuji-touch-geni", &use_geni, sizeof(use_geni));
 
 	wuji_btn_debouncer_init(&gIn.btnDeb, 2U);
-	gIn.s4Apid = -1; gIn.s4Own = 0xFFU; gIn.s6Apid = -1; gIn.s6Rt = 0xFFU;
+	gIn.l4bApid = -1; gIn.s4Apid = -1; gIn.s4Own = 0xFFU; gIn.s6Apid = -1; gIn.s6Rt = 0xFFU;
 
 	/* S1: Zero-risk TLMM (0x0F100000) + Vol+ (GPIO 101) + WujiHidInput + poll start */
 	stage_s1_tlmm_hid();
@@ -1003,14 +1047,6 @@ wuji_input_probe(void)
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
-		/* Always snapshot TLMM CFG readback + MISO level + raw 4B @ 0x10014 for in-hw diag */
-		gIn.cfgRst  = mmio_rd32(gIn.tlmm, kGpioTouchRst * kTlmmPinStride);
-		gIn.cfg48   = mmio_rd32(gIn.tlmm, kGpioSpiMiso  * kTlmmPinStride);
-		gIn.cfg49   = mmio_rd32(gIn.tlmm, kGpioSpiMosi  * kTlmmPinStride);
-		gIn.cfg50   = mmio_rd32(gIn.tlmm, kGpioSpiClk   * kTlmmPinStride);
-		gIn.cfg51   = mmio_rd32(gIn.tlmm, kGpioSpiCs    * kTlmmPinStride);
-		gIn.misoLvl = tlmm_get_in(kGpioSpiMiso) ? 1 : 0;
-		(void)gt_spi_read(GT9976_ADDR_VERSION, gIn.rawVer4, 4U);
 		gIn.s5Link = gIn.linkOk ? 1U : 0U; gIn.s5Rb = rb0;
 		printf("wuji: in: S5 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
@@ -1038,6 +1074,18 @@ wuji_input_probe(void)
 				}
 			}
 		}
+	}
+
+	/* Always snapshot SPMI rails (read-only obsrvr) + TLMM CFG + MISO + raw 4B @ 0x10014 */
+	snapshot_spmi_rails_obsrvr();
+	if (gIn.tlmm) {
+		gIn.cfgRst  = mmio_rd32(gIn.tlmm, kGpioTouchRst * kTlmmPinStride);
+		gIn.cfg48   = mmio_rd32(gIn.tlmm, kGpioSpiMiso  * kTlmmPinStride);
+		gIn.cfg49   = mmio_rd32(gIn.tlmm, kGpioSpiMosi  * kTlmmPinStride);
+		gIn.cfg50   = mmio_rd32(gIn.tlmm, kGpioSpiClk   * kTlmmPinStride);
+		gIn.cfg51   = mmio_rd32(gIn.tlmm, kGpioSpiCs    * kTlmmPinStride);
+		gIn.misoLvl = tlmm_get_in(kGpioSpiMiso) ? 1 : 0;
+		(void)gt_spi_read(GT9976_ADDR_VERSION, gIn.rawVer4, 4U);
 	}
 
 	/* Handshake (version @0x10014, ic_info @0x10070) and publish chipReady */
