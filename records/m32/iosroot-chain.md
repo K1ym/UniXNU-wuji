@@ -673,3 +673,19 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho` (AMFI no-PMGR): `4da05e118c22373150c730e5a556b32ccd3066b379aa625f6630fef3e4ea3d4e`
   - `kernel.macho.adt`: `259bf5acddbeec7a127a4ba8e005faf1c00390a8cd2e1884f4848719132a6abe`
   - `payload.img` (verbose `-v vc-text=1`): `2450324d5ee4fd4644940ac4e4e5fb3940211ea49cc1461791c2f53e742c7f45`
+
+### r38 (SM8850 `apps-smmu@15000000` QUP4 `SID=0x523` bypass + `QUP4 SE19` `GENI_SE_DMA` 20 MHz hardware SPI)
+- Real-hardware `r37` `wuji: in-spi:` proved: all 5 GCC QUP4 clocks + 60 MHz `GPLL0_OUT_EVEN` are live (`cbcr_fail=0x0`), `QUP4 SE19` is live with SPI firmware (`hw_ver=0x40030000`, `fw_rev=0x00000102`, `proto=1`), and **the sole failure cause was `if_dis=0x1` (`FIFO_IF_DISABLE=1`) + `dma_en=0x1`**, so FIFO PIO timed out (`geni_rc=-110`).
+- Offline verification against `canoe_v2.dts` (`qcom,qupv3_4_geni_se@1ac0000` `iommus = <0x23 0x523 0x00>`, `dma-coherent`), `wuji_ufs.c.txt` (`apps-smmu@15000000`), and `QcomGeniSpi/GeniSpi.c`:
+  1. **Mandatory SM8850 SMMU stream bypass (`apps-smmu@15000000`, `SID=0x523`)**: Reused `wuji_ufs`'s proven SMR+S2CR+CBAR+CBA2R+SCTLR pure-bypass planner to assign `QUP4` (`SID=0x523`) a free top context bank + SMR slot (skipping UFS's slot) with full register readback; refuses DMA if SMMU bypass fails (0% risk of secure-watchdog reset).
+  2. **`GENI_SE_DMA` full-duplex SPI**: Allocates two physically contiguous 16 KiB DMA buffers via `IOBufferMemoryDescriptor::inTaskWithPhysicalMask`, wires ARM64 `dc cvac`/`dc civac` + `dsb sy` cache callbacks, clears `SE_GSI_EVENT_EN=0`, enables `GENI_SE_DMA` (`use_dma=1, poll_only=2`), keeps manual software `GPIO 51` CS framing, and waits for `SE_GENI_STATUS & M_ACTIVE` to drain in `GeniSpi.c` before deasserting CS.
+  3. **Fallback & diagnostics**: Tightened fallback `gpio_spi_xfer()` inner loop (removed redundant per-bit `dsb sy`, safe under Device-nGnRnE TLMM ordering) and expanded `wuji: in-spi:` with `smmu=slot/bank`, `gsi`, `irq`, `dtx`, `drx`, `tin`, `rin`. `WujiHidInput` HID descriptor left 100% untouched.
+- Gate verification:
+  - Gate 1/2: `__mod_init_func` unchanged (`99 = 97+1+1`), `_geni_spi_init`, `_geni_spi_transfer`, `wuji: in-spi:`, `S5b smmu sid=` verified; ADT `cpu0..cpu7` verified.
+  - Gate 3/4/5/6: Single verbose `payload.img` verified via `mcopy` (kernel + trustcache + ADT + handoff parity).
+  - Gate 7 & 10 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites (`test_wuji_goodix_hid` **60/60**) + `QcomGeniSpi/Test/geni-spi.c` + 3,410 B 64-bit PA `GENI_SE_DMA` + cache + `M_ACTIVE` test ALL PASS.
+- Artifacts:
+  - `kernel.macho` (raw): `2628fe28939965c8f7fca6970127a00740f9ea63af282eae957157162991b010`
+  - `kernel.macho` (AMFI no-PMGR): `f2f1046844f290ea589c0b87756a58709f1a5cd35a8dad899a46e4fa5a37e511`
+  - `kernel.macho.adt`: `fbda30c70fa470f97323e5ba2b9eaf568e63345565f63ca92afdcde98c36fc7b`
+  - `payload.img` (verbose `-v vc-text=1`): `55f31c35934f784283db4d24c3b5e5b1e1d1c39d2daf2563430113a483587626`
