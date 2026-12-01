@@ -318,3 +318,15 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   (`dirs_cleaner`).
 - `tests/test_wuji_rename_swap.c`: add 10-case ASan+UBSan host unit test covering same-dir file swap,
   cross-dir dir swap, Step-2/Step-3 rollback, and all error guards.
+
+### r18: 2 GiB `/private/var` tmpfs + post-early-boot `any-exit` + 8-tick `wuji: hb` heartbeat
+- Real-hardware `r17` (`6d18fa3`) verified `UMD_INIT` (`persona.kb`) and `dirs_cleaner` `ENOTSUP(45)` eliminated, `lsd` (PID 90) stable with zero `SIGABRT`, and `installd` (PID 189) built `com.apple.LaunchServices-5020-v2.csstore`, then stayed silent at the white Apple logo after frame #5.
+- `scripts/wuji_var.c` & `patches/xnu/0002-wuji-ufs-driver.patch`:
+  - Expanded `/private/var` `tmpfs` cap to `524288` pages (`2048 MiB` at 4 KiB/page; `131072` nodes) with safe automatic fallback (`262144` -> `131072`) and `/private/tmp` to `65536` pages (`256 MiB`, fallback `16384`), logging exact `bsize/total/free` via `vfs_statfs`.
+  - Added post-early-boot global abnormal-exit monitor (`wuji: any-exit pid=%d comm=%s sig=%d code=0x%x desc=%s`), deduplicated by `comm`, max 12 unique process names, zero spam.
+  - Added 8-tick `thread_call` heartbeat armed at `frame #5` (`+15/+30/+45/+60/+90/+120/+180/+240s`) printing `wuji: hb` (`frames`, `vsync_arm/vsync_sent`, `/private/var` `var_free`, total procs, and live PIDs for `sb/bb/rb/lsd/inst/icn/act/bud`), plus at `+30s` and `+90s` (if `frames <= 10`) dumping `sb-syscalls` and `bb-syscalls` rings (`enoent` count, CPU ms + delta, thread count).
+- `scripts/wuji_legacy_display_probe.cpp`:
+  - Exported lock-free `wuji_display_get_stats()` (`__atomic_load_n`) and armed `wuji_hb_arm()` at `frame #5`.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B (`_wuji_hb_callback`=304 B) & `wuji_legacy_display_probe.o`=304 B, AMFI `0xb40001e0` + `payload.img` readback OK, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `a03c82a14d948c866119e0524da97de862f1086c8b08d58e5d41004b17eb997f`
+- `kernel.macho` (AMFI-patched) SHA-256: `c57a06df1220062ddd13f2839783f19a5bbf1c5375aafc87383e05184ca37109`

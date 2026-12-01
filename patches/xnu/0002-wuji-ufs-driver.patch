@@ -3159,10 +3159,9 @@ index 0000000..3723a03
 +}
 diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
-index 0000000..b20dd74
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,1465 @@
+@@ -0,0 +1,1798 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3194,9 +3193,13 @@ index 0000000..b20dd74
 +#include <sys/wait.h>
 +#include <sys/conf.h>
 +#include <sys/errno.h>
++#include <sys/bsdtask_info.h>
 +#include <kern/locks.h>
 +#include <kern/task.h>
 +#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <libkern/OSAtomic.h>
 +#include <libkern/libkern.h>
 +#include <mach/vm_param.h>
 +#include <mach/arm/thread_status.h>
@@ -3224,10 +3227,10 @@ index 0000000..b20dd74
 +	uint64_t flags;
 +};
 +
-+#define WUJI_TMPFS_MAX_PAGES     131072ULL /* 512 MiB for /private/var */
-+#define WUJI_TMPFS_MAX_NODES     65536ULL
-+#define WUJI_TMP_TMPFS_MAX_PAGES 16384ULL  /* 64 MiB for /private/tmp */
-+#define WUJI_TMP_TMPFS_MAX_NODES 8192ULL
++#define WUJI_TMPFS_MAX_PAGES     524288ULL /* 2048 MiB (at 4K/page) for /private/var */
++#define WUJI_TMPFS_MAX_NODES     131072ULL
++#define WUJI_TMP_TMPFS_MAX_PAGES 65536ULL  /* 256 MiB (at 4K/page) for /private/tmp */
++#define WUJI_TMP_TMPFS_MAX_NODES 16384ULL
 +#define WUJI_READDIR_BUF         4096
 +#define WUJI_COPY_BUF            8192
 +#define WUJI_VAR_MAX_DEPTH       16
@@ -3304,6 +3307,8 @@ index 0000000..b20dd74
 +	}
 +}
 +
++static volatile int wuji_post_early_boot = 0;
++
 +void wuji_trace_ui_exec(proc_t p);
 +void
 +wuji_trace_ui_exec(proc_t p)
@@ -3317,6 +3322,11 @@ index 0000000..b20dd74
 +		return;
 +	}
 +	name = p->p_name[0] ? p->p_name : p->p_comm;
++	if (!wuji_post_early_boot && name != NULL &&
++	    (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard") ||
++	     !strcmp(name, "runningboardd"))) {
++		wuji_post_early_boot = 1;
++	}
 +	if (!wuji_is_ui_proc(name)) {
 +		if (name != NULL && !strcmp(name, "remindd")) {
 +			if (remindd_exec_count >= 2) {
@@ -3357,6 +3367,16 @@ index 0000000..b20dd74
 +static uint32_t wuji_cms_sc_head = 0;
 +static uint32_t wuji_cms_sc_count = 0;
 +static uint32_t wuji_cms_enoent_cnt = 0;
++
++static struct wuji_lsd_sc_entry wuji_sb_sc_ring[16];
++static uint32_t wuji_sb_sc_head = 0;
++static uint32_t wuji_sb_sc_count = 0;
++static uint32_t wuji_sb_enoent_cnt = 0;
++
++static struct wuji_lsd_sc_entry wuji_bb_sc_ring[16];
++static uint32_t wuji_bb_sc_head = 0;
++static uint32_t wuji_bb_sc_count = 0;
++static uint32_t wuji_bb_enoent_cnt = 0;
 +
 +volatile uint32_t wuji_var_copy_dirs = 0;
 +volatile uint32_t wuji_var_copy_files = 0;
@@ -3436,6 +3456,48 @@ index 0000000..b20dd74
 +		wuji_cms_sc_head = (wuji_cms_sc_head + 1U) & 15U;
 +		if (wuji_cms_sc_count < 16U) {
 +			wuji_cms_sc_count++;
++		}
++		return;
++	}
++	if (p->p_name[0] == 'S' && p->p_name[1] == 'p' &&
++	    !strcmp(p->p_name, "SpringBoard")) {
++		if (error == ENOENT) {
++			wuji_sb_enoent_cnt++;
++			return;
++		}
++		if (wuji_sb_sc_count > 0) {
++			uint32_t prev = (wuji_sb_sc_head + 15U) & 15U;
++			if (wuji_sb_sc_ring[prev].code == (uint16_t)code &&
++			    wuji_sb_sc_ring[prev].err == (uint16_t)error) {
++				return;
++			}
++		}
++		wuji_sb_sc_ring[wuji_sb_sc_head & 15U].code = (uint16_t)code;
++		wuji_sb_sc_ring[wuji_sb_sc_head & 15U].err = (uint16_t)error;
++		wuji_sb_sc_head = (wuji_sb_sc_head + 1U) & 15U;
++		if (wuji_sb_sc_count < 16U) {
++			wuji_sb_sc_count++;
++		}
++		return;
++	}
++	if (p->p_name[0] == 'b' && p->p_name[1] == 'a' &&
++	    !strcmp(p->p_name, "backboardd")) {
++		if (error == ENOENT) {
++			wuji_bb_enoent_cnt++;
++			return;
++		}
++		if (wuji_bb_sc_count > 0) {
++			uint32_t prev = (wuji_bb_sc_head + 15U) & 15U;
++			if (wuji_bb_sc_ring[prev].code == (uint16_t)code &&
++			    wuji_bb_sc_ring[prev].err == (uint16_t)error) {
++				return;
++			}
++		}
++		wuji_bb_sc_ring[wuji_bb_sc_head & 15U].code = (uint16_t)code;
++		wuji_bb_sc_ring[wuji_bb_sc_head & 15U].err = (uint16_t)error;
++		wuji_bb_sc_head = (wuji_bb_sc_head + 1U) & 15U;
++		if (wuji_bb_sc_count < 16U) {
++			wuji_bb_sc_count++;
 +		}
 +	}
 +}
@@ -3822,6 +3884,254 @@ index 0000000..b20dd74
 +	}
 +}
 +
++/* --- r18: /private/var free-space probe, 8-tick heartbeat, and any-exit monitor --- */
++extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
++
++static uint32_t
++wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t free_mb = 0;
++
++	if (vnode_lookup("/private/var", 0, &vp, ctx) == 0 && vp != NULLVP) {
++		mount_t mp = vnode_mount(vp);
++		if (mp != NULL) {
++			(void)vfs_update_vfsstat(mp, ctx, VFS_KERNEL_EVENT);
++			struct vfsstatfs *s = vfs_statfs(mp);
++			if (s != NULL && s->f_bsize > 0) {
++				uint64_t bsz = (uint64_t)s->f_bsize;
++				free_mb = (uint32_t)((s->f_bfree * bsz) / (1024ULL * 1024ULL));
++				if (total_mb_out != NULL) {
++					*total_mb_out = (uint32_t)((s->f_blocks * bsz) / (1024ULL * 1024ULL));
++				}
++				if (bsize_out != NULL) {
++					*bsize_out = s->f_bsize;
++				}
++			}
++		}
++		vnode_put(vp);
++	}
++	return free_mb;
++}
++
++struct wuji_hb_snap {
++	int total;
++	int sb, bb, rb, lsd, inst, icn, act, bud;
++};
++
++static int
++wuji_hb_snap_cb(proc_t p, void *arg)
++{
++	struct wuji_hb_snap *s = (struct wuji_hb_snap *)arg;
++	const char *name;
++	int pid;
++
++	if (p == NULL) {
++		return PROC_RETURNED;
++	}
++	s->total++;
++	name = p->p_name[0] ? p->p_name : p->p_comm;
++	pid = proc_getpid(p);
++	if (!strcmp(name, "SpringBoard")) {
++		s->sb = pid;
++	} else if (!strcmp(name, "backboardd")) {
++		s->bb = pid;
++	} else if (!strcmp(name, "runningboardd")) {
++		s->rb = pid;
++	} else if (!strcmp(name, "lsd")) {
++		s->lsd = pid;
++	} else if (!strcmp(name, "installd")) {
++		s->inst = pid;
++	} else if (!strcmp(name, "iconservicesagent")) {
++		s->icn = pid;
++	} else if (!strcmp(name, "iconservicesd") && s->icn == 0) {
++		s->icn = pid;
++	} else if (!strcmp(name, "mobileactivationd")) {
++		s->act = pid;
++	} else if (!strcmp(name, "Setup") || !strcmp(name, "PurpleBuddy")) {
++		s->bud = pid;
++	}
++	return PROC_RETURNED;
++}
++
++static void
++wuji_sample_proc_cpu(int pid, uint64_t *cpu_ms_out, int *thr_out)
++{
++	static struct proc_taskinfo_internal ti;
++	proc_t p;
++
++	*cpu_ms_out = 0;
++	*thr_out = 0;
++	if (pid <= 0) {
++		return;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return;
++	}
++	task_t t = proc_task(p);
++	if (t != TASK_NULL) {
++		uint64_t ns = 0;
++		bzero(&ti, sizeof(ti));
++		fill_taskprocinfo(t, &ti);
++		absolutetime_to_nanoseconds(ti.pti_total_user + ti.pti_total_system, &ns);
++		*cpu_ms_out = ns / 1000000ULL;
++		*thr_out = (int)ti.pti_threadnum;
++	}
++	proc_rele(p);
++}
++
++static void
++wuji_dump_proc_sc_ring(const char *tag, const struct wuji_lsd_sc_entry *ring,
++    uint32_t head, uint32_t count, uint32_t enoent,
++    uint64_t cpu_ms, int64_t delta_ms, int thr)
++{
++	uint32_t start = (count < 16U) ? 0U : head;
++
++	printf("wuji: %s:", tag);
++	if (count == 0) {
++		printf(" (none)");
++	} else {
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t idx = (start + i) & 15U;
++			printf(" #%u:%u", (unsigned)ring[idx].code, (unsigned)ring[idx].err);
++		}
++	}
++	printf(" enoent=%u cpu=%llums(%+lldms) thr=%d\n",
++	    (unsigned)enoent, (unsigned long long)cpu_ms, (long long)delta_ms, thr);
++}
++
++static const uint32_t wuji_hb_deltas[8] = { 15, 15, 15, 15, 30, 30, 60, 60 };
++static const uint32_t wuji_hb_times[8]  = { 15, 30, 45, 60, 90, 120, 180, 240 };
++static thread_call_t wuji_hb_call = NULL;
++static volatile uint32_t wuji_hb_armed = 0;
++static uint32_t wuji_hb_idx = 0;
++static uint64_t wuji_hb_prev_sb_ms = 0;
++static uint64_t wuji_hb_prev_bb_ms = 0;
++static int wuji_hb_prev_sb_pid = 0;
++static int wuji_hb_prev_bb_pid = 0;
++
++static void
++wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1 __unused)
++{
++	struct wuji_hb_snap s;
++	uint32_t idx = wuji_hb_idx;
++	uint32_t frames = 0, vsync_arm = 0, vsync_sent = 0;
++	uint32_t var_free_mb;
++	uint64_t sb_ms = 0, bb_ms = 0;
++	int sb_thr = 0, bb_thr = 0;
++	int64_t sb_delta = 0, bb_delta = 0;
++	uint32_t t_sec;
++
++	if (idx >= 8U) {
++		return;
++	}
++	t_sec = wuji_hb_times[idx];
++	wuji_hb_idx = idx + 1U;
++
++	wuji_display_get_stats(&frames, &vsync_arm, &vsync_sent);
++	var_free_mb = wuji_get_var_free_mb(NULL, NULL);
++	bzero(&s, sizeof(s));
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_hb_snap_cb, &s, NULL, NULL);
++
++	printf("wuji: hb t=%us frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d bud=%d\n",
++	    (unsigned)t_sec, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
++	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.bud);
++
++	wuji_sample_proc_cpu(s.sb, &sb_ms, &sb_thr);
++	wuji_sample_proc_cpu(s.bb, &bb_ms, &bb_thr);
++	if (s.sb > 0 && s.sb == wuji_hb_prev_sb_pid) {
++		sb_delta = (int64_t)sb_ms - (int64_t)wuji_hb_prev_sb_ms;
++	} else {
++		sb_delta = (int64_t)sb_ms;
++	}
++	if (s.bb > 0 && s.bb == wuji_hb_prev_bb_pid) {
++		bb_delta = (int64_t)bb_ms - (int64_t)wuji_hb_prev_bb_ms;
++	} else {
++		bb_delta = (int64_t)bb_ms;
++	}
++	wuji_hb_prev_sb_pid = s.sb;
++	wuji_hb_prev_sb_ms = sb_ms;
++	wuji_hb_prev_bb_pid = s.bb;
++	wuji_hb_prev_bb_ms = bb_ms;
++
++	if ((t_sec == 30U || t_sec == 90U) && frames <= 10U) {
++		wuji_dump_proc_sc_ring("sb-syscalls", wuji_sb_sc_ring,
++		    wuji_sb_sc_head, wuji_sb_sc_count, wuji_sb_enoent_cnt,
++		    sb_ms, sb_delta, sb_thr);
++		wuji_dump_proc_sc_ring("bb-syscalls", wuji_bb_sc_ring,
++		    wuji_bb_sc_head, wuji_bb_sc_count, wuji_bb_enoent_cnt,
++		    bb_ms, bb_delta, bb_thr);
++	}
++
++	if (wuji_hb_idx < 8U && wuji_hb_call != NULL) {
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(wuji_hb_deltas[wuji_hb_idx], NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(wuji_hb_call, deadline);
++	}
++}
++
++void wuji_hb_arm(void);
++void
++wuji_hb_arm(void)
++{
++	wuji_post_early_boot = 1;
++	if (!OSCompareAndSwap(0U, 1U, (UInt32 *)&wuji_hb_armed)) {
++		return;
++	}
++	wuji_hb_call = thread_call_allocate(wuji_hb_callback, NULL);
++	if (wuji_hb_call != NULL) {
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(wuji_hb_deltas[0], NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(wuji_hb_call, deadline);
++	}
++}
++
++static char wuji_any_exit_seen[12][32];
++static uint32_t wuji_any_exit_count = 0;
++static volatile uint32_t wuji_any_exit_lock = 0;
++
++static void
++wuji_record_any_exit(proc_t p, const char *name, int rv, uint64_t code, const char *desc)
++{
++	int sig = WTERMSIG(rv);
++	int exit_code = WIFEXITED(rv) ? WEXITSTATUS(rv) : 0;
++	unsigned show_code;
++	const char *dstr;
++	int should_log = 0;
++
++	if (!wuji_post_early_boot || (sig == 0 && exit_code == 0) ||
++	    name == NULL || name[0] == '\0') {
++		return;
++	}
++	while (!OSCompareAndSwap(0U, 1U, (UInt32 *)&wuji_any_exit_lock)) {
++		/* short spin */
++	}
++	if (wuji_any_exit_count < 12U) {
++		int dup = 0;
++		for (uint32_t i = 0; i < wuji_any_exit_count; i++) {
++			if (!strncmp(wuji_any_exit_seen[i], name, sizeof(wuji_any_exit_seen[i]) - 1U)) {
++				dup = 1;
++				break;
++			}
++		}
++		if (!dup) {
++			strlcpy(wuji_any_exit_seen[wuji_any_exit_count], name, sizeof(wuji_any_exit_seen[0]));
++			wuji_any_exit_count++;
++			should_log = 1;
++		}
++	}
++	__atomic_store_n(&wuji_any_exit_lock, 0U, __ATOMIC_RELEASE);
++	if (!should_log) {
++		return;
++	}
++	show_code = (code != 0) ? (unsigned)code : (unsigned)exit_code;
++	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
++	printf("wuji: any-exit pid=%d comm=%s sig=%d code=0x%x desc=%s\n",
++	    proc_getpid(p), name, sig, show_code, dstr);
++}
++
 +void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
 +void
 +wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc)
@@ -3844,6 +4154,7 @@ index 0000000..b20dd74
 +			}
 +			remindd_exit_count++;
 +		} else {
++			wuji_record_any_exit(p, name, rv, code, desc);
 +			return;
 +		}
 +	}
@@ -4447,8 +4758,25 @@ index 0000000..b20dd74
 +	error = wuji_mount_tmpfs(p, scratch, "/private/var",
 +	    WUJI_TMPFS_MAX_PAGES, WUJI_TMPFS_MAX_NODES);
 +	if (error) {
++		printf("wuji: var mount %llu pages rc=%d, retrying 262144\n",
++		    (unsigned long long)WUJI_TMPFS_MAX_PAGES, error);
++		error = wuji_mount_tmpfs(p, scratch, "/private/var",
++		    262144ULL, WUJI_TMPFS_MAX_NODES);
++	}
++	if (error) {
++		printf("wuji: var mount 262144 pages rc=%d, retrying 131072\n", error);
++		error = wuji_mount_tmpfs(p, scratch, "/private/var",
++		    131072ULL, 65536ULL);
++	}
++	if (error) {
 +		printf("wuji: var mount failed rc=%d\n", error);
 +		goto out;
++	}
++	{
++		uint32_t total_mb = 0, bsz = 0;
++		uint32_t free_mb = wuji_get_var_free_mb(&total_mb, &bsz);
++		printf("wuji: var tmpfs bsize=%u total=%uM free=%uM\n",
++		    (unsigned)bsz, (unsigned)total_mb, (unsigned)free_mb);
 +	}
 +	printf("wuji: /private/var writable\n");
 +
@@ -4610,6 +4938,10 @@ index 0000000..b20dd74
 +			if (is_dir && is_ro) {
 +				int trc = wuji_mount_tmpfs(p, scratch, "/private/tmp",
 +				    WUJI_TMP_TMPFS_MAX_PAGES, WUJI_TMP_TMPFS_MAX_NODES);
++				if (trc != 0) {
++					trc = wuji_mount_tmpfs(p, scratch, "/private/tmp",
++					    16384ULL, 8192ULL);
++				}
 +				if (trc == 0) {
 +					(void)wuji_var_apply_attr(sc, "/private/tmp", 0, 0, 01777, ctx);
 +					printf("wuji: /private/tmp writable\n");

@@ -36,6 +36,7 @@ extern "C" volatile uint32_t wuji_var_copy_dirs;
 extern "C" volatile uint32_t wuji_var_copy_files;
 extern "C" volatile uint32_t wuji_var_copy_links;
 extern "C" void wuji_print_proc_snapshot(void);
+extern "C" void wuji_hb_arm(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 
 static IOService *pendingLegacyDisplay;
@@ -193,7 +194,7 @@ native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
 	static int vsync_logged = 0;
 	if (event < 6) {
-		wuji_vsync_events[event] = wuji_vsync_events[event] + 1;
+		__atomic_add_fetch(&wuji_vsync_events[event], 1ULL, __ATOMIC_RELAXED);
 	}
 	wuji_vsync_hz = hz;
 	if (!vsync_logged && (event == 1 || event == 4)) {
@@ -238,11 +239,24 @@ native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes)
 	}
 }
 
+void
+wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent)
+{
+	if (frames != nullptr) {
+		*frames = __atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED);
+	}
+	if (vsync_arm != nullptr) {
+		*vsync_arm = (uint32_t)__atomic_load_n(&wuji_vsync_events[0], __ATOMIC_RELAXED);
+	}
+	if (vsync_sent != nullptr) {
+		*vsync_sent = (uint32_t)__atomic_load_n(&wuji_vsync_events[1], __ATOMIC_RELAXED);
+	}
+}
+
 __attribute__((noinline)) void
 native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
 {
-	uint32_t n = native_legacy_transfer_calls + 1;
-	native_legacy_transfer_calls = n;
+	uint32_t n = __atomic_add_fetch(&native_legacy_transfer_calls, 1U, __ATOMIC_RELAXED);
 	native_legacy_transfer_status = status;
 	native_legacy_transfer_request = (uintptr_t)request;
 	native_legacy_transfer_bytes = bytes;
@@ -264,6 +278,9 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 			}
 			if (n == 5 || n == 10 || n == 20) {
 				wuji_print_proc_snapshot();
+			}
+			if (n == 5) {
+				wuji_hb_arm();
 			}
 		}
 	} else if (status != kIOReturnSuccess && n <= 8) {
