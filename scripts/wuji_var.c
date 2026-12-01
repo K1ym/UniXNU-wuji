@@ -30,8 +30,13 @@
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <kern/locks.h>
+#include <kern/task.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <mach/arm/thread_status.h>
+#include <arm/thread.h>
+#include <vm/vm_shared_region.h>
 
 #include "wuji_var_seed_plists.h"
 
@@ -161,6 +166,169 @@ wuji_trace_ui_exec(proc_t p)
 	printf("wuji: ui-exec pid=%d uid=%u %s\n", proc_getpid(p), (unsigned)uid, name);
 }
 
+/* --- lsd failing-syscall ring buffer + first SIGABRT user backtrace --- */
+struct wuji_lsd_sc_entry {
+	uint16_t code;
+	uint16_t err;
+};
+
+static struct wuji_lsd_sc_entry wuji_lsd_sc_ring[16];
+static uint32_t wuji_lsd_sc_head = 0;
+static uint32_t wuji_lsd_sc_count = 0;
+static int wuji_lsd_sc_pid = 0;
+static volatile int wuji_lsd_abrt_dumped = 0;
+
+volatile uint32_t wuji_var_copy_dirs = 0;
+volatile uint32_t wuji_var_copy_files = 0;
+volatile uint32_t wuji_var_copy_links = 0;
+
+void wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error);
+void
+wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error)
+{
+	int pid;
+
+	if (wuji_lsd_abrt_dumped || p == NULL || error == 0) {
+		return;
+	}
+	if (p->p_name[0] != 'l' || p->p_name[1] != 's' || p->p_name[2] != 'd' || p->p_name[3] != '\0') {
+		return;
+	}
+	pid = proc_getpid(p);
+	if (pid != wuji_lsd_sc_pid) {
+		wuji_lsd_sc_pid = pid;
+		wuji_lsd_sc_head = 0;
+		wuji_lsd_sc_count = 0;
+	}
+	if (wuji_lsd_sc_count > 0) {
+		uint32_t prev = (wuji_lsd_sc_head + 15U) & 15U;
+		if (wuji_lsd_sc_ring[prev].code == (uint16_t)code &&
+		    wuji_lsd_sc_ring[prev].err == (uint16_t)error) {
+			return;
+		}
+	}
+	wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].code = (uint16_t)code;
+	wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].err = (uint16_t)error;
+	wuji_lsd_sc_head = (wuji_lsd_sc_head + 1U) & 15U;
+	if (wuji_lsd_sc_count < 16U) {
+		wuji_lsd_sc_count++;
+	}
+}
+
+static void
+wuji_dump_lsd_abrt_diag(proc_t p)
+{
+	uint32_t count = wuji_lsd_sc_count;
+	uint32_t start = (count < 16U) ? 0U : wuji_lsd_sc_head;
+
+	printf("wuji: lsd-syscalls:");
+	if (count == 0) {
+		printf(" (none)");
+	} else {
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t idx = (start + i) & 15U;
+			printf(" #%u:%u", (unsigned)wuji_lsd_sc_ring[idx].code,
+			    (unsigned)wuji_lsd_sc_ring[idx].err);
+		}
+	}
+	printf("\n");
+
+	if (p != current_proc()) {
+		printf("wuji: lsd-bt: non-current proc\n");
+		return;
+	}
+
+	{
+		struct arm_saved_state *regs = find_user_regs(current_thread());
+		uint64_t sr_base = 0;
+		vm_shared_region_t sr = vm_shared_region_get(current_task());
+		if (sr != NULL) {
+			mach_vm_offset_t start_addr = 0;
+			if (vm_shared_region_start_address(sr, &start_addr, current_task()) == KERN_SUCCESS) {
+				sr_base = (uint64_t)start_addr;
+			}
+			vm_shared_region_deallocate(sr);
+		}
+		if (regs == NULL || !is_saved_state64(regs)) {
+			printf("wuji: lsd-bt: no arm64 regs sr=0x%llx\n", (unsigned long long)sr_base);
+			return;
+		}
+		uint64_t pc = (uint64_t)get_saved_state_pc(regs);
+		uint64_t lr = (uint64_t)get_saved_state_lr(regs);
+		uint64_t fp = (uint64_t)get_saved_state_fp(regs);
+		uint64_t x0 = (uint64_t)get_saved_state_reg(regs, 0);
+		uint64_t frames[6] = { 0, 0, 0, 0, 0, 0 };
+		uint64_t cur_fp = fp;
+		for (int fi = 0; fi < 6; fi++) {
+			uint64_t pair[2] = { 0, 0 };
+			if (cur_fp == 0 || (cur_fp & 7ULL) != 0 ||
+			    cur_fp < 0x10000ULL || cur_fp >= 0x0000800000000000ULL) {
+				break;
+			}
+			if (copyin((user_addr_t)cur_fp, pair, sizeof(pair)) != 0) {
+				break;
+			}
+			frames[fi] = pair[1];
+			if (pair[0] <= cur_fp) {
+				break;
+			}
+			cur_fp = pair[0];
+		}
+		printf("wuji: lsd-bt: pc=0x%llx lr=0x%llx fp=0x%llx x0=0x%llx sr=0x%llx\n",
+		    (unsigned long long)pc, (unsigned long long)lr,
+		    (unsigned long long)fp, (unsigned long long)x0,
+		    (unsigned long long)sr_base);
+		printf("wuji: lsd-bt2: f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx f4=0x%llx f5=0x%llx\n",
+		    (unsigned long long)frames[0], (unsigned long long)frames[1],
+		    (unsigned long long)frames[2], (unsigned long long)frames[3],
+		    (unsigned long long)frames[4], (unsigned long long)frames[5]);
+	}
+}
+
+struct wuji_proc_snap {
+	uint32_t total;
+	int sb, rb, cm, kb, bb;
+};
+
+static int
+wuji_proc_snap_cb(proc_t p, void *arg)
+{
+	struct wuji_proc_snap *s = (struct wuji_proc_snap *)arg;
+	const char *name;
+	int pid;
+
+	if (p == NULL) {
+		return PROC_RETURNED;
+	}
+	s->total++;
+	name = p->p_name[0] ? p->p_name : p->p_comm;
+	pid = proc_getpid(p);
+	if (!strcmp(name, "SpringBoard")) {
+		s->sb = pid;
+	} else if (!strcmp(name, "runningboardd")) {
+		s->rb = pid;
+	} else if (!strcmp(name, "containermanagerd")) {
+		s->cm = pid;
+	} else if (!strcmp(name, "keybagd")) {
+		s->kb = pid;
+	} else if (!strcmp(name, "backboardd")) {
+		s->bb = pid;
+	}
+	return PROC_RETURNED;
+}
+
+void wuji_print_proc_snapshot(void);
+void
+wuji_print_proc_snapshot(void)
+{
+	struct wuji_proc_snap s;
+
+	bzero(&s, sizeof(s));
+	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
+	printf("wuji: procs total=%u sb=%d rb=%d cm=%d kb=%d bb=%d\n",
+	    s.total, s.sb, s.rb, s.cm, s.kb, s.bb);
+}
+
 void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
 void
 wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc)
@@ -190,6 +358,10 @@ wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *des
 	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
 	printf("wuji: ui-exit pid=%d %s sig=%d ns=%u code=0x%llx desc=%s\n",
 	    proc_getpid(p), name, sig, ns, (unsigned long long)code, dstr);
+	if (sig == 6 && !strcmp(name, "lsd") && !wuji_lsd_abrt_dumped) {
+		wuji_lsd_abrt_dumped = 1;
+		wuji_dump_lsd_abrt_diag(p);
+	}
 	if (rv != 0) {
 		if (!strcmp(name, "lsd") && !lsd_lookup_dumped) {
 			lsd_lookup_dumped = 1;
@@ -692,6 +864,9 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 		wuji_dir_item_free(wuji_dir_queue_pop(&q_head, &q_tail));
 	}
 
+	wuji_var_copy_dirs = n_dirs;
+	wuji_var_copy_files = n_files;
+	wuji_var_copy_links = n_links;
 	printf("wuji: var copy done dirs=%u files=%u links=%u\n", n_dirs, n_files, n_links);
 	return 0;
 }

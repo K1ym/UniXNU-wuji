@@ -28,6 +28,14 @@ extern "C" volatile uint32_t native_keyevents_stage;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile uint32_t native_aks_opens;
 extern "C" volatile uint32_t native_aks_calls;
+extern "C" volatile int wuji_r11_union_rc;
+extern "C" volatile int wuji_r11_libobjc_rc;
+extern "C" volatile int wuji_r11_dyld_rc;
+extern "C" volatile int wuji_r11_webext_rc;
+extern "C" volatile uint32_t wuji_var_copy_dirs;
+extern "C" volatile uint32_t wuji_var_copy_files;
+extern "C" volatile uint32_t wuji_var_copy_links;
+extern "C" void wuji_print_proc_snapshot(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 
 static IOService *pendingLegacyDisplay;
@@ -248,6 +256,13 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 			    (unsigned long long)wuji_vsync_events[4],
 			    (unsigned long long)wuji_vsync_events[0],
 			    (unsigned long long)wuji_vsync_events[1]);
+			if (n == 5) {
+				printf("wuji: r11-summary union_rc=%d libobjc=%d dyld=%d webext=%d var=%u/%u/%u\n",
+				    wuji_r11_union_rc, wuji_r11_libobjc_rc,
+				    wuji_r11_dyld_rc, wuji_r11_webext_rc,
+				    wuji_var_copy_dirs, wuji_var_copy_files, wuji_var_copy_links);
+				wuji_print_proc_snapshot();
+			}
 		}
 	} else if (status != kIOReturnSuccess && n <= 8) {
 		printf("wuji: fb: transfer #%u status=0x%x bytes=%llu\n",

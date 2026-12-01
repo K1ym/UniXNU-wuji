@@ -211,3 +211,19 @@ description probe identified the exact root cause of `remindd`/`lsd`/`cloudd` `S
   `/private/preboot`), and return `ENOENT` rather than `EROFS` on upper `MNT_UNION` `CREATE`/`RENAME`
   misses so VFS traverses to the lower OS layer first.
 - `board.toml`: add `-no_slto_panic` to default iPadOS `payload.kernel_args`.
+
+## M3-r12 bring-up (2026-12-01 13:17): lsd failing-syscall ring + SIGABRT user backtrace + frame #5 global snapshot
+Device r11 (82fa32e) proved `MNT_UNION` works end-to-end: `remindd`, `cloudd`, `installd` (uid=33),
+`backboardd`, `AppleKeyStore` (`aks_opens=63 aks_calls=312`), and `NativeLegacyDisplay` frames
+`#1..#5` all ran cleanly without `libobjc-trampolines.dylib` failures; only `lsd` (uid=501) remained
+in a `SIGABRT` loop (`sig=6 ns=2 code=0x6 desc=(none)`). r12 adds lightweight X-ray diagnostics:
+- `bsd/dev/arm/systemcalls.c` & `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`):
+  record the last 16 unique consecutive failing BSD syscalls (`#code:err`) for `lsd` across both
+  `unix_syscall` and `unix_syscall_return` (zero overhead once dumped or for non-`lsd` procs).
+- `scripts/wuji_var.c`: on `lsd`'s first `SIGABRT` (`sig == 6`), dump `wuji: lsd-syscalls: ...`,
+  arm64 user registers + shared region load address (`wuji: lsd-bt: pc=... lr=... fp=... x0=... sr=...`),
+  and a 6-frame `copyin` FP chain (`wuji: lsd-bt2: f0=... f5=...`).
+- `scripts/wuji_ufs.c.txt`, `scripts/wuji_var.c`, and `scripts/wuji_legacy_display_probe.cpp`:
+  export `r11` union probe results (`union_rc`, `libobjc_rc`, `dyld_rc`, `webext_rc`), `/private/var`
+  copy counts (`dirs/files/links`), and an `allproc` snapshot (`total`, `sb`, `rb`, `cm`, `kb`, `bb`),
+  printed once alongside `frame #5` (`wuji: r11-summary ...` and `wuji: procs ...`).

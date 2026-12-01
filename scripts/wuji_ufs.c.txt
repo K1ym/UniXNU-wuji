@@ -1381,6 +1381,10 @@ vnode_t wuji_cryptex_alias_vp = NULLVP;
 vnode_t wuji_cache_parent = NULLVP;
 vnode_t wuji_cache_dir_vp = NULLVP;
 volatile int wuji_union_mounted = 0;
+volatile int wuji_r11_union_rc = -1;
+volatile int wuji_r11_libobjc_rc = -1;
+volatile int wuji_r11_dyld_rc = -1;
+volatile int wuji_r11_webext_rc = -1;
 
 extern int vn_getpath(vnode_t vp, char *path, int *len);
 
@@ -2714,6 +2718,7 @@ wuji_ufs_mount_cryptex(void)
 		char root_mnt[] = "/";
 		int union_rc = kernel_mount("apfs", NULLVP, NULLVP, root_mnt, devpath,
 		    strlen(devpath) + 1, MNT_RDONLY | MNT_UNION, KERNEL_MOUNT_NOAUTH, ctx);
+		wuji_r11_union_rc = union_rc;
 		vnode_t new_root = rootvnode;
 		mount_t new_root_mp = new_root != NULLVP ? vnode_mount(new_root) : NULL;
 		uint64_t new_root_flags = new_root_mp != NULL ? vfs_flags(new_root_mp) : 0;
@@ -2794,6 +2799,7 @@ wuji_ufs_mount_cryptex(void)
 		int prc;
 
 		prc = vnode_lookup("/usr/lib/libobjc-trampolines.dylib", 0, &pvp_probe, ctx);
+		wuji_r11_libobjc_rc = prc;
 		printf("wuji: union libobjc-trampolines rc=%d\n", prc);
 		if (prc == 0 && pvp_probe != NULLVP) {
 			vnode_put(pvp_probe);
@@ -2802,6 +2808,7 @@ wuji_ufs_mount_cryptex(void)
 		pvp_probe = NULLVP;
 		prc = vnode_lookup("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
 		    0, &pvp_probe, ctx);
+		wuji_r11_dyld_rc = prc;
 		printf("wuji: union dyld_shared_cache rc=%d\n", prc);
 		if (prc == 0 && pvp_probe != NULLVP) {
 			vnode_put(pvp_probe);
@@ -2810,6 +2817,7 @@ wuji_ufs_mount_cryptex(void)
 		pvp_probe = NULLVP;
 		prc = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist",
 		    0, &pvp_probe, ctx);
+		wuji_r11_webext_rc = prc;
 		printf("wuji: union WebContentExtension rc=%d\n", prc);
 		if (prc == 0 && pvp_probe != NULLVP) {
 			vnode_put(pvp_probe);
