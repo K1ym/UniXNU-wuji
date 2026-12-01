@@ -22,6 +22,94 @@ wr_le32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+
+static void
+test_cmd_db_and_spmi_v8_v7(void)
+{
+	/* Build a realistic stock cmd-db.ko binary image (ver@+0x00, magic@+0x04, rsc_hdr[8]@+0x08 stride 0x10,
+	 * data@+0x90, entries stride 0x18 with addr@+0x10). */
+	uint8_t db[512];
+	memset(db, 0, sizeof(db));
+	/* version = 1, magic = 0x0C0330DB */
+	db[0] = 1;
+	db[4] = 0xDB; db[5] = 0x30; db[6] = 0x03; db[7] = 0x0C;
+
+	/* rsc_hdr[0] @ 0x08: ARC (slv_id=3), hdr_off=0x00, cnt=1 */
+	db[0x08] = 3; db[0x09] = 0;
+	db[0x0A] = 0; db[0x0B] = 0;
+	db[0x0E] = 1; db[0x0F] = 0;
+	/* rsc_hdr[1] @ 0x18: VRM (slv_id=4), hdr_off=0x18, cnt=3 */
+	db[0x18] = 4; db[0x19] = 0;
+	db[0x1A] = 0x18; db[0x1B] = 0;
+	db[0x1E] = 3; db[0x1F] = 0;
+
+	/* Entry 0 @ 0x90 (ARC): "cx.lvl" -> 0x30000 */
+	memcpy(db + 0x90, "cx.lvl", 6);
+	db[0x90 + 0x10] = 0x00; db[0x90 + 0x11] = 0x00; db[0x90 + 0x12] = 0x03;
+
+	/* VRM Entry 0 @ 0xA8: "L1B_E0" -> 0x40100 */
+	memcpy(db + 0xA8, "L1B_E0", 6);
+	db[0xA8 + 0x10] = 0x00; db[0xA8 + 0x11] = 0x01; db[0xA8 + 0x12] = 0x04;
+	/* VRM Entry 1 @ 0xC0: "L4B_E0" -> 0x40400 */
+	memcpy(db + 0xC0, "L4B_E0", 6);
+	db[0xC0 + 0x10] = 0x00; db[0xC0 + 0x11] = 0x04; db[0xC0 + 0x12] = 0x04;
+	/* VRM Entry 2 @ 0xD8: "S2B_E0" -> 0x40200 */
+	memcpy(db + 0xD8, "S2B_E0", 6);
+	db[0xD8 + 0x10] = 0x00; db[0xD8 + 0x11] = 0x02; db[0xD8 + 0x12] = 0x04;
+
+	struct wuji_cmd_db_info info;
+	assert(wuji_cmd_db_parse(db, sizeof(db), "L4B_E0", &info));
+	assert(info.magic == WUJI_CMD_DB_MAGIC);
+	assert(info.version == 1U);
+	assert(info.vrm_count == 3U);
+	assert(info.found_slv_id == WUJI_CMD_DB_SLV_VRM);
+	assert(info.found_addr == 0x40400U);
+	assert(info.l_sample_count == 2U);
+	assert(strcmp(info.l_samples[0], "L1B_E0") == 0);
+	assert(strcmp(info.l_samples[1], "L4B_E0") == 0);
+
+	/* Missing name returns false but still populates diagnostic L-samples */
+	assert(!wuji_cmd_db_parse(db, sizeof(db), "L9Z_NOPE", &info));
+	assert(info.vrm_count == 3U && info.l_sample_count == 2U);
+
+	/* Bad magic rejected */
+	db[4] = 0x00;
+	assert(!wuji_cmd_db_parse(db, sizeof(db), "L4B_E0", &info));
+
+	/* PMIC Arbiter v8 (SM8850, ver >= 0x80000000): ppid in bits [12:0], obsrvr=apid*0x20, chnls=apid*0x200 */
+	const uint32_t ver_v8 = 0x80000000U;
+	const uint32_t ver_v7 = 0x70000000U;
+	uint32_t map_v8[8] = {
+		0U,
+		0x8000088FU, /* apid 1: SID=8 PID=0x8F (pmh0110 gpio8), owned by EE=2 (AOP/TZ) */
+		0x00000013U, /* apid 2: SID=0 PID=0x13 (pmk8850 pon_hlos), owned by EE=1 */
+		0x0000088FU, /* apid 3: SID=8 PID=0x8F (pmh0110 gpio8), owned by EE=0 (APPS!) */
+		0U, 0U, 0U, 0U
+	};
+	uint32_t own_v8[8] = { 0U, 2U, 1U, 0U, 0U, 0U, 0U, 0U };
+
+	uint8_t own = 0xFFU;
+	/* Must prefer APID 3 (owner==0) over APID 1 (owner==2) for SID=8 PID=0x8F! */
+	int32_t apid_avdd = wuji_spmi_arb_select_apid(ver_v8, map_v8, own_v8, 8U, 8U, 0x8FU, 0U, &own);
+	assert(apid_avdd == 3 && own == 0U);
+
+	uint32_t off = 0;
+	/* v8 chnls (owner==0): apid * 0x200 == 0x600 */
+	assert(wuji_spmi_arb_slot_offset(ver_v8, 3U, 0U, false, 0U, 0x400000U, &off) && off == 0x600U);
+	/* v8 chnls MUST refuse if owner != ee (prevents XPU SEA!) */
+	assert(!wuji_spmi_arb_slot_offset(ver_v8, 1U, 0U, false, 2U, 0x400000U, &off));
+	/* v8 obsrvr is read-only safe even when owner != ee: apid * 0x20 */
+	int32_t apid_pon = wuji_spmi_arb_select_apid(ver_v8, map_v8, own_v8, 8U, 0U, 0x13U, 0U, &own);
+	assert(apid_pon == 2 && own == 1U);
+	assert(wuji_spmi_arb_slot_offset(ver_v8, 2U, 0U, true, own, 0x400000U, &off) && off == 0x40U);
+
+	/* v7 fallback: ppid in bits [19:8], stride 0x1000 */
+	uint32_t map_v7[4] = { 0U, (0x088FU << 8), 0U, 0U };
+	uint32_t own_v7[4] = { 0U, 0U, 0U, 0U };
+	assert(wuji_spmi_arb_select_apid(ver_v7, map_v7, own_v7, 4U, 8U, 0x8FU, 0U, &own) == 1 && own == 0U);
+	assert(wuji_spmi_arb_slot_offset(ver_v7, 1U, 0U, false, 0U, 0x400000U, &off) && off == 0x1000U);
+}
+
 int
 main(void)
 {
@@ -164,6 +252,7 @@ main(void)
 	wuji_hid_encode_button_report(WUJI_BTN_VOL_UP | WUJI_BTN_POWER, brpt);
 	assert(brpt[0] == WUJI_HID_REPORT_BUTTONS && brpt[1] == (WUJI_BTN_VOL_UP | WUJI_BTN_POWER));
 
-	printf("goodix gt9976n + buttons + apple hid tests: 24/24 PASS\n");
+		test_cmd_db_and_spmi_v8_v7();
+	printf("goodix gt9976n + buttons + apple hid tests: 25/25 PASS\n");
 	return 0;
 }

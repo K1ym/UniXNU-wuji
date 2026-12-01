@@ -134,6 +134,46 @@ void     wuji_hid_encode_touch_report(const struct wuji_touch_frame *frame,
 void     wuji_hid_encode_button_report(uint8_t btn_mask,
                                        uint8_t out[WUJI_HID_BUTTON_RPT_LEN]);
 
+
+/* --- Stock SM8850 cmd-db.ko (0x81C60000) & spmi-pmic-arb.ko (v8/v7) pure helpers --- */
+#define WUJI_CMD_DB_MAGIC          0x0C0330DBU
+#define WUJI_CMD_DB_SLV_ARC        3U
+#define WUJI_CMD_DB_SLV_VRM        4U
+#define WUJI_CMD_DB_SLV_BCM        5U
+#define WUJI_CMD_DB_RSC_HDR_OFF    0x08U
+#define WUJI_CMD_DB_RSC_HDR_STRIDE 0x10U
+#define WUJI_CMD_DB_DATA_OFF       0x90U
+#define WUJI_CMD_DB_ENTRY_STRIDE   0x18U
+#define WUJI_CMD_DB_ENTRY_ADDR_OFF 0x10U
+
+struct wuji_cmd_db_info {
+	uint32_t version;
+	uint32_t magic;
+	uint32_t vrm_count;
+	uint32_t found_addr;
+	uint16_t found_slv_id;
+	uint8_t  l_sample_count;
+	char     l_samples[8][9];
+};
+
+/* Parse a cmd-db buffer (exact stock cmd-db.ko layout) for target resource name. */
+bool     wuji_cmd_db_parse(const uint8_t *buf, size_t buf_len,
+                           const char *res_name, struct wuji_cmd_db_info *info_out);
+
+/* PMIC Arbiter v8 (ver >= 0x80000000) vs v7 PPID extraction & channel/observer slot offset math. */
+static inline bool     wuji_spmi_arb_is_v8(uint32_t core_ver) { return (core_ver & 0x80000000U) != 0U; }
+uint16_t wuji_spmi_arb_extract_ppid(uint32_t core_ver, uint32_t map_word);
+int32_t  wuji_spmi_arb_select_apid(uint32_t core_ver,
+                                   const uint32_t *map_words,
+                                   const uint32_t *owner_words,
+                                   uint32_t apid_count,
+                                   uint8_t sid, uint8_t pid,
+                                   uint8_t want_ee,
+                                   uint8_t *owner_out);
+bool     wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
+                                   bool is_obsrvr, uint8_t owner, uint32_t region_size,
+                                   uint32_t *off_out);
+
 #ifdef __cplusplus
 }
 #endif

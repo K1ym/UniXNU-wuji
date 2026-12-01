@@ -505,3 +505,31 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `662505a8bf96db423bd0588a1651373c6fc076e3f7162c5bcdd812d6b1505da6`
   - `payload.img` (verbose `-v vc-text=1`): `c7432150a0f77c355731c7b708f15204a9671a1bdece516b368eb02cab5b026e`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `2f448bca24de0ce8544f7e4473a829d0ab0a004804cbf5a066b6bb5ddb32f72c`
+
+### r30 (Stock-module-verified SM8850 cmd-db.ko + qcom_rpmh.ko RSC v3 + spmi-pmic-arb.ko v8 + pinctrl-spmi-gpio.ko LV/MV)
+- Root causes of r29 `S3 l4b=0x0` and `S4` Read SEA (`pc=0xfffffff007a1772c`, `str w8, [x0, #0x10]` @ `0x0C900000 + apid*0x1000`), verified directly by disassembling stock TB324ZC `vendor_boot_a.img` `.ko` modules:
+  1. **`cmd-db.ko` (`0x81C60000`)**: `rsc_hdr[8]` starts at `+0x08` (stride `0x10`, not `+0x10`/stride 24), data table starts at `+0x90` (not `+0xD0`), VRM `slv_id == 4` (not `3`), and `entry.addr` is at `+0x10` (not `+0x0C`).
+  2. **`qcom_rpmh.ko` (`apps_rsc drv-2 @ 0x18920000`)**: SM8850 RSC v3 (`ver_major >= 3` at `drv+0x04`) uses `CMD_STRIDE=0x18`, `CONTROL=+0x24`, `STATUS=+0x28`, `CMD_ENABLE=+0x2C`, `CMD_MSGID=+0x34`, `CMD_ADDR=+0x38`, `CMD_DATA=+0x3C`, `MSGID=0x00010108` (`write|resp_req|len=8`), and `__tcs_set_trigger` 4-step write sequence.
+  3. **`spmi-pmic-arb.ko` (`arbiter@c400000`, `spmi@c426000`) — SM8850 IS PMIC ARBITER v8 (`ver >= 0x80000000`)**:
+     - `max_apid_bus0 = core[+0x04] & 0x1FFF`;
+     - `chnl_map @ 0x0C403000` stores `ppid = val & 0x1FFF` in bits `[12:0]` (not `[19:8]`);
+     - `obsrvr @ 0x0C4C0000` slot offset is **`(apid << 5) + (ee << 18)` (`apid * 0x20`)**;
+     - `chnls @ 0x0C900000` slot offset is **`apid << 9` (`apid * 0x200`)**, NOT `apid * 0x1000`! Multiplying by `0x1000` jumped 8x past the APPS-owned channel into another EE's XPU-protected slot, causing the exact `0x96000010` SEA at `pc=0xfffffff007a1772c`.
+     - Added full-table scan preferring `owner == 0 (APPS EE)` when multiple APIDs map to the same `ppid`, hard `owner == 0` guard before touching `chnls`, and 4 KiB page-aligned slot mapping (`map_phys_slot_nc`).
+  4. **`pinctrl-spmi-gpio.ko` (PMH0110 LV/MV GPIO8)**: `MODE_CTL (+0x40)` digital output is **`0x01`** (not legacy `0x10`), with `DIG_VIN_CTL(+0x41)=0x01`, `DIG_PULL_CTL(+0x42)=0x05`, `DIG_OUT_SRC_CTL(+0x44)=0x80`, `EN_CTL(+0x46)=0x80`.
+- Implementation & tests:
+  - `scripts/wuji_goodix_proto.{h,c}`: added freestanding `wuji_cmd_db_parse()`, `wuji_spmi_arb_extract_ppid()`, `wuji_spmi_arb_select_apid()`, `wuji_spmi_arb_slot_offset()`.
+  - `scripts/wuji_input_hw.cpp`: wired all 4 verified fixes, added `S3 hdr=... ver=... vrm=...` (plus L-prefix VRM sample fallback), `S4 ver=... apid=... owner=... ok=...`, `S5` reset (`10ms` low -> `100ms` high), and `S6 apid=... rt=... ok=...` via read-only `obsrvr`.
+  - `tests/test_wuji_goodix_hid.c`: expanded to 25/25 PASS (ASan+UBSan) covering `cmd-db` layout + PMIC Arbiter v8/v7 APID selection, owner guard, and `0x20`/`0x200`/`0x1000` slot math.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99, 0 late-init leaks.
+  - Gate 2: all `S1..S6` diagnostics, `_vfstbllist` `apfs@200 < mockfs@296`, `_apfs_mountroot`, AMFI `0xb40001e0`, `start.o` & `_ml_get_cpu_number` `#0xffffff`.
+  - Gate 3: all stack frames `< 1024 B` (`wuji_input_hw.o` 496 B, `wuji_hid_input.late.o` 48 B, `wuji_goodix_proto.o` 192 B, `GeniSpi.o` 160 B).
+  - Gate 4: `mcopy` readback verified on both `payload.img` (`-v vc-text=1`) and `payload-clean.img` (no `-v vc-text=1`), 8-CPU ADT + trustcache exact match.
+  - Gate 5: 8/8 parallel ASan+UBSan host suites PASS (`test_wuji_goodix_hid` 25/25).
+- Artifacts:
+  - `kernel.macho` (raw): `851a8299fed549c9dfdb4c0ba7cffece14bd1d1d01961e718f7778d35338f94d`
+  - `kernel.macho` (AMFI no-PMGR): `8bee2393efd6e9172e3eea8080e5949a03ece18a9418f9881ad33674852a3b7a`
+  - `kernel.macho.adt`: `1c182b2342b145c4ada8316d783f8f7dcfac4d6e6c154477c4819c6877e51134`
+  - `payload.img` (verbose `-v vc-text=1`): `7380d2e817509c523716e70991d1be988303958e2fa00fc9edee971e9742b198`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `944d9e12026b395f0d60c69e2f1de6c4497ca0543ec5a6820102b61e3a7c404c`

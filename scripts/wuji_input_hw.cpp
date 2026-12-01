@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// WUJI (SM8850 / TB324ZC) Goodix GT9976N SPI touch + physical button hardware driver (r29 zero-lockup).
-// All physical addresses, GPIO numbers, and power rails verified from stock TB324ZC Canoe v2 DTB + DTBO[35].
+// WUJI (SM8850 / TB324ZC) Goodix GT9976N SPI touch + physical button hardware driver (r30).
+// Every physical address, offset, and bitmask verified against stock TB324ZC Canoe v2 DTB #8, DTBO #35,
+// cmd-db.ko, qcom_rpmh.ko (RSC v3), spmi-pmic-arb.ko (PMIC Arbiter v8/v7), and pinctrl-spmi-gpio.ko (LV/MV).
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -38,21 +39,25 @@ static constexpr uint32_t kGpioTouchIrq     = 158U; /* Falling-edge / active-low
 static constexpr uint64_t kQupSe19Base      = 0x01A80000ULL;
 static constexpr uint64_t kQupSe19Size      = 0x00004000ULL;
 
-/* aop_cmd_db_region@81c60000 (no-map DRAM) & apps_rsc@18900000 drv-2 (tcs-offset 0xd00, distance 0x2a0) */
+/* aop_cmd_db_region@81c60000 (no-map DRAM) & apps_rsc@18900000 drv-2 (tcs-offset 0xd00, RSC v3) */
 static constexpr uint64_t kCmdDbBase        = 0x81C60000ULL;
 static constexpr uint64_t kCmdDbSize        = 0x00020000ULL;
 static constexpr uint64_t kAppsRscDrv2Base  = 0x18920000ULL;
 static constexpr uint64_t kAppsRscDrv2Size  = 0x00010000ULL;
 static constexpr uint32_t kAppsRscTcsOff    = 0x0D00U;
 
-/* arbiter@c400000 (qcom,canoe-spmi-pmic-arb, qcom,ee=0) & spmi@c426000 (spmi0) */
+/* arbiter@c400000 (qcom,canoe-spmi-pmic-arb, PMIC Arbiter v8, qcom,ee=0) & spmi@c426000 (spmi0) */
+static constexpr uint64_t kSpmiCoreBase     = 0x0C400000ULL;
+static constexpr uint64_t kSpmiCoreSize     = 0x00003000ULL;
 static constexpr uint64_t kSpmiChnlMapBase  = 0x0C403000ULL;
 static constexpr uint64_t kSpmiChnlMapSize  = 0x00008000ULL;
 static constexpr uint64_t kSpmi0OwnerBase   = 0x0C42A000ULL;
 static constexpr uint64_t kSpmi0OwnerSize   = 0x00008000ULL;
 static constexpr uint64_t kSpmiObsrvrBase   = 0x0C4C0000ULL;
+static constexpr uint32_t kSpmiObsrvrSize   = 0x00400000U;
 static constexpr uint64_t kSpmiChnlsBase    = 0x0C900000ULL;
-static constexpr uint32_t kSpmiMaxChannels  = 1024U; /* 1024 * 0x1000 == 0x400000 (DTB reg size) */
+static constexpr uint32_t kSpmiChnlsSize    = 0x00400000U;
+static constexpr uint8_t  kSpmiAppsEe       = 0U;
 
 static constexpr uint8_t  kPmk8850Sid       = 0U;
 static constexpr uint8_t  kPonHlosPid       = 0x13U;
@@ -71,7 +76,10 @@ struct WujiInputState {
 	IOMemoryMap *se19Map;
 	volatile uint8_t *se19;
 	IOMemoryMap *ponObsMap;
-	volatile uint8_t *ponObs; /* Published with __ATOMIC_RELEASE only after S6 test read passes */
+	volatile uint8_t *ponObs; /* Slot VA inside page-aligned ponObsMap; published with __ATOMIC_RELEASE */
+
+	uint32_t spmiVer;
+	uint32_t spmiBus0Apids;
 
 	WujiBusMode busMode;
 	struct geni_spi geni;
@@ -86,6 +94,7 @@ struct WujiInputState {
 	struct wuji_goodix_ic_info ic;
 	struct wuji_thp_tracker thp;
 	struct wuji_btn_debouncer btnDeb;
+	struct wuji_cmd_db_info cmdDbInfo;
 
 	IOService *hidSvc; /* Published with __ATOMIC_RELEASE in S1 */
 	thread_call_t pollCall;
@@ -105,7 +114,7 @@ struct WujiInputState {
 
 static WujiInputState gIn;
 
-/* --- MMIO & Physical Mapping Helpers --- */
+/* --- MMIO & Page-Aligned Physical Mapping Helpers --- */
 static inline uint32_t
 mmio_rd32(volatile uint8_t *base, uint32_t off)
 {
@@ -145,6 +154,20 @@ map_phys_dram_nc(uint64_t phys, uint64_t size, volatile uint8_t **out_va)
 	return map_phys_opts(phys, size, kIOMapAnywhere | kIOMapWriteCombineCache, out_va);
 }
 
+/* Map a 4 KiB page containing (phys) and return the slot pointer at (page_va + (phys & 0xFFF)). */
+static IOMemoryMap *
+map_phys_slot_nc(uint64_t phys, uint32_t slot_size, volatile uint8_t **slot_va_out)
+{
+	uint64_t page_phys = phys & ~0xFFFULL;
+	uint32_t page_off  = (uint32_t)(phys & 0xFFFU);
+	uint64_t map_sz    = ((uint64_t)page_off + slot_size <= 0x1000ULL) ? 0x1000ULL : 0x2000ULL;
+	volatile uint8_t *page_va = nullptr;
+	IOMemoryMap *m = map_phys_nc(page_phys, map_sz, &page_va);
+	if (!m) return nullptr;
+	*slot_va_out = page_va + page_off;
+	return m;
+}
+
 /* --- TLMM GPIO helpers (0x0F100000, stride 0x1000) --- */
 static void
 tlmm_config_gpio(uint32_t pin, bool output, uint32_t pull, uint32_t drv_str)
@@ -168,45 +191,73 @@ tlmm_get_in(uint32_t pin)
 	return (mmio_rd32(gIn.tlmm, pin * kTlmmPinStride + 0x4U) & 1U) != 0U;
 }
 
-/* --- RPMh cmd-db (0x81C60000 no-map DRAM, aligned 32-bit reads) + apps_rsc DRV2 (0x18920000) --- */
-static uint32_t
-cmd_db_find_vrm(const char *res_name)
+/* --- Stock cmd-db.ko (0x81C60000 no-map DRAM, aligned 32-bit reads) --- */
+static bool
+cmd_db_lookup_mmio(const char *res_name, struct wuji_cmd_db_info *out)
 {
+	if (!out || !res_name) return false;
+	memset(out, 0, sizeof(*out));
 	volatile uint8_t *db = nullptr;
 	IOMemoryMap *map = map_phys_dram_nc(kCmdDbBase, kCmdDbSize, &db);
-	if (!map) return 0;
+	if (!map) return false;
 
-	uint32_t found = 0;
-	uint32_t magic = mmio_rd32(db, 4U);
-	if (magic == 0x0C0330DBU) {
-		for (uint32_t r = 0; r < 8U && !found; r++) {
-			uint32_t r_off = 16U + r * 24U;
-			uint32_t w0 = mmio_rd32(db, r_off);
-			uint32_t w1 = mmio_rd32(db, r_off + 4U);
-			uint16_t slv_id = (uint16_t)(w0 & 0xFFFFU);
-			uint16_t hdr_off = (uint16_t)((w0 >> 16) & 0xFFFFU);
-			uint16_t cnt = (uint16_t)((w1 >> 16) & 0xFFFFU);
-			if (slv_id != 3U || cnt == 0U || cnt > 256U) continue;
-			uint32_t base = 16U + 8U * 24U + hdr_off;
-			for (uint32_t e = 0; e < cnt; e++) {
-				uint32_t e_off = base + e * 24U;
-				if (e_off + 24U > kCmdDbSize) break;
-				uint32_t nw0 = mmio_rd32(db, e_off);
-				uint32_t nw1 = mmio_rd32(db, e_off + 4U);
-				char name[9];
-				name[0] = (char)(nw0 & 0xFFU);
-				name[1] = (char)((nw0 >> 8) & 0xFFU);
-				name[2] = (char)((nw0 >> 16) & 0xFFU);
-				name[3] = (char)((nw0 >> 24) & 0xFFU);
-				name[4] = (char)(nw1 & 0xFFU);
-				name[5] = (char)((nw1 >> 8) & 0xFFU);
-				name[6] = (char)((nw1 >> 16) & 0xFFU);
-				name[7] = (char)((nw1 >> 24) & 0xFFU);
-				name[8] = '\0';
-				if (strcmp(name, res_name) == 0) {
-					found = mmio_rd32(db, e_off + 12U);
-					break;
+	out->version = mmio_rd32(db, 0x00U);
+	out->magic   = mmio_rd32(db, 0x04U);
+	if (out->magic != WUJI_CMD_DB_MAGIC) {
+		map->release();
+		return false;
+	}
+
+	char key[8];
+	memset(key, 0, sizeof(key));
+	for (size_t i = 0; i < 8U && res_name[i] != '\0'; i++) {
+		key[i] = res_name[i];
+	}
+
+	bool found = false;
+	for (uint32_t r = 0; r < 8U; r++) {
+		uint32_t rh_off = WUJI_CMD_DB_RSC_HDR_OFF + r * WUJI_CMD_DB_RSC_HDR_STRIDE;
+		uint32_t w0 = mmio_rd32(db, rh_off + 0x00U);
+		uint32_t w1 = mmio_rd32(db, rh_off + 0x04U);
+		uint16_t slv_id  = (uint16_t)(w0 & 0xFFFFU);
+		uint16_t hdr_off = (uint16_t)((w0 >> 16) & 0xFFFFU);
+		uint16_t cnt     = (uint16_t)((w1 >> 16) & 0xFFFFU);
+		if (slv_id == 0U) break;
+		if (slv_id == WUJI_CMD_DB_SLV_VRM) {
+			out->vrm_count += cnt;
+		}
+		if (cnt == 0U || cnt > 1024U) continue;
+
+		uint32_t base = WUJI_CMD_DB_DATA_OFF + (uint32_t)hdr_off;
+		for (uint32_t e = 0; e < cnt; e++) {
+			uint32_t e_off = base + e * WUJI_CMD_DB_ENTRY_STRIDE;
+			if (e_off + WUJI_CMD_DB_ENTRY_STRIDE > kCmdDbSize) break;
+			uint32_t nw0 = mmio_rd32(db, e_off + 0x00U);
+			uint32_t nw1 = mmio_rd32(db, e_off + 0x04U);
+			char name[9];
+			name[0] = (char)(nw0 & 0xFFU);
+			name[1] = (char)((nw0 >> 8) & 0xFFU);
+			name[2] = (char)((nw0 >> 16) & 0xFFU);
+			name[3] = (char)((nw0 >> 24) & 0xFFU);
+			name[4] = (char)(nw1 & 0xFFU);
+			name[5] = (char)((nw1 >> 8) & 0xFFU);
+			name[6] = (char)((nw1 >> 16) & 0xFFU);
+			name[7] = (char)((nw1 >> 24) & 0xFFU);
+			name[8] = '\0';
+
+			if (slv_id == WUJI_CMD_DB_SLV_VRM && out->l_sample_count < 8U &&
+			    (name[0] == 'L' || name[0] == 'l')) {
+				char *dst = out->l_samples[out->l_sample_count++];
+				for (size_t k = 0; k < 8U; k++) {
+					uint8_t ch = (uint8_t)name[k];
+					dst[k] = (ch >= 0x20U && ch < 0x7FU) ? (char)ch : '\0';
 				}
+				dst[8] = '\0';
+			}
+			if (!found && memcmp(name, key, 8U) == 0) {
+				out->found_addr   = mmio_rd32(db, e_off + WUJI_CMD_DB_ENTRY_ADDR_OFF);
+				out->found_slv_id = slv_id;
+				found = (out->found_addr != 0U);
 			}
 		}
 	}
@@ -214,6 +265,7 @@ cmd_db_find_vrm(const char *res_name)
 	return found;
 }
 
+/* --- Stock qcom_rpmh.ko (apps_rsc@18900000 drv-2 @ 0x18920000, RSC v3 / v2.7 auto-detect) --- */
 static bool
 rpmh_vote_vrm(uint32_t vrm_addr, uint32_t mv, uint32_t enable, uint32_t mode)
 {
@@ -222,30 +274,48 @@ rpmh_vote_vrm(uint32_t vrm_addr, uint32_t mv, uint32_t enable, uint32_t mode)
 	IOMemoryMap *map = map_phys_nc(kAppsRscDrv2Base, kAppsRscDrv2Size, &rsc);
 	if (!map) return false;
 
+	/* Stock qcom_rpmh.ko checks RSC_DRV_ID (+0x04) major version bits [23:16] */
+	uint32_t rsc_ver = mmio_rd32(rsc, 0x04U);
+	uint32_t ver_major = (rsc_ver >> 16) & 0xFFU;
+	bool is_v3 = (ver_major >= 3U);
+
+	const uint32_t tcs        = kAppsRscTcsOff;
+	const uint32_t off_irqclr = 0x08U;
+	const uint32_t off_ctrl   = is_v3 ? 0x24U : 0x14U;
+	const uint32_t off_stat   = is_v3 ? 0x28U : 0x18U;
+	const uint32_t off_enable = is_v3 ? 0x2CU : 0x1CU;
+	const uint32_t off_msgid  = is_v3 ? 0x34U : 0x30U;
+	const uint32_t off_addr   = is_v3 ? 0x38U : 0x34U;
+	const uint32_t off_data   = is_v3 ? 0x3CU : 0x38U;
+	const uint32_t cmd_stride = is_v3 ? 0x18U : 0x14U;
+
 	bool ok = false;
-	/* RPMh RSC v3 (qcom,tcs-offset=0xd00, Active TCS 0):
-	 * +0x08 IRQ_CLEAR, +0x14 CONTROL, +0x18 STATUS (bit 0 = idle), +0x1C CMD_ENABLE, +0x30+i*0x14 CMDn */
-	uint32_t tcs = kAppsRscTcsOff;
 	for (unsigned i = 0; i < 2000U; i++) {
-		if (mmio_rd32(rsc, tcs + 0x18U) & 1U) { ok = true; break; }
+		if (mmio_rd32(rsc, tcs + off_stat) & 1U) { ok = true; break; }
 		IODelay(1);
 	}
 	if (ok) {
 		const uint32_t addrs[3] = { vrm_addr + 0x0U, vrm_addr + 0x4U, vrm_addr + 0x8U };
 		const uint32_t datas[3] = { mv, enable, mode };
-		mmio_wr32(rsc, tcs + 0x08U, 1U); /* IRQ clear for TCS 0 */
+		mmio_wr32(rsc, tcs + off_irqclr, 1U);
 		for (uint32_t i = 0; i < 3U; i++) {
-			mmio_wr32(rsc, tcs + 0x30U + i * 0x14U, 0x01010008U); /* write + resp, len 8 */
-			mmio_wr32(rsc, tcs + 0x34U + i * 0x14U, addrs[i]);
-			mmio_wr32(rsc, tcs + 0x38U + i * 0x14U, datas[i]);
+			/* Stock __tcs_buffer_write: MSGID = write(1<<16) | resp_req(1<<8) | len(8) = 0x00010108 */
+			mmio_wr32(rsc, tcs + off_msgid + i * cmd_stride, 0x00010108U);
+			mmio_wr32(rsc, tcs + off_addr  + i * cmd_stride, addrs[i]);
+			mmio_wr32(rsc, tcs + off_data  + i * cmd_stride, datas[i]);
 		}
-		mmio_wr32(rsc, tcs + 0x1CU, 0x7U); /* enable cmds 0..2 */
-		uint32_t ctrl = mmio_rd32(rsc, tcs + 0x14U) | (1U << 16);
-		mmio_wr32(rsc, tcs + 0x14U, ctrl);
-		mmio_wr32(rsc, tcs + 0x14U, ctrl | (1U << 24)); /* trigger */
+		mmio_wr32(rsc, tcs + off_enable, 0x7U);
+
+		/* Stock __tcs_set_trigger sequence: clear bit 24 -> clear 24|16 -> set 16 -> set 24|16 */
+		uint32_t ctrl = mmio_rd32(rsc, tcs + off_ctrl);
+		mmio_wr32(rsc, tcs + off_ctrl, ctrl & ~0x01000000U);
+		mmio_wr32(rsc, tcs + off_ctrl, ctrl & ~0x01010000U);
+		mmio_wr32(rsc, tcs + off_ctrl, 0x00010000U);
+		mmio_wr32(rsc, tcs + off_ctrl, 0x01010000U);
+
 		ok = false;
 		for (unsigned i = 0; i < 5000U; i++) {
-			if (mmio_rd32(rsc, tcs + 0x18U) & 1U) { ok = true; break; }
+			if (mmio_rd32(rsc, tcs + off_stat) & 1U) { ok = true; break; }
 			IODelay(1);
 		}
 	}
@@ -253,45 +323,90 @@ rpmh_vote_vrm(uint32_t vrm_addr, uint32_t mv, uint32_t enable, uint32_t mode)
 	return ok;
 }
 
-/* --- SPMI0 PMIC Arbiter v7 helpers (arbiter@c400000, spmi@c426000, qcom,ee=0) --- */
-static int
-spmi_find_channel(uint8_t sid, uint8_t pid, uint32_t *owner_out)
+/* --- Stock spmi-pmic-arb.ko v8/v7 helpers (arbiter@c400000, spmi@c426000, qcom,ee=0) --- */
+static bool
+spmi_init_info(void)
 {
+	if (gIn.spmiVer != 0U) {
+		return gIn.spmiBus0Apids > 0U;
+	}
+	volatile uint8_t *core = nullptr;
+	IOMemoryMap *m = map_phys_nc(kSpmiCoreBase, kSpmiCoreSize, &core);
+	if (!m) return false;
+
+	uint32_t ver = mmio_rd32(core, 0x00U);
+	uint32_t bus0_raw = mmio_rd32(core, 0x04U);
+	uint32_t max_apids = wuji_spmi_arb_is_v8(ver) ? (bus0_raw & 0x1FFFU) : (bus0_raw & 0x7FFU);
+	/* Bound against chnl_map/chnl_owner reg size (0x8000 / 4 = 8192 entries) */
+	if (max_apids > (kSpmiChnlMapSize / 4U)) {
+		max_apids = (uint32_t)(kSpmiChnlMapSize / 4U);
+	}
+	gIn.spmiVer = ver;
+	gIn.spmiBus0Apids = max_apids;
+	m->release();
+	return max_apids > 0U;
+}
+
+static int32_t
+spmi_find_apid(uint8_t sid, uint8_t pid, uint8_t *owner_out)
+{
+	if (owner_out) *owner_out = 0xFFU;
+	if (!spmi_init_info()) return -1;
+
+	bool is_v8 = wuji_spmi_arb_is_v8(gIn.spmiVer);
+	uint64_t map_phys = is_v8 ? kSpmiChnlMapBase : (kSpmiCoreBase + 0x2000ULL);
+	uint64_t map_sz   = is_v8 ? kSpmiChnlMapSize : 0x1000ULL;
+
 	volatile uint8_t *cmap = nullptr;
-	volatile uint8_t *own = nullptr;
-	IOMemoryMap *mMap = map_phys_nc(kSpmiChnlMapBase, kSpmiChnlMapSize, &cmap);
+	volatile uint8_t *own  = nullptr;
+	IOMemoryMap *mMap = map_phys_nc(map_phys, map_sz, &cmap);
 	if (!mMap) return -1;
 	IOMemoryMap *oMap = map_phys_nc(kSpmi0OwnerBase, kSpmi0OwnerSize, &own);
 
-	int found = -1;
-	uint32_t target_v7 = ((uint32_t)sid << 16) | ((uint32_t)pid << 8);
-	uint32_t target_v5 = ((uint32_t)sid << 8) | (uint32_t)pid;
-	for (uint32_t ch = 0; ch < kSpmiMaxChannels; ch++) {
-		uint32_t v = mmio_rd32(cmap, ch * 4U);
-		if ((v & 0x000FFF00U) == target_v7 || (v & 0x0000FFFFU) == target_v5) {
-			if (owner_out) {
-				*owner_out = oMap ? (mmio_rd32(own, ch * 4U) & 0x7U) : 0xFFU;
-			}
-			found = (int)ch;
-			break;
+	uint32_t limit = gIn.spmiBus0Apids;
+	if (limit > (uint32_t)(map_sz / 4U)) limit = (uint32_t)(map_sz / 4U);
+	if (limit > (uint32_t)(kSpmi0OwnerSize / 4U)) limit = (uint32_t)(kSpmi0OwnerSize / 4U);
+
+	uint16_t target_ppid = (uint16_t)(((uint16_t)(sid & 0x0FU) << 8) | (uint16_t)pid);
+	int32_t fallback_apid = -1;
+	uint8_t fallback_owner = 0xFFU;
+
+	for (uint32_t apid = 0; apid < limit; apid++) {
+		uint32_t w = mmio_rd32(cmap, apid * 4U);
+		if (w == 0U) continue;
+		if (wuji_spmi_arb_extract_ppid(gIn.spmiVer, w) != target_ppid) continue;
+
+		uint8_t own_ee = oMap ? (uint8_t)(mmio_rd32(own, apid * 4U) & 0x7U) : 0xFFU;
+		if (own_ee == kSpmiAppsEe) {
+			if (owner_out) *owner_out = own_ee;
+			if (oMap) oMap->release();
+			mMap->release();
+			return (int32_t)apid;
+		}
+		if (fallback_apid < 0) {
+			fallback_apid = (int32_t)apid;
+			fallback_owner = own_ee;
 		}
 	}
 	if (oMap) oMap->release();
 	mMap->release();
-	return found;
+	if (owner_out) *owner_out = fallback_owner;
+	return fallback_apid;
 }
 
 static bool
-spmi_obs_read1(volatile uint8_t *ch_va, uint8_t reg_off, uint8_t *val_out)
+spmi_obs_read1(volatile uint8_t *slot_va, uint8_t reg_off, uint8_t *val_out)
 {
-	if (!ch_va || !val_out) return false;
+	if (!slot_va || !val_out) return false;
+	/* stock pmic_arb_fmt_cmd_v2: (opcode << 27) | ((reg_off & 0xFF) << 4) | ((len-1) & 0x7) */
 	uint32_t cmd = (1U << 27) | ((uint32_t)reg_off << 4) | 0U; /* EXT_REG_READL, 1 byte */
-	mmio_wr32(ch_va, 0x00U, cmd);
+	mmio_wr32(slot_va, 0x00U, cmd);
 	for (unsigned i = 0; i < 2000U; i++) {
-		uint32_t st = mmio_rd32(ch_va, 0x08U);
+		uint32_t st = mmio_rd32(slot_va, 0x08U);
 		if (st & 1U) {
-			if ((st & 0xFF00U) != 0U) return false;
-			*val_out = (uint8_t)(mmio_rd32(ch_va, 0x18U) & 0xFFU);
+			/* stock pmic_arb_wait_for_done: bits 1=FAILURE, 2=DENIED, 3=DROPPED */
+			if ((st & 0x0EU) != 0U) return false;
+			*val_out = (uint8_t)(mmio_rd32(slot_va, 0x18U) & 0xFFU);
 			return true;
 		}
 		IODelay(1);
@@ -300,16 +415,16 @@ spmi_obs_read1(volatile uint8_t *ch_va, uint8_t reg_off, uint8_t *val_out)
 }
 
 static bool
-spmi_chnl_write1(volatile uint8_t *ch_va, uint8_t reg_off, uint8_t val)
+spmi_chnl_write1(volatile uint8_t *slot_va, uint8_t reg_off, uint8_t val)
 {
-	if (!ch_va) return false;
-	mmio_wr32(ch_va, 0x10U, (uint32_t)val);
+	if (!slot_va) return false;
+	mmio_wr32(slot_va, 0x10U, (uint32_t)val);
 	uint32_t cmd = (0U << 27) | ((uint32_t)reg_off << 4) | 0U; /* EXT_REG_WRITEL, 1 byte */
-	mmio_wr32(ch_va, 0x00U, cmd);
+	mmio_wr32(slot_va, 0x00U, cmd);
 	for (unsigned i = 0; i < 2000U; i++) {
-		uint32_t st = mmio_rd32(ch_va, 0x08U);
+		uint32_t st = mmio_rd32(slot_va, 0x08U);
 		if (st & 1U) {
-			return (st & 0xFF00U) == 0U;
+			return (st & 0x0EU) == 0U;
 		}
 		IODelay(1);
 	}
@@ -317,21 +432,32 @@ spmi_chnl_write1(volatile uint8_t *ch_va, uint8_t reg_off, uint8_t val)
 }
 
 static bool
-pmic_enable_touch_avdd(void)
+pmic_enable_touch_avdd(int32_t *apid_out, uint8_t *owner_out)
 {
-	uint32_t owner = 0xFFU;
-	int ch = spmi_find_channel(kPmh0110Sid, kPmh0110Gpio8Pid, &owner);
-	if (ch < 0 || (uint32_t)ch >= kSpmiMaxChannels || owner != 0U) {
+	uint8_t owner = 0xFFU;
+	int32_t apid = spmi_find_apid(kPmh0110Sid, kPmh0110Gpio8Pid, &owner);
+	if (apid_out)  *apid_out  = apid;
+	if (owner_out) *owner_out = owner;
+	if (apid < 0 || owner != kSpmiAppsEe) {
 		return false;
 	}
+	uint32_t slot_off = 0;
+	if (!wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                               false /* chnls */, owner, kSpmiChnlsSize, &slot_off)) {
+		return false;
+	}
+	uint32_t slot_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x200U : 0x1000U;
 	volatile uint8_t *va = nullptr;
-	IOMemoryMap *m = map_phys_nc(kSpmiChnlsBase + (uint64_t)ch * 0x1000ULL, 0x1000ULL, &va);
+	IOMemoryMap *m = map_phys_slot_nc(kSpmiChnlsBase + (uint64_t)slot_off, slot_sz, &va);
 	if (!m) return false;
-	/* PMIC7 GPIO: MODE_CTL(+0x40)=0x10 (digital output), DIG_VIN_CTL(+0x41)=0x01 (power-source 1),
-	 * DIG_PULL_CTL(+0x42)=0x05 (no pull), DIG_OUT_SRC_CTL(+0x44)=0x80 (high), EN_CTL(+0x46)=0x80 (enable). */
+
+	/* Stock pinctrl-spmi-gpio.ko LV/MV GPIO (PMH0110 GPIO8, touch_avdd_active):
+	 * DIG_VIN_CTL(+0x41)=0x01 (power-source 1), DIG_PULL_CTL(+0x42)=0x05 (no pull),
+	 * MODE_CTL(+0x40)=0x01 (LV/MV digital output!), DIG_OUT_SRC_CTL(+0x44)=0x80 (high, func 0),
+	 * EN_CTL(+0x46)=0x80 (enable). */
 	bool ok = spmi_chnl_write1(va, 0x41U, 0x01U) &&
 	          spmi_chnl_write1(va, 0x42U, 0x05U) &&
-	          spmi_chnl_write1(va, 0x40U, 0x10U) &&
+	          spmi_chnl_write1(va, 0x40U, 0x01U) &&
 	          spmi_chnl_write1(va, 0x44U, 0x80U) &&
 	          spmi_chnl_write1(va, 0x46U, 0x80U);
 	m->release();
@@ -447,25 +573,23 @@ gt_link_test(uint8_t *rb0_out)
 }
 
 static void
-gt_reset_chip(void)
+gt_reset_chip(uint32_t high_ms)
 {
 	tlmm_config_gpio(kGpioTouchRst, true, 0U, 2U);
 	tlmm_set_out(kGpioTouchRst, false);
 	IOSleep(10);
 	tlmm_set_out(kGpioTouchRst, true);
-	IOSleep(5);
+	IOSleep(high_ms);
 }
 
-/* --- Sample physical buttons (TLMM GPIO 101 Vol+ + optional S6-verified PMK8850 PON Power/Vol-) --- */
+/* --- Sample physical buttons (TLMM GPIO 101 Vol+ + S6-verified PMK8850 PON obsrvr Power/Vol-) --- */
 static uint8_t
 sample_raw_buttons(void)
 {
 	uint8_t mask = 0;
-	/* TLMM GPIO 101: Volume Up, active-low */
 	if (gIn.tlmm && !tlmm_get_in(kGpioVolUp)) {
 		mask |= WUJI_BTN_VOL_UP;
 	}
-	/* PMK8850 PON_HLOS INT_RT_STS (offset 0x10): bit 7 = KPDPWR_N, bit 6 = RESIN_N (Vol-) */
 	volatile uint8_t *pon = __atomic_load_n(&gIn.ponObs, __ATOMIC_ACQUIRE);
 	if (pon) {
 		uint8_t rt = 0;
@@ -483,7 +607,6 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 {
 	IOService *hid = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
 
-	/* 1. Buttons (always active right after S1, even if touch chip didn't handshake!) */
 	uint8_t btn_out = 0;
 	if (wuji_btn_debouncer_update(&gIn.btnDeb, sample_raw_buttons(), &btn_out)) {
 		__atomic_fetch_add(&gIn.btnEvents, 1U, __ATOMIC_RELAXED);
@@ -494,7 +617,6 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
-	/* 2. Touch (only after chipReady is published with release semantics) */
 	bool irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
 	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && (irq_low || gIn.hadTouch)) {
 		struct wuji_touch_frame frame;
@@ -557,7 +679,6 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
-	/* Re-arm poll: 8 ms when touching/active, 16 ms idle */
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
 		uint32_t ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
@@ -600,13 +721,50 @@ stage_s1_tlmm_hid(void)
 		}
 	}
 
-	/* Arm poll right after S1 so Vol+ and WujiHidInput are immediately live */
 	gIn.pollCall = thread_call_allocate(wuji_input_poll_cb, nullptr);
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
 		clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gIn.pollCall, dl);
 	}
+}
+
+static bool __attribute__((noinline))
+stage_s3_cmddb_rsc(void)
+{
+	printf("wuji: in: S3 cmddb+rsc\n");
+	static const char *const kNames[3] = { "L4B_E0", "ldob4", "L4B" };
+	uint32_t l4b_addr = 0;
+	for (unsigned i = 0; i < 3U; i++) {
+		if (cmd_db_lookup_mmio(kNames[i], &gIn.cmdDbInfo)) {
+			l4b_addr = gIn.cmdDbInfo.found_addr;
+			break;
+		}
+	}
+	printf("wuji: in: S3 hdr=0x%08x ver=0x%08x vrm=%u\n",
+	    gIn.cmdDbInfo.magic, gIn.cmdDbInfo.version, gIn.cmdDbInfo.vrm_count);
+	if (!l4b_addr && gIn.cmdDbInfo.l_sample_count > 0U) {
+		printf("wuji: in: S3 vrm-L:");
+		for (uint8_t i = 0; i < gIn.cmdDbInfo.l_sample_count; i++) {
+			printf(" %s", gIn.cmdDbInfo.l_samples[i]);
+		}
+		printf("\n");
+	}
+	bool iovdd_ok = l4b_addr ? rpmh_vote_vrm(l4b_addr, 1800U, 1U, 3U) : false;
+	printf("wuji: in: S3 done l4b=0x%x ok=%d\n", l4b_addr, iovdd_ok ? 1 : 0);
+	return iovdd_ok;
+}
+
+static bool __attribute__((noinline))
+stage_s4_spmi_avdd(void)
+{
+	printf("wuji: in: S4 spmi-avdd\n");
+	int32_t apid = -1;
+	uint8_t owner = 0xFFU;
+	bool avdd_ok = pmic_enable_touch_avdd(&apid, &owner);
+	printf("wuji: in: S4 ver=0x%08x apid=%d owner=%u ok=%d\n",
+	    gIn.spmiVer, (int)apid, (unsigned)owner, avdd_ok ? 1 : 0);
+	return avdd_ok;
 }
 
 static void __attribute__((noinline))
@@ -662,12 +820,18 @@ static void __attribute__((noinline))
 stage_s6_spmi_pon(void)
 {
 	printf("wuji: in: S6 spmi-pon\n");
-	int pon_ch = spmi_find_channel(kPmk8850Sid, kPonHlosPid, nullptr);
+	uint8_t owner = 0xFFU;
+	int32_t apid = spmi_find_apid(kPmk8850Sid, kPonHlosPid, &owner);
 	uint8_t rt = 0xFFU;
 	bool pon_ok = false;
-	if (pon_ch >= 0 && (uint32_t)pon_ch < kSpmiMaxChannels) {
+	uint32_t slot_off = 0;
+	if (apid >= 0 &&
+	    wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                              true /* obsrvr (read-only safe across all EEs) */,
+	                              owner, kSpmiObsrvrSize, &slot_off)) {
+		uint32_t slot_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U : 0x1000U;
 		volatile uint8_t *va = nullptr;
-		IOMemoryMap *m = map_phys_nc(kSpmiObsrvrBase + (uint64_t)pon_ch * 0x1000ULL, 0x1000ULL, &va);
+		IOMemoryMap *m = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)slot_off, slot_sz, &va);
 		if (m) {
 			if (spmi_obs_read1(va, 0x10U, &rt)) {
 				gIn.ponObsMap = m;
@@ -678,7 +842,7 @@ stage_s6_spmi_pon(void)
 			}
 		}
 	}
-	printf("wuji: in: S6 done pon=%d ok=%d rt=0x%02x\n", pon_ch, pon_ok ? 1 : 0, (unsigned)rt);
+	printf("wuji: in: S6 apid=%d rt=0x%02x ok=%d\n", (int)apid, (unsigned)rt, pon_ok ? 1 : 0);
 }
 
 extern "C" {
@@ -720,29 +884,23 @@ wuji_input_probe(void)
 	bool avdd_ok = false;
 	if (gIn.tlmm) {
 		printf("wuji: in: S2 gpio-spi-probe\n");
-		gt_reset_chip();
+		gt_reset_chip(20U);
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
 		printf("wuji: in: S2 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
 
-	/* S3..S5: Only touch RPMh cmd-db/apps_rsc & SPMI avdd if S2 readback failed (rails off) */
+	/* S3..S5: Power on touch rails via verified cmd-db/RSC v3 & SPMI v8/v7 if S2 failed */
 	if (!gIn.linkOk && gIn.tlmm) {
-		printf("wuji: in: S3 cmddb+rsc\n");
-		uint32_t l4b_addr = cmd_db_find_vrm("L4B_E0");
-		if (!l4b_addr) l4b_addr = cmd_db_find_vrm("ldob4");
-		iovdd_ok = l4b_addr ? rpmh_vote_vrm(l4b_addr, 1800U, 1U, 3U) : false;
-		printf("wuji: in: S3 done l4b=0x%x ok=%d\n", l4b_addr, iovdd_ok ? 1 : 0);
+		iovdd_ok = stage_s3_cmddb_rsc();
 		IODelay(500);
-
-		printf("wuji: in: S4 spmi-avdd\n");
-		avdd_ok = pmic_enable_touch_avdd();
-		printf("wuji: in: S4 done ok=%d\n", avdd_ok ? 1 : 0);
-		IOSleep(avdd_ok ? 100U : 15U); /* DTBO[35] goodix,power-on-delay-us = 100000 */
+		avdd_ok = stage_s4_spmi_avdd();
+		IOSleep(avdd_ok ? 20U : 15U);
 
 		printf("wuji: in: S5 gpio-spi-retry\n");
-		gt_reset_chip();
+		/* Reset low 10 ms -> high 100 ms (DTBO #35 goodix,power-on-delay-us = 100000) */
+		gt_reset_chip(100U);
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
@@ -777,7 +935,7 @@ wuji_input_probe(void)
 	/* Handshake (version @0x10014, ic_info @0x10070) and publish chipReady */
 	stage_goodix_handshake(iovdd_ok, avdd_ok, rb0);
 
-	/* S6: Last stage — test-read PMK8850 PON_HLOS once before enabling Power/Vol- polling */
+	/* S6: Safe read-only obsrvr test-read of PMK8850 PON_HLOS before arming Power/Vol- polling */
 	stage_s6_spmi_pon();
 }
 

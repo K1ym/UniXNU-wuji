@@ -1,14 +1,14 @@
 {
-  "kernel_sha256": "a31d6cfc3738fce58b37e0ce52d2d36fbd3fab3835b9961afccf9e27eba26495",
-  "payload_kernel_sha256": "a31d6cfc3738fce58b37e0ce52d2d36fbd3fab3835b9961afccf9e27eba26495",
-  "adt_sha256": "662505a8bf96db423bd0588a1651373c6fc076e3f7162c5bcdd812d6b1505da6",
+  "kernel_sha256": "8bee2393efd6e9172e3eea8080e5949a03ece18a9418f9881ad33674852a3b7a",
+  "payload_kernel_sha256": "8bee2393efd6e9172e3eea8080e5949a03ece18a9418f9881ad33674852a3b7a",
+  "adt_sha256": "1c182b2342b145c4ada8316d783f8f7dcfac4d6e6c154477c4819c6877e51134",
   "kernel_args": "-v vc-text=1 debug=0x14e -no_slto_panic smp=1 smp-gic=1 armcpu-self-ipi=1 cpus=8 armcpu-diagnostics=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 rd=wujiufs0 wuji_ufs_dma=1 no-lc=1 -apfs_shared_datavolume offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 vsync=60 vsync-fixed=1 aks=1 aks-sls=3",
   "trust_cache_sha256": "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
   "gpu_addon_sha256": null,
   "data_ramdisk_sha256": null,
   "skip_setup": false,
   "panic_screen": false,
-  "payload_sha256": "c7432150a0f77c355731c7b708f15204a9671a1bdece516b368eb02cab5b026e",
+  "payload_sha256": "7380d2e817509c523716e70991d1be988303958e2fa00fc9edee971e9742b198",
   "payload_bytes": 67108864,
   "hardware_tested": false
 }

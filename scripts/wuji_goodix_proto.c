@@ -617,3 +617,188 @@ wuji_hid_encode_button_report(uint8_t btn_mask, uint8_t out[WUJI_HID_BUTTON_RPT_
 	out[0] = WUJI_HID_REPORT_BUTTONS;
 	out[1] = btn_mask & 0x0FU;
 }
+
+static void
+proto_zero(void *dst, size_t n)
+{
+	uint8_t *b = (uint8_t *)dst;
+	for (size_t i = 0; i < n; i++) b[i] = 0;
+}
+
+static bool
+proto_eq8(const uint8_t *a, const char *b)
+{
+	for (size_t i = 0; i < 8U; i++) {
+		if (a[i] != (uint8_t)b[i]) return false;
+	}
+	return true;
+}
+
+static uint16_t
+rd_le16_u(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t
+rd_le32_u(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+bool
+wuji_cmd_db_parse(const uint8_t *buf, size_t buf_len,
+                  const char *res_name, struct wuji_cmd_db_info *info_out)
+{
+	if (!buf || buf_len < WUJI_CMD_DB_DATA_OFF || !res_name) {
+		return false;
+	}
+	struct wuji_cmd_db_info info;
+	proto_zero(&info, sizeof(info));
+	info.version = rd_le32_u(buf + 0x00U);
+	info.magic   = rd_le32_u(buf + 0x04U);
+	if (info.magic != WUJI_CMD_DB_MAGIC) {
+		if (info_out) *info_out = info;
+		return false;
+	}
+
+	/* Build 8-byte null-padded query key matching stock cmd_db_get_header */
+	char key[8];
+	proto_zero(key, sizeof(key));
+	for (size_t i = 0; i < 8U && res_name[i] != '\0'; i++) {
+		key[i] = res_name[i];
+	}
+
+	bool found = false;
+	for (uint32_t r = 0; r < 8U; r++) {
+		uint32_t rh_off = WUJI_CMD_DB_RSC_HDR_OFF + r * WUJI_CMD_DB_RSC_HDR_STRIDE;
+		uint16_t slv_id  = rd_le16_u(buf + rh_off + 0x00U);
+		uint16_t hdr_off = rd_le16_u(buf + rh_off + 0x02U);
+		uint16_t cnt     = rd_le16_u(buf + rh_off + 0x06U);
+		if (slv_id == 0U) {
+			break; /* stock cmd_db_get_header terminates on slv_id == 0 */
+		}
+		if (slv_id == WUJI_CMD_DB_SLV_VRM) {
+			info.vrm_count += cnt;
+		}
+		if (cnt == 0U) {
+			continue;
+		}
+		size_t base = (size_t)WUJI_CMD_DB_DATA_OFF + (size_t)hdr_off;
+		for (uint32_t e = 0; e < cnt; e++) {
+			size_t e_off = base + (size_t)e * WUJI_CMD_DB_ENTRY_STRIDE;
+			if (e_off + WUJI_CMD_DB_ENTRY_STRIDE > buf_len) {
+				break;
+			}
+			const uint8_t *ent = buf + e_off;
+			if (slv_id == WUJI_CMD_DB_SLV_VRM && info.l_sample_count < 8U &&
+			    (ent[0] == 'L' || ent[0] == 'l')) {
+				char *dst = info.l_samples[info.l_sample_count++];
+				for (size_t k = 0; k < 8U; k++) {
+					uint8_t ch = ent[k];
+					dst[k] = (ch >= 0x20U && ch < 0x7FU) ? (char)ch : '\0';
+				}
+				dst[8] = '\0';
+			}
+			if (!found && proto_eq8(ent, key)) {
+				info.found_addr   = rd_le32_u(ent + WUJI_CMD_DB_ENTRY_ADDR_OFF);
+				info.found_slv_id = slv_id;
+				found = (info.found_addr != 0U);
+			}
+		}
+	}
+
+	if (info_out) {
+		*info_out = info;
+	}
+	return found;
+}
+
+uint16_t
+wuji_spmi_arb_extract_ppid(uint32_t core_ver, uint32_t map_word)
+{
+	if (wuji_spmi_arb_is_v8(core_ver)) {
+		/* stock pmic_arb_init_apid_v8: and x12, x21, #0x1fff */
+		return (uint16_t)(map_word & 0x1FFFU);
+	}
+	/* stock pmic_arb_read_apid_map_v5 / v7: ubfx w8, w21, #8, #12 */
+	return (uint16_t)((map_word >> 8) & 0x0FFFU);
+}
+
+int32_t
+wuji_spmi_arb_select_apid(uint32_t core_ver,
+                          const uint32_t *map_words,
+                          const uint32_t *owner_words,
+                          uint32_t apid_count,
+                          uint8_t sid, uint8_t pid,
+                          uint8_t want_ee,
+                          uint8_t *owner_out)
+{
+	if (!map_words || apid_count == 0U) {
+		if (owner_out) *owner_out = 0xFFU;
+		return -1;
+	}
+	uint16_t target_ppid = (uint16_t)(((uint16_t)(sid & 0x0FU) << 8) | (uint16_t)pid);
+	int32_t fallback_apid = -1;
+	uint8_t fallback_owner = 0xFFU;
+
+	for (uint32_t apid = 0; apid < apid_count; apid++) {
+		uint32_t w = map_words[apid];
+		if (w == 0U) continue;
+		uint16_t ppid = wuji_spmi_arb_extract_ppid(core_ver, w);
+		if (ppid != target_ppid) continue;
+
+		uint8_t own = owner_words ? (uint8_t)(owner_words[apid] & 0x7U) : 0xFFU;
+		if (own == want_ee) {
+			if (owner_out) *owner_out = own;
+			return (int32_t)apid;
+		}
+		if (fallback_apid < 0) {
+			fallback_apid = (int32_t)apid;
+			fallback_owner = own;
+		}
+	}
+	if (owner_out) *owner_out = fallback_owner;
+	return fallback_apid;
+}
+
+bool
+wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
+                          bool is_obsrvr, uint8_t owner, uint32_t region_size,
+                          uint32_t *off_out)
+{
+	if (!off_out) return false;
+	/* Never compute a writable chnls slot if owner != ee (prevents XPU Read/Write SEA!) */
+	if (!is_obsrvr && owner != ee) {
+		return false;
+	}
+	uint64_t off = 0;
+	uint32_t slot_sz = 0;
+	if (wuji_spmi_arb_is_v8(core_ver)) {
+		if (is_obsrvr) {
+			/* stock pmic_arb_offset_v8 (type==1): (apid << 5) + (ee << 18) */
+			off = ((uint64_t)(apid & 0xFFFFU) << 5) + ((uint64_t)ee << 18);
+			slot_sz = 0x20U;
+		} else {
+			/* stock pmic_arb_offset_v8 (type==0): apid << 9 */
+			off = ((uint64_t)(apid & 0xFFFFU) << 9);
+			slot_sz = 0x200U;
+		}
+	} else {
+		if (is_obsrvr) {
+			/* v7 obsrvr: apid * 0x1000 + ee * 0x800000 */
+			off = ((uint64_t)(apid & 0xFFFFU) << 12) + ((uint64_t)ee << 23);
+			slot_sz = 0x1000U;
+		} else {
+			/* v7 chnls: apid * 0x1000 */
+			off = ((uint64_t)(apid & 0xFFFFU) << 12);
+			slot_sz = 0x1000U;
+		}
+	}
+	if (off + slot_sz > (uint64_t)region_size) {
+		return false;
+	}
+	*off_out = (uint32_t)off;
+	return true;
+}
