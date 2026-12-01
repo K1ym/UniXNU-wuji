@@ -476,3 +476,32 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `4090ad7928d8bb62dd67d65d0d50b9b6c8155ae9b8f69fa5a4c3aeba8d5e66de`
   - `payload.img` (verbose `-v vc-text=1`): `ae5bbafd676ffa7bb7ebb4216f03cbee82e1f19fcb96419209c4562774f05245`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `430b199871db9d4b3db12dd925ac09d7dd73f289bb135d663a1930396fee13e5`
+
+### r29 (Zero-lockup staged S1-S6 input probe: pure TLMM GPIO-SPI default, 15s post-UFS delay, fixed RPMh RSC v3 status & cmd-db mapping)
+- Root cause of r28 silent bus hang right after `wuji: NativeLegacyDisplay published` (UFS at `rsr readback=0x1`, before `wuji: touch:` printed):
+  1. **Unclocked QUPv3 SE19 (`0x01A80000`) access**: `canoe_v2.dts` `spi@1a80000` requires `clocks = <0x49 0x80>` (GCC QUP4 SE0) + 3 NoC interconnects; reading `GENI_FW_REVISION_RO` without GCC clock enable hangs SM8850 AXI/NoC immediately.
+  2. **Early UFS bus contention**: `r28` scheduled `wuji_input_probe` at 400 ms, colliding with `wuji: ufs: probe`.
+  3. **RPMh RSC v3 & cmd-db audit fixes** (verified against stock TB324ZC `Canoe v2` DTB #8 + DTBO #35):
+     - `aop_cmd_db_region@81c60000` (size `0x20000`, `no-map` DRAM): switched to `kIOMapWriteCombineCache` + aligned 32-bit reads only; query `"L4B_E0"` first (matching `qcom,resource-name = "L4B_E0"`), fallback `"ldob4"`.
+     - `apps_rsc@18900000` `drv-2 @ 0x18920000` (`qcom,tcs-offset = 0xd00`, `qcom,tcs-distance = 0x2a0`): fixed `RSC_DRV_STATUS` offset from `+0x0C` to `+0x18`.
+     - `arbiter@c400000` (`qcom,ee=0`, `chnl_map 0x0C403000/0x8000`, `obsrvr 0x0C4C0000/0x400000`, `chnls 0x0C900000/0x400000`, `spmi0 chnl_owner 0x0C42A000/0x8000`): confirmed exact addresses, `pmh0110@8` `pinctrl@8800` `gpio8` (`PID 0x8F`) and `pmk8850@0` `pon_hlos@1300` (`PID 0x13`), bounded channel index `< 1024`.
+- Implementation (`scripts/wuji_input_hw.cpp`):
+  - Delay `wuji_input_schedule_probe()` to **15000 ms** (`wuji-input-delay=` override; `wuji-input=0` kill-switch) so UFS, APFS root, `launchd`, and native iPadOS lock screen boot cleanly first.
+  - Default strictly to pure **TLMM 4-wire GPIO-SPI (`GPIO 48..51` @ `0x0F100000`)**; never map or touch `0x01A80000` unless `wuji-touch-geni=1` is explicitly passed.
+  - Staged probe with pre-MMIO visible breadcrumbs (`S1..S6`) and atomic acquire/release handoff to the poll callback:
+    - `S1 tlmm+hid`: map TLMM, configure `Vol+ (GPIO 101)` + `IRQ (GPIO 158)`, start `WujiHidInput` (`Transport="FIFO"`) and arm poll immediately.
+    - `S2 gpio-spi-probe`: reset `GPIO 7` + pure GPIO-SPI link test (`5x 0xAA @ 0x10000`); if link passes on bootloader-preserved rails, skip `S3`/`S4`/`S5` completely.
+    - `S3 cmddb+rsc` -> `S4 spmi-avdd` (`100 ms` power-on delay per DTBO #35) -> `S5 gpio-spi-retry` (only if `S2` failed).
+    - `S6 spmi-pon`: single test-read of `pmk8850 pon_hlos` (`INT_RT_STS +0x10`); only arm `ponObs` for polling if the test read succeeds cleanly.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99, 0 late-init leaks.
+  - Gate 2: all `S1..S6` breadcrumbs, `_vfstbllist` `apfs@200 < mockfs@296`, `_apfs_mountroot`, AMFI `0xb40001e0`, `start.o` & `_ml_get_cpu_number` `#0xffffff`.
+  - Gate 3: all stack frames `< 1024 B` (`wuji_input_hw.o` max 496 B, `wuji_hid_input.late.o` 48 B, `wuji_goodix_proto.o` 192 B, `GeniSpi.o` 160 B).
+  - Gate 4: `mcopy` readback verified on both `payload.img` (`-v vc-text=1`) and `payload-clean.img` (no `-v vc-text=1`), 8-CPU ADT + trustcache exact match.
+  - Gate 5: 8/8 parallel ASan+UBSan host suites PASS.
+- Artifacts:
+  - `kernel.macho` (raw): `e1c8be868f6fb16a811fe6fe598de5d058951abe8952293a6a584256b0b5b879`
+  - `kernel.macho` (AMFI no-PMGR): `a31d6cfc3738fce58b37e0ce52d2d36fbd3fab3835b9961afccf9e27eba26495`
+  - `kernel.macho.adt`: `662505a8bf96db423bd0588a1651373c6fc076e3f7162c5bcdd812d6b1505da6`
+  - `payload.img` (verbose `-v vc-text=1`): `c7432150a0f77c355731c7b708f15204a9671a1bdece516b368eb02cab5b026e`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `2f448bca24de0ce8544f7e4473a829d0ab0a004804cbf5a066b6bb5ddb32f72c`
