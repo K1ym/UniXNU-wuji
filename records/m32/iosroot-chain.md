@@ -76,3 +76,14 @@ bsd/vm/vm_unix.c (ungated, strict binding: readonly apfs mounts, root==wujiufs0,
 authenticated parent dir, VR-authorized root; accept/refuse stage diagnostics); mp->mnt_devvp bound
 in vendor apfs_mount success path via vnode_setmountedon accessor (v_specflags is vnode-internal);
 uuid case-insensitive bridges verified both directions; io tick throttle 1K -> 16K prints.
+
+## M3-r7 prep (2026-12-01 09:40): writable /private/var bootstrap
+Device r6 reached launchd main(); only EROFS(30) blocks remained. Fixes:
+- com.apple.filesystems.tmpfs added to prelink roots (31 modules in closure now), wuji_tmpfs_load.cpp
+  loads it with OSKext::loadKextWithIdentifier.
+- wuji_var.c: tmpfs mounted writable over /private/var inside load_init_program (scratch-memory
+  mount ABI since the kext copyin()s args), lower readonly tree copied across by vnode-relative
+  traversal (coverage-proof), required dirs created, 9 binary seed plists written
+  (purplebuddy skip-setup, springboard watchdogs off, migration 21H461, CA framebuffer compat).
+- vendor apfs APFSSYNTH prints reduced to hits; carrier accept printed once; no-lc=1 in args
+  (launch constraints skip for the daemon chain).

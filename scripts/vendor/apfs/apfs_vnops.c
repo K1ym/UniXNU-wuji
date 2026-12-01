@@ -377,9 +377,9 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 		const struct apfs_synth *sy = apfs_synth_find(am, dn->an_id, cnp->cn_nameptr,
 		    (size_t)cnp->cn_namelen);
 
-		printf("APFSSYNTH: look parent=%llu name=%.*s nsynth=%u hit=%d\n",
-		    (unsigned long long)dn->an_id, (int)cnp->cn_namelen, cnp->cn_nameptr,
-		    (unsigned)am->am_nsynth, sy != NULL);
+		if (sy != NULL) printf("APFSSYNTH: hit parent=%llu name=%.*s
+",
+		    (unsigned long long)dn->an_id, (int)cnp->cn_namelen, cnp->cn_nameptr);
 
 		if (sy != NULL) {
 			if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S') {
