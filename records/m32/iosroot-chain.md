@@ -289,3 +289,16 @@ non-scrolling probes in `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.
   `containermanagerd_system` (`cms`), printed on `lsd` first `SIGABRT` and `frame #5`.
 - Deferred `wuji: cm-enoent[0..7]:` dump at `lsd` first `SIGABRT` and `frame #5` instead of early-boot
   live printing so cached `/private/var/` / `/var/` `ENOENT` paths never scroll off-screen.
+
+## M3-r16 bring-up (2026-12-01 15:28): x19 container_query_t last_error readout & __mac_syscall ENOTSUP ring
+Device r15 (811a98f) captured repeating `wuji: cms-syscalls: #170:34 #381:45` (`csops_audittoken` ->
+`__mac_syscall -> ENOTSUP`) in `containermanagerd_system(84)` and showed `x20` was zeroed by `free(x20)`
+while `x19` (`0x10170a060`) remained intact. Offline disassembly verified `container_query_get_last_error`
+(`0x1cebd1ee8: ldr x0, [x0]; ret`, so `OFF_LAST_ERR = 0x0`) and `container_error_t` (`+0x00 type`,
+`+0x08 category`, `+0x10 path`, `+0x18 posix_errno`). r16 adds two zero-spam probes:
+- `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): upgrade `wuji: lsd-mcm-err:` to read
+  `x19` at `OFF_LAST_ERR = 0x0` -> `container_error_t` (`type`, `cat`, `errno`, `path`) with fallback
+  raw `x19[0..7]` plus `_pthread_kill`-saved `x21`/`x22` (`[fp0 - 32]`).
+- `security/mac_base.c` & `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): record up to
+  8 deduplicated failing `__mac_syscall` entries `(tag, policy, call, err)` for `cm`/`cms`/`lsd` silently
+  and print one `wuji: mac-sys:` line on `lsd` first `SIGABRT` and `frame #5`.
