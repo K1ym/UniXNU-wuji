@@ -41,6 +41,7 @@ static constexpr uint32_t kGpioTouchIrq     = 158U; /* Falling-edge / active-low
 static constexpr uint64_t kGccBase          = 0x00100000ULL;
 static constexpr uint64_t kGccMapSize       = 0x000B0000ULL; /* Covers 0x23548..0xA9020 */
 static constexpr uint32_t kGccQup4VoteReg   = 0x00052018U;   /* GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3 */
+static constexpr uint32_t kGccGpllVoteReg   = 0x00052020U;   /* GCC_APCS_GPLL_ENA_VOTE (bit 0 = GPLL0 600 MHz) */
 static constexpr uint32_t kGccQup4VoteMask  = 0x07C00000U;   /* bits 22..26: m_ahb,s_ahb,core,core_2x,s0 */
 static constexpr uint32_t kGccQup4CbcrMAhb  = 0x00023548U;
 static constexpr uint32_t kGccQup4CbcrSAhb  = 0x0002354CU;
@@ -49,6 +50,10 @@ static constexpr uint32_t kGccQup4CbcrC2x   = 0x00023564U;
 static constexpr uint32_t kGccQup4CbcrS0    = 0x000A9004U;
 static constexpr uint32_t kGccQup4S0CmdRcgr = 0x000A9014U;
 static constexpr uint32_t kGccQup4S0CfgRcgr = 0x000A9018U;
+static constexpr uint32_t kGccQup4S0CmdDfsr = 0x000A9028U;   /* cmd_rcgr + 0x14 (bit 0 = DFS_EN) */
+static constexpr uint32_t kGccQup4S0PerfCfg = 0x000A9030U;   /* cmd_rcgr + 0x1C + 4*n (n=0..7) */
+static constexpr uint32_t kGccQup4S0PerfM   = 0x000A9070U;   /* cmd_rcgr + 0x5C + 4*n (n=0..7) */
+static constexpr uint32_t kGccQup4S0PerfN   = 0x000A90B0U;   /* cmd_rcgr + 0x9C + 4*n (n=0..7) */
 static constexpr uint64_t kQup4WrapBase     = 0x01AC0000ULL;
 static constexpr uint64_t kQup4WrapSize     = 0x00002000ULL;
 static constexpr uint64_t kQupSe19Base      = 0x01A80000ULL;
@@ -133,6 +138,11 @@ struct WujiInputState {
 	uint16_t lastThpSeq;
 	uint16_t knownThpLen;
 	bool hasThpSeq;
+	bool hasScanTime;
+	bool prevIrqLow;
+	uint8_t irqHighStreak;
+	volatile uint32_t irqEdgeCount;
+	struct wuji_touch_frame lastSentFrame;
 	/* r35/r36 THP4 calibration & integrity telemetry (printed once in wuji: tch-cal:) */
 	struct wuji_thp_frame_meta lastMeta;
 	struct wuji_thp_frame_meta failMeta;
@@ -153,7 +163,11 @@ struct WujiInputState {
 	uint8_t  s5bLinkRb;    /* link test readback byte on GENI */
 	int16_t  smmuSlot;
 	int16_t  smmuBank;
-	uint32_t seClkHz;      /* active GCC SE clock (60 MHz GPLL0_OUT_EVEN or 19.2 MHz bi_tcxo) */
+	uint8_t  dfsEn;        /* 1 if SE_CMD_DFSR.DFS_EN == 1 (hardware DFS table active) */
+	uint8_t  dfsSel;       /* selected SE_GENI_CLK_SEL index (0..7) */
+	uint8_t  geniDiv;      /* active GENI_SER_M_CLK_CFG divider */
+	uint32_t dfsHz[WUJI_GCC_DFS_SLOTS];
+	uint32_t seClkHz;      /* active GCC SE clock (from DFS slot or non-DFS RCG2) */
 	uint32_t geniHwVer;
 	uint32_t geniFwRev;
 	uint32_t geniIfDis;
@@ -637,26 +651,32 @@ gcc_enable_qup4_se19_clocks(void)
 		return false;
 	}
 
-	/* Vote all 5 QUP4 SE19 clocks in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3 (0x52018 bits 22..26) */
+	/* Vote GPLL0 (600 MHz, GCC_APCS_GPLL_ENA_VOTE 0x52020 bit 0) + all 5 QUP4 SE19 CBCRs (0x52018 bits 22..26) */
+	uint32_t gpll_vote = mmio_rd32(gcc, kGccGpllVoteReg);
+	mmio_wr32(gcc, kGccGpllVoteReg, gpll_vote | 1U);
 	uint32_t vote = mmio_rd32(gcc, kGccQup4VoteReg);
 	mmio_wr32(gcc, kGccQup4VoteReg, vote | kGccQup4VoteMask);
 
-	/* Verified from gcc-canoe.ko (gcc_parent_map_0 + ftbl_gcc_qupv3_wrap1_s4_clk_src):
-	 * 1st try: CFG_RCGR = 0x609 (GPLL0_OUT_EVEN 300 MHz, hid_div=9 -> /5 = 60 MHz, enables 20/15/10 MHz SPI!)
-	 * Fallback: CFG_RCGR = 0x000 (bi_tcxo 19.2 MHz -> 9.6/4.8 MHz SPI). */
 	static const uint32_t kCbcrs[5] = {
 		kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4CbcrS0
-	};
-	static const struct { uint32_t cfg; uint32_t hz; } kRates[2] = {
-		{ 0x00000609U, 60000000U },
-		{ 0x00000000U, 19200000U },
 	};
 	uint32_t vals[5] = { 0, 0, 0, 0, 0 };
 	uint8_t fail_mask = 0x1FU;
 	bool all_on = false;
 
-	for (unsigned ri = 0; ri < 2U && !all_on; ri++) {
-		if (!gcc_rcg2_set(gcc, kRates[ri].cfg)) continue;
+	for (unsigned i = 0; i < WUJI_GCC_DFS_SLOTS; i++) gIn.dfsHz[i] = 0U;
+	uint32_t dfsr = mmio_rd32(gcc, kGccQup4S0CmdDfsr);
+	gIn.dfsEn = (dfsr & 1U) ? 1U : 0U;
+
+	if (gIn.dfsEn) {
+		/* Verified from gcc-canoe.ko (gcc_dfs_clocks): QUP4 SE0 (0xA9014) runs in hardware DFS mode!
+		 * CFG_RCGR/CMD_RCGR writes are ignored; SE_GENI_CLK_SEL (0x7C) selects SE_PERF_DFSR[0..7]. */
+		for (unsigned i = 0; i < WUJI_GCC_DFS_SLOTS; i++) {
+			uint32_t pcfg = mmio_rd32(gcc, kGccQup4S0PerfCfg + 4U * i);
+			uint32_t pm   = mmio_rd32(gcc, kGccQup4S0PerfM   + 4U * i);
+			uint32_t pn   = mmio_rd32(gcc, kGccQup4S0PerfN   + 4U * i);
+			gIn.dfsHz[i] = wuji_gcc_rcg2_dfs_calc_hz(pcfg, pm, pn);
+		}
 		for (unsigned t = 0; t < 2000U; t++) {
 			fail_mask = 0U;
 			for (unsigned k = 0; k < 5U; k++) {
@@ -665,16 +685,45 @@ gcc_enable_qup4_se19_clocks(void)
 			}
 			if (fail_mask == 0U) {
 				all_on = true;
-				gIn.seClkHz = kRates[ri].hz;
+				gIn.seClkHz = gIn.dfsHz[0] ? gIn.dfsHz[0] : 19200000U;
 				break;
 			}
 			IODelay(1);
 		}
+		printf("wuji: in: S5b gcc dfs=1 tbl=%u,%u,%u,%u,%u,%u,%u,%u MHz ok=%d\n",
+		    gIn.dfsHz[0] / 1000000U, gIn.dfsHz[1] / 1000000U,
+		    gIn.dfsHz[2] / 1000000U, gIn.dfsHz[3] / 1000000U,
+		    gIn.dfsHz[4] / 1000000U, gIn.dfsHz[5] / 1000000U,
+		    gIn.dfsHz[6] / 1000000U, gIn.dfsHz[7] / 1000000U, all_on ? 1 : 0);
+	} else {
+		/* Non-DFS fallback: 60 MHz (GPLL0_OUT_EVEN/5), 100 MHz (GPLL0/6), or 19.2 MHz (bi_tcxo) */
+		static const struct { uint32_t cfg; uint32_t hz; } kRates[3] = {
+			{ 0x00000609U,  60000000U },
+			{ 0x0000010BU, 100000000U },
+			{ 0x00000000U,  19200000U },
+		};
+		for (unsigned ri = 0; ri < 3U && !all_on; ri++) {
+			if (!gcc_rcg2_set(gcc, kRates[ri].cfg)) continue;
+			for (unsigned t = 0; t < 2000U; t++) {
+				fail_mask = 0U;
+				for (unsigned k = 0; k < 5U; k++) {
+					vals[k] = mmio_rd32(gcc, kCbcrs[k]);
+					if ((vals[k] & (1U << 31)) != 0U) fail_mask |= (uint8_t)(1U << k);
+				}
+				if (fail_mask == 0U) {
+					all_on = true;
+					gIn.seClkHz = kRates[ri].hz;
+					gIn.dfsHz[0] = kRates[ri].hz;
+					break;
+				}
+				IODelay(1);
+			}
+		}
 	}
 	map->release();
 	gIn.s5bCbcrFail = fail_mask;
-	printf("wuji: in: S5b gcc se=%u cbcr=%08x,%08x,%08x,%08x,%08x fm=0x%x ok=%d\n",
-	    gIn.seClkHz, vals[0], vals[1], vals[2], vals[3], vals[4], (unsigned)fail_mask, all_on ? 1 : 0);
+	printf("wuji: in: S5b gcc dfs=%u se=%u cbcr=%08x,%08x,%08x,%08x,%08x fm=0x%x ok=%d\n",
+	    (unsigned)gIn.dfsEn, gIn.seClkHz, vals[0], vals[1], vals[2], vals[3], vals[4], (unsigned)fail_mask, all_on ? 1 : 0);
 	return all_on;
 }
 
@@ -979,8 +1028,32 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	}
 
 	bool irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
+	if (irq_low && !gIn.prevIrqLow) {
+		__atomic_fetch_add(&gIn.irqEdgeCount, 1U, __ATOMIC_RELAXED);
+	}
+	gIn.prevIrqLow = irq_low;
 	gIn.pollTicks++;
-	bool poll_now = irq_low || gIn.hadTouch || ((gIn.pollTicks & 1U) == 0U);
+
+	/* Synchronize hardware DMA reads to GPIO 158 (Touch INT) active-low frame-ready transition so
+	 * every ~1.4 ms DMA read starts right after GT9976N finishes writing SRAM -> ~0% tearing!
+	 * Keep a 24 ms safety fallback (8 consecutive HIGH ticks) so we never stall if an IRQ clears. */
+	bool fast_bus = (gIn.busMode == kBusGeniDma || gIn.busMode == kBusGeniFifo);
+	bool poll_now = false;
+	if (fast_bus) {
+		if (irq_low) {
+			gIn.irqHighStreak = 0U;
+			poll_now = true;
+		} else {
+			if (gIn.irqHighStreak < 255U) gIn.irqHighStreak++;
+			if (gIn.irqHighStreak >= 8U) {
+				gIn.irqHighStreak = 0U;
+				poll_now = true;
+			}
+		}
+	} else {
+		poll_now = irq_low || gIn.hadTouch || ((gIn.pollTicks & 1U) == 0U);
+	}
+
 	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && poll_now) {
 		__atomic_fetch_add(&gIn.tchPolls, 1U, __ATOMIC_RELAXED);
 		struct wuji_touch_frame frame;
@@ -1006,13 +1079,13 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				}
 			}
 		} else if (gIn.ic.frame_addr != 0U) {
-			/* Single-burst atomic THP4 read so head_seq (off +1) and tail_seq (off flen-6)
-			 * are sampled in one contiguous transfer (<5 ms < 8.3 ms 120 Hz scan period). */
+			/* Always issue ONE single-shot DMA transfer once knownThpLen (3,402 B -> 3,410 B wire)
+			 * is learned (matches stock gt9976n_thp_core.ko goodix_thp_get_frame 0xa5d4). */
 			uint16_t flen = 0;
 			bool have_frame = false;
 			uint64_t t0 = mach_absolute_time();
 			size_t read_cap = 0;
-			if (irq_low && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
+			if (gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
 				if (gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, gIn.knownThpLen)) {
 					read_cap = gIn.knownThpLen;
 					if (wuji_goodix_check_thp_hdr(gIn.thpBuf, &flen)) {
@@ -1041,7 +1114,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				uint64_t ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 				__atomic_store_n(&gIn.lastReadUs, (uint32_t)(ns / 1000ULL), __ATOMIC_RELAXED);
-				/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so IRQ releases & next frame arrives */
+				/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so GPIO 158 releases HIGH */
 				uint8_t zero = 0;
 				(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
 
@@ -1049,6 +1122,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				const int16_t *grid = wuji_goodix_extract_thp_mutual_ex(
 				    gIn.thpBuf, read_cap, gIn.thp.rows, gIn.thp.cols, &meta);
 				if (!grid) {
+					/* Torn/invalid frame: preserve current active contacts (rc stays -1 -> NO bogus lift-up!) */
 					if (meta.fail_reason == WUJI_THP_FAIL_SEQ) {
 						__atomic_fetch_add(&gIn.thpTornDrops, 1U, __ATOMIC_RELAXED);
 					}
@@ -1081,12 +1155,22 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 
 		if (rc >= 0) {
 			if (frame.count > 0U || gIn.hadTouch) {
-				gIn.scanTime = (uint16_t)(gIn.scanTime + 80U);
+				/* Real monotonic 100 us RelativeScanTime from mach_absolute_time() */
+				uint64_t now_ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+				uint16_t st = (uint16_t)((now_ns / 100000ULL) & 0xFFFFU);
+				if (gIn.hasScanTime && st == gIn.scanTime) {
+					st = (uint16_t)(st + 1U);
+				}
+				gIn.scanTime = st;
+				gIn.hasScanTime = true;
+
 				uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
-				wuji_hid_encode_touch_report(&frame, gIn.scanTime, rpt);
+				wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
 				(void)wuji_hid_input_send_touch(hid, rpt);
 				__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
 				__atomic_store_n(&gIn.tchActive, frame.count, __ATOMIC_RELAXED);
+				gIn.lastSentFrame = frame;
 				gIn.hadTouch = (frame.count > 0U);
 				gIn.prevTouchCnt = frame.count;
 			}
@@ -1096,8 +1180,8 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
 		uint32_t ms;
-		if (gIn.busMode == kBusGeniFifo || gIn.busMode == kBusGeniDma) {
-			ms = (gIn.hadTouch || irq_low) ? 4U : 8U;
+		if (fast_bus) {
+			ms = (gIn.hadTouch || irq_low) ? 2U : 3U;
 		} else {
 			ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
 		}
@@ -1340,19 +1424,19 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.firstPkt8[2], (unsigned)gIn.firstPkt8[3],
 	    (unsigned)gIn.firstPkt8[4], (unsigned)gIn.firstPkt8[5],
 	    (unsigned)gIn.firstPkt8[6], (unsigned)gIn.firstPkt8[7]);
-	printf("wuji: in-spi: s5b=%u cbcr=0x%x smmu=%d/%d hw=0x%08x fw=0x%08x ifd=0x%x dma=0x%x gsi=0x%x irq=0x%x rc=%d dtx=0x%x drx=0x%x tin=%u rin=%u rb=0x%02x khz=%u\n",
+	printf("wuji: in-spi: s5b=%u cbcr=0x%x smmu=%d/%d dfs=%u/%u div=%u se=%uM ifd=0x%x dma=0x%x rc=%d tin=%u rin=%u rb=0x%02x khz=%u\n",
 	    (unsigned)gIn.s5bRc, (unsigned)gIn.s5bCbcrFail,
 	    (int)gIn.smmuSlot, (int)gIn.smmuBank,
-	    gIn.geniHwVer, gIn.geniFwRev,
-	    gIn.geniIfDis, gIn.geniDmaEn, gIn.geniGsiEn, gIn.geniIrqEn,
+	    (unsigned)gIn.dfsEn, (unsigned)gIn.dfsSel, (unsigned)gIn.geniDiv,
+	    (unsigned)(gIn.seClkHz / 1000000U),
+	    gIn.geniIfDis, gIn.geniDmaEn,
 	    (gIn.geniInitRc != 0) ? (int)gIn.geniInitRc : (int)__atomic_load_n(&gIn.lastGeniRc, __ATOMIC_RELAXED),
-	    gIn.geni.snap_dma_tx, gIn.geni.snap_dma_rx,
 	    gIn.geni.last_tx_in, gIn.geni.last_rx_in,
 	    (unsigned)gIn.s5bLinkRb, (unsigned)(gIn.geniSpeedHz / 1000U));
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
-	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u\n",
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
@@ -1364,7 +1448,11 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.failMeta.fail_reason,
 	    (unsigned)gIn.failMeta.head_seq,
 	    (unsigned)gIn.failMeta.tail_seq,
-	    (unsigned)__atomic_load_n(&gIn.lastReadUs, __ATOMIC_RELAXED));
+	    (unsigned)__atomic_load_n(&gIn.lastReadUs, __ATOMIC_RELAXED),
+	    (int)gIn.thp.max_peak_diff,
+	    (int)(gIn.thp.last_press_peak ? gIn.thp.last_press_peak : WUJI_THP_PRESS_PEAK),
+	    (int)(gIn.thp.last_release_peak ? gIn.thp.last_release_peak : WUJI_THP_RELEASE_PEAK),
+	    (unsigned)__atomic_load_n(&gIn.irqEdgeCount, __ATOMIC_RELAXED));
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
@@ -1517,28 +1605,42 @@ wuji_input_probe(void)
 						if (irc == 0 && geni_spi_setup(&gIn.geni, 0U, 0U) == 0) {
 							mmio_wr32(gIn.se19, 0x278U /* SE_SPI_PRE_POST_CMD_DLY */, 0U);
 							gIn.s5bRc = 3U; /* link_fail unless one speed passes */
-							static const uint32_t kSpeeds60[4] = { 20000000U, 15000000U, 10000000U, 5000000U };
-							static const uint32_t kSpeeds19[2] = { 9600000U, 4800000U };
-							const uint32_t *speeds = (gIn.seClkHz >= 50000000U) ? kSpeeds60 : kSpeeds19;
-							unsigned nspeeds = (gIn.seClkHz >= 50000000U) ? 4U : 2U;
-							for (unsigned si = 0; si < nspeeds && !geni_ok; si++) {
-								if (geni_spi_set_clock(&gIn.geni, speeds[si], gIn.seClkHz, 0U) == 0) {
+							struct wuji_spi_clk_cand cands[WUJI_SPI_CAND_MAX];
+							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 20000000U, cands, WUJI_SPI_CAND_MAX);
+							if (ncands == 0U) {
+								cands[0].clk_sel = 0U; cands[0].div = 1U;
+								cands[0].se_hz = gIn.seClkHz ? gIn.seClkHz : 19200000U;
+								cands[0].req_hz = cands[0].se_hz; cands[0].actual_hz = cands[0].se_hz;
+								ncands = 1U;
+							}
+							for (size_t si = 0; si < ncands && !geni_ok; si++) {
+								if (geni_spi_set_clock(&gIn.geni, cands[si].req_hz, cands[si].se_hz, cands[si].clk_sel) == 0) {
 									gIn.busMode = dma_ready ? kBusGeniDma : kBusGeniFifo;
 									uint8_t rb_g = 0xFFU;
 									bool lk = gt_link_test(&rb_g);
 									gIn.s5bLinkRb = rb_g;
 									if (lk) {
-										/* Also verify 256B multi-word DMA/FIFO integrity via ic_info checksum */
+										/* Verify 256B multi-word DMA/FIFO integrity via ic_info checksum + measure speed */
 										uint8_t ic_chk[GT9976_IC_INFO_MAX_LEN];
 										struct wuji_goodix_ic_info tmp_ic;
-										if (gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk)) &&
-										    wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic)) {
-											gIn.geniSpeedHz = speeds[si];
+										uint64_t pt0 = mach_absolute_time();
+										bool ic_ok = gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk));
+										uint64_t pt_ns = 0;
+										absolutetime_to_nanoseconds(mach_absolute_time() - pt0, &pt_ns);
+										if (ic_ok && wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic)) {
+											gIn.dfsSel      = cands[si].clk_sel;
+											gIn.geniDiv     = cands[si].div;
+											gIn.seClkHz     = cands[si].se_hz;
+											gIn.geniSpeedHz = cands[si].actual_hz;
 											rb0 = rb_g;
 											gIn.s5bRc = 0U;
 											geni_ok = true;
-											printf("wuji: in: S5b geni-%s-ok hz=%u rb=0x%02x ic=%u\n",
-											    dma_ready ? "dma" : "fifo", speeds[si], (unsigned)rb_g, (unsigned)tmp_ic.length);
+											printf("wuji: in: S5b geni-%s-ok sel=%u se=%u div=%u hz=%u p256=%uus rb=0x%02x ic=%u\n",
+											    dma_ready ? "dma" : "fifo",
+											    (unsigned)cands[si].clk_sel, cands[si].se_hz,
+											    (unsigned)cands[si].div, cands[si].actual_hz,
+											    (unsigned)(pt_ns / 1000ULL),
+											    (unsigned)rb_g, (unsigned)tmp_ic.length);
 										}
 									}
 								}

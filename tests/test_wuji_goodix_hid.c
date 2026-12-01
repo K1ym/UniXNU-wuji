@@ -220,24 +220,24 @@ main(void)
 	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
 	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
 
-	/* Single-frame positive spike (even strong 3x3) -> suppressed by 2-frame debounce (0 ghost touches!) */
+	/* Single-cell electrical spike (no corroborating neighbors, sum3x3 < 512) -> rejected even across 2 frames */
 	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
-	grid[8 * 10 + 5] = 3200; grid[8 * 10 + 4] = 3600; grid[8 * 10 + 6] = 3600;
-	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* frame 1: pending only */
-	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
-	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* spike gone -> 0 ghosts */
-
-	/* Single-cell hot pixel (no 3x3 neighbors, sum3x3=400 < 640) -> rejected even across 2 frames */
 	grid[5 * 10 + 5] = 3600;
 	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
 	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
 
-	/* Real 2-finger mutual-cap touch (raw drops below 4000) -> confirmed on frame 2 with persistent IDs */
+	/* Single-cell strong glitch (pos_cells == 1, even if sum3x3 >= press_sum) -> deferred on frame 1 (0 ghosts!) */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	grid[8 * 10 + 5] = 3400; /* peak=600, neighbors=0 -> pos_cells=1 -> pending only */
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+
+	/* Real 2-finger mutual-cap touch (multi-cell fingertip blobs) -> confirmed IMMEDIATELY on frame 1 with persistent IDs */
 	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
 	grid[8 * 10 + 5] = 3300; grid[8 * 10 + 4] = 3700; grid[8 * 10 + 6] = 3700;
 	grid[3 * 10 + 2] = 3350; grid[3 * 10 + 1] = 3750; grid[3 * 10 + 3] = 3750;
-	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* frame 1: pending */
-	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 2 && f.count == 2); /* frame 2: confirmed! */
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 2 && f.count == 2); /* frame 1: instant confirm! */
 	uint8_t id_a = f.pts[0].id, id_b = f.pts[1].id;
 	assert(id_a != id_b);
 	/* Move slightly & drop pressure into hysteresis band (peak=220 between release=160 and press=320) -> sustained! */
@@ -274,9 +274,11 @@ main(void)
 	uint8_t trpt[WUJI_HID_TOUCH_RPT_LEN];
 	wuji_hid_encode_touch_report(&tf, 0x1234U, trpt);
 	assert(trpt[0] == WUJI_HID_REPORT_TOUCH);
-	assert(trpt[1] == 0x07U && trpt[2] == 2U); /* active: Tip|InRange|Valid, Untouch=0 */
-	assert(rd_le16(trpt + 3) == 800U && rd_le16(trpt + 5) == 2400U);
-	assert(trpt[7] == 0x0CU); /* inactive slot: TouchValid=1, Untouch=1 */
+	/* Fixed per-ID HID logical collection: id=2 lands at slot 2 (offset 1 + 2*6 = 13) */
+	assert(trpt[1] == 0x0CU && trpt[2] == 0U); /* inactive slot 0 */
+	assert(trpt[13] == 0x07U && trpt[14] == 2U); /* active slot 2: Tip|InRange|Valid, Untouch=0 */
+	assert(rd_le16(trpt + 15) == 800U && rd_le16(trpt + 17) == 2400U);
+	assert(trpt[7] == 0x0CU); /* inactive slot 1: TouchValid=1, Untouch=1 */
 	assert(trpt[61] == 1U && rd_le16(trpt + 62) == 0x1234U);
 
 	uint8_t brpt[WUJI_HID_BUTTON_RPT_LEN];
@@ -392,12 +394,11 @@ main(void)
 		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0 && tr44.glitch_drops == 1U);
 		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
 
-		/* Simulate mutual-capacitance finger drop (-800 at center row 22, col 14) across 2 frames */
+		/* Simulate mutual-capacitance finger drop (-800 at center row 22, col 14) -> instant frame-1 confirm */
 		cells[22U * 28U + 14U] = 4200;
 		cells[22U * 28U + 13U] = 4600;
 		cells[22U * 28U + 15U] = 4600;
-		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0); /* frame 1: pending */
-		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1); /* frame 2: confirmed! */
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1); /* frame 1: instant confirm! */
 		/* Expected exact center: col 14/27 * 1600 = 830, row 22/43 * 2560 = 1310 */
 		assert(f44.count == 1U && f44.pts[0].x >= 820U && f44.pts[0].x <= 840U);
 		assert(f44.pts[0].y >= 1300U && f44.pts[0].y <= 1320U);
@@ -406,7 +407,6 @@ main(void)
 		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
 		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
 		cells[0] = 4100; cells[1] = 4700; cells[28] = 4700;
-		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
 		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1);
 		assert(f44.pts[0].x <= 25U && f44.pts[0].y <= 25U);
 	}
@@ -481,6 +481,96 @@ main(void)
 		assert(m3402.fail_reason == WUJI_THP_FAIL_NONE && m3402.frame_len == 3402U && m3402.sub_cnt == 7U);
 		assert(m3402.pkg_type == GT9976_THP_PKG_MUTUAL && m3402.mutual_len == 2486U);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 60/60 PASS\n");
+	/* 14. r39: SM8850 GCC RCG2 DFS rate calculator, SPI plan selector, light-tap Down->Up, fast swipe & lift coords */
+	{
+		/* 14a. Exact gcc-canoe.ko ftbl_gcc_qupv3_wrap1_s4_clk_src entries */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00000001U, 0U, 0U) == 19200000U);   /* bi_tcxo / 1 */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00000609U, 0U, 0U) == 60000000U);   /* GPLL0_OUT_EVEN 300M / 5 */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00000607U, 0U, 0U) == 75000000U);   /* GPLL0_OUT_EVEN 300M / 4 */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x0000010BU, 0U, 0U) == 100000000U);  /* GPLL0 600M / 6 */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00000109U, 0U, 0U) == 120000000U);  /* GPLL0 600M / 5 */
+		/* Dual-edge M/N mode (mode=2): 300M * 4 / 25 = 48M -> M=4, N=~(25-4)=~21=0xFFEA */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00002601U, 4U, (~21U) & 0xFFFFU) == 48000000U);
+		/* Dual-edge M/N mode: 300M * 4 / 15 = 80M -> M=4, N=~(15-4)=~11=0xFFF4 */
+		assert(wuji_gcc_rcg2_dfs_calc_hz(0x00002601U, 4U, (~11U) & 0xFFFFU) == 80000000U);
+
+		uint32_t dfs_tbl[WUJI_GCC_DFS_SLOTS] = { 19200000U, 32000000U, 48000000U, 60000000U, 75000000U, 100000000U, 0U, 0U };
+		struct wuji_spi_clk_cand plan[WUJI_SPI_CAND_MAX];
+		size_t np = wuji_gcc_rcg2_build_spi_plan(dfs_tbl, 20000000U, plan, WUJI_SPI_CAND_MAX);
+		assert(np >= 3U);
+		/* Best candidate MUST select DFS slot 3 (60 MHz / 3 = 20 MHz, div >= 2) */
+		assert(plan[0].clk_sel == 3U && plan[0].div == 3U && plan[0].actual_hz == 20000000U);
+
+		/* Fallback when only slot 0 = 19.2 MHz is populated: offers 9.6 MHz (div=2) AND 19.2 MHz (div=1) */
+		uint32_t dfs_19[WUJI_GCC_DFS_SLOTS] = { 19200000U, 0, 0, 0, 0, 0, 0, 0 };
+		size_t np19 = wuji_gcc_rcg2_build_spi_plan(dfs_19, 20000000U, plan, WUJI_SPI_CAND_MAX);
+		assert(np19 >= 2U);
+		bool has_19m = false;
+		for (size_t i = 0; i < np19; i++) {
+			if (plan[i].clk_sel == 0U && plan[i].div == 1U && plan[i].actual_hz == 19200000U) has_19m = true;
+		}
+		assert(has_19m);
+
+		/* 14b. Real TB324ZC r38 noise floor (base=9970, idle noise +/-109) -> 0 ghosts;
+		 * light tap (peak=210, 3 adjacent cells, sum3x3=370) -> instant Down + stateful Lift-Up! */
+		struct wuji_thp_tracker tr;
+		wuji_thp_tracker_init(&tr, 44U, 28U);
+		static int16_t g[44U * 28U];
+		struct wuji_touch_frame cur, prev;
+		memset(&prev, 0, sizeof(prev));
+		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
+		for (int k = 0; k < 32; k++) assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0);
+		/* Idle noise +/-109 everywhere -> MUST produce 0 touches */
+		for (size_t i = 0; i < 44U * 28U; i++) g[i] = (int16_t)(9970 + ((i & 1U) ? 109 : -109));
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
+		assert(tr.last_idle_maxd == 109);
+
+		/* Light quick tap at (row=30, col=7): peak=210, neighbors=80,80 -> sum3x3=370 -> 1-frame Down! */
+		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
+		g[30U * 28U + 7U] = 9970 - 210;
+		g[30U * 28U + 6U] = 9970 - 80;
+		g[30U * 28U + 8U] = 9970 - 80;
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
+		assert(tr.max_peak_diff >= 210);
+		uint16_t tap_x = cur.pts[0].x, tap_y = cur.pts[0].y;
+		uint8_t tap_id = cur.pts[0].id;
+		uint8_t rpt_down[WUJI_HID_TOUCH_RPT_LEN], rpt_up[WUJI_HID_TOUCH_RPT_LEN];
+		wuji_hid_encode_touch_report_ex(&cur, &prev, 1000U, rpt_down);
+		assert(rpt_down[1U + tap_id * 6U] == 0x07U && rpt_down[61] == 1U);
+		prev = cur;
+
+		/* Immediate Lift-Up -> MUST preserve (tap_x, tap_y) with TipSwitch=0, InRange=0, Untouch=1, Count=0! */
+		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
+		wuji_hid_encode_touch_report_ex(&cur, &prev, 1083U, rpt_up);
+		uint8_t *slot_up = rpt_up + 1U + (size_t)tap_id * 6U;
+		assert(slot_up[0] == 0x0CU && slot_up[1] == tap_id && rpt_up[61] == 0U);
+		assert(rd_le16(slot_up + 2U) == tap_x && rd_le16(slot_up + 4U) == tap_y);
+		assert(rd_le16(rpt_up + 62U) == 1083U);
+		prev = cur;
+
+		/* 14c. Fast 6-frame swipe moving 3 rows/frame (continuous ContactID + monotonic Y + torn frame safe) */
+		uint8_t swipe_id = 0xFFU;
+		uint16_t prev_y = 0;
+		for (uint8_t step = 0; step < 6U; step++) {
+			for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
+			uint8_t r = (uint8_t)(10U + step * 3U);
+			g[r * 28U + 14U] = 9970 - 260;
+			g[r * 28U + 13U] = 9970 - 110;
+			g[r * 28U + 15U] = 9970 - 110;
+			assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
+			if (step == 0U) {
+				swipe_id = cur.pts[0].id;
+			} else {
+				assert(cur.pts[0].id == swipe_id);
+				assert(cur.pts[0].y > prev_y);
+			}
+			prev_y = cur.pts[0].y;
+		}
+		/* Glitch / torn frame preservation: active slot survives a single glitch frame without lift-up */
+		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 5000;
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.pts[0].id == swipe_id);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 72/72 PASS\n");
 	return 0;
 }

@@ -689,3 +689,16 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho` (AMFI no-PMGR): `f2f1046844f290ea589c0b87756a58709f1a5cd35a8dad899a46e4fa5a37e511`
   - `kernel.macho.adt`: `fbda30c70fa470f97323e5ba2b9eaf568e63345565f63ca92afdcde98c36fc7b`
   - `payload.img` (verbose `-v vc-text=1`): `55f31c35934f784283db4d24c3b5e5b1e1d1c39d2daf2563430113a483587626`
+
+### r39 (SM8850 QUP4 Hardware DFS 20 MHz SPI DMA + GPIO 158 INT Sync + Tap/Swipe Lift-Up Fix)
+- **Root Cause 1 (`4,347 us` = 3.2x slowdown in r38)**: Disassembly of stock `gcc-canoe.ko` (`gcc_dfs_clocks` +0x2c0 -> `gcc_qupv3_wrap4_s0_clk_src` `0xA9014`, stride `0x13C`) proved TZ/devcfg runs `QUP4 SE0` in **Hardware DFS mode** (`SE_CMD_DFSR @ 0xA9028` bit 0 = `1`), where `CFG_RCGR` writes are ignored and `SE_GENI_CLK_SEL` (`0x7C`) selects `SE_PERF_DFSR[0..7]` (`0xA9030 + 4*n`). `r38` wrote `SE_GENI_CLK_SEL = 0` (slot 0 = `19.2 MHz`) with `div = 3` (`6.40 MHz` -> `3410*8/6.4M = 4,262 us`, measured `4,347 us`).
+  - **Fix**: Vote `GCC_APCS_GPLL_ENA_VOTE (0x52020) |= 1` (`GPLL0`), read `SE_CMD_DFSR` + `SE_PERF_DFSR/M/N[0..7]`, decode exact DFS rates (`wuji_gcc_rcg2_dfs_calc_hz`), select best `(clk_sel, div)` targeting `20 MHz` (`wuji_gcc_rcg2_build_spi_plan` -> ~1.4 ms per 3,410 B DMA transfer), and always issue ONE single-shot 3,410 B DMA read once `knownThpLen` is learned.
+- **Root Cause 2 (57% tearing)**: `4.35 ms` unsynchronized reads inside an `8.33 ms` (120 Hz) window.
+  - **Fix**: Synchronize DMA reads to `GPIO 158` (Touch INT, verified non-eGPIO in `pinctrl-canoe.ko`) active-low transitions (2 ms active / 3 ms idle cadence, counting edges in `edge=%u`), with 24 ms failsafe kick and torn-frame contact preservation (never emits bogus lift-up).
+- **Root Cause 3 (Long-press worked, light tap & swipe failed)**:
+  1. `wuji_hid_encode_touch_report()` zeroed `(X, Y) = (0, 0)` on Lift-Up, causing Apple `UIKit` to see `UITouchPhaseEnded` at `(0, 0)` (`touchUpOutside`, cancelling taps & corrupting swipe release velocity);
+  2. Thresholds (`press_peak=320, press_sum=640`) + 2-frame confirm were too high for live `r38` signal (`base=9970, min=9751, idle_maxd=109`);
+  3. Active-slot match radius (`2.2 cells`) dropped `ContactID` during fast swipes, and `ScanTime` used fake `+80` instead of real `100 us` clock.
+  - **Fix**: `wuji_hid_encode_touch_report_ex()` maps fixed per-ID HID slots and preserves `(prev.x, prev.y)` on Lift-Up; calibrated thresholds `press_peak=175, release_peak=95, press_sum=280, release_sum=140` with 1-frame immediate confirm for multi-cell fingertip blobs (`pos_cells >= 2`, rejecting single-cell spikes); 5.0-cell active match radius + responsive 80/20 smoothing (fast-move bypass >120 px); real monotonic `100 us` `ScanTime` from `mach_absolute_time()`. Telemetry appends `pkd=%d ent=%d/%d edge=%u` and `dfs=%u/%u div=%u`.
+- **Verification**: 10/10 host ASan+UBSan suites PASS (`test_wuji_goodix_hid` 72/72, `geni_se_dma` 3,410 B single-shot + DFS `clk_sel=3` PASS, all UFS/SMP/crypto/root/rename suites PASS).
+- **Artifacts**: `kernel.macho` `975429baac6cbeb71d0db9d526f046a2007cf80c874d7d6eeaa590b13f8a9916`, `payload.img` `f08f12e966d8865b9f0db8c3d347bb5ab2b29fda91f847aa158baf39845c4b1f`.

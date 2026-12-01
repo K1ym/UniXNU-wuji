@@ -74,10 +74,13 @@ struct wuji_goodix_version {
 #define GT9976_THP_PKG_SELF      0x0014U
 #define WUJI_THP_MAX_DIM         48U
 
-/* r35 THP4 calibration & anti-ghost constants (verified against TB324ZC goodix_test_limits.csv & libgdix_tsa.so) */
+/* r39 THP4 calibration & anti-ghost constants (tuned to TB324ZC live r38: base=9970, min=9751, idle_maxd=109) */
 #define WUJI_THP_WARMUP_SKIP     16U
 #define WUJI_THP_BASE_AVG_FRAMES 16U
-#define WUJI_THP_PRESS_PEAK      320
+#define WUJI_THP_PRESS_PEAK      175
+#define WUJI_THP_RELEASE_PEAK    95
+#define WUJI_THP_PRESS_SUM3X3    280
+#define WUJI_THP_RELEASE_SUM3X3  140
 #define WUJI_THP_IDLE_DRIFT_MAX  120
 #define WUJI_THP_GLITCH_DELTA    2000
 
@@ -139,6 +142,9 @@ struct wuji_thp_tracker {
 	int16_t  last_min;
 	int16_t  last_max;
 	int32_t  last_idle_maxd;
+	int32_t  max_peak_diff;
+	int16_t  last_press_peak;
+	int16_t  last_release_peak;
 	uint16_t last_touch_x;
 	uint16_t last_touch_y;
 	uint32_t valid_frames;
@@ -190,6 +196,10 @@ bool     wuji_btn_debouncer_update(struct wuji_btn_debouncer *d, uint8_t raw_mas
 
 /* Apple 21H461 IOHIDEventDriver report descriptor & report encoders. */
 const uint8_t *wuji_hid_get_report_descriptor(size_t *len_out);
+void     wuji_hid_encode_touch_report_ex(const struct wuji_touch_frame *frame,
+                                         const struct wuji_touch_frame *prev_frame,
+                                         uint16_t scan_time,
+                                         uint8_t out[WUJI_HID_TOUCH_RPT_LEN]);
 void     wuji_hid_encode_touch_report(const struct wuji_touch_frame *frame,
                                       uint16_t scan_time,
                                       uint8_t out[WUJI_HID_TOUCH_RPT_LEN]);
@@ -243,6 +253,25 @@ bool     wuji_spmi_arb_slot_offset(uint32_t core_ver, uint32_t apid, uint8_t ee,
 #define WUJI_TLMM_EGPIO_ENABLE     (1U << 12)
 uint32_t wuji_tlmm_build_gpio_cfg(uint32_t old_cfg, bool output, uint32_t pull, uint32_t drv_str);
 uint32_t wuji_tlmm_build_func_cfg(uint32_t old_cfg, uint32_t func, uint32_t pull, uint32_t drv_str);
+
+/* SM8850 (gcc-canoe.ko) QUPv3 RCG2 Hardware DFS rate calculator & SPI clock plan selector.
+ * Verified from gcc_parent_map_0: cfg=0 -> 19.2 MHz (bi_tcxo), cfg=1 -> 600 MHz (GPLL0), cfg=6 -> 300 MHz (GPLL0_OUT_EVEN). */
+#define WUJI_GCC_DFS_SLOTS       8U
+#define WUJI_SPI_CAND_MAX        16U
+
+struct wuji_spi_clk_cand {
+	uint8_t  clk_sel;
+	uint8_t  div;
+	uint32_t se_hz;
+	uint32_t req_hz;
+	uint32_t actual_hz;
+};
+
+uint32_t wuji_gcc_rcg2_dfs_calc_hz(uint32_t perf_cfg, uint32_t perf_m, uint32_t perf_n);
+size_t   wuji_gcc_rcg2_build_spi_plan(const uint32_t dfs_hz[WUJI_GCC_DFS_SLOTS],
+                                      uint32_t max_spi_hz,
+                                      struct wuji_spi_clk_cand *out,
+                                      size_t max_out);
 
 #ifdef __cplusplus
 }
