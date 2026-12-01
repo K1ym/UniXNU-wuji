@@ -110,6 +110,12 @@ wuji_goodix_parse_version(const uint8_t buf[GT9976_VERSION_LEN], struct wuji_goo
 	return true;
 }
 
+static inline bool
+goodix_sram_addr_ok(uint32_t a)
+{
+	return a >= 0x10000U && a < 0x40000U;
+}
+
 bool
 wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix_ic_info *out)
 {
@@ -123,8 +129,8 @@ wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix
 	out->cmd_addr = GT9976_ADDR_CMD_DEF;
 	out->max_x = WUJI_RAW_MAX_X_DEFAULT;
 	out->max_y = WUJI_RAW_MAX_Y_DEFAULT;
-	out->drv_num = 24U;
-	out->sen_num = 38U;
+	out->drv_num = 28U; /* Stock TB324ZC GT9976N panel: 28 drv (X) x 44 sen (Y) */
+	out->sen_num = 44U;
 
 	uint16_t len = rd_le16(buf);
 	if (len < 16U || len > buf_len || len > GT9976_IC_INFO_MAX_LEN) {
@@ -136,41 +142,100 @@ wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix
 		return false;
 	}
 	out->length = len;
+	out->info_ver = buf[3];
 
-	/* 1. Walk GT9976N TLV records starting at offset 12 (verified from auto_test_open in gt9976n_thp_core.ko). */
-	size_t off = 12U;
-	size_t limit = (size_t)(len - 2U);
-	while (off + 4U <= limit) {
-		uint32_t hdr = rd_le32(buf + off);
-		uint8_t rec_len = (uint8_t)(hdr & 0xFFU);
-		uint16_t rec_type = (uint16_t)(hdr >> 20);
-		if (rec_len < 4U || off + rec_len > limit) {
-			break;
-		}
-		if (rec_type == 0x78U && rec_len >= 0x1AU) {
-			uint32_t addr = rd_le32(buf + off + 0x16U);
-			if (addr >= 0x10000U && addr < 0x40000U) {
-				out->frame_addr = addr;
+	if (out->info_ver == 2U) {
+		/* Verified from stock TB324ZC libgdix_afe.so init_fw_info() (0x11d70..0x121d8) + print_fw_info():
+		 * TLV records start at offset 12: hdr = le32, rec_len = hdr & 0xFF, rec_type = (hdr >> 20) & 0xFFF. */
+		size_t off = 12U;
+		size_t limit = (size_t)(len - 2U);
+		while (off + 4U <= limit) {
+			uint32_t hdr = rd_le32(buf + off);
+			uint8_t rec_len = (uint8_t)(hdr & 0xFFU);
+			uint16_t rec_type = (uint16_t)((hdr >> 20) & 0xFFFU);
+			if (rec_len < 4U || off + rec_len > limit) {
+				break;
 			}
+			const uint8_t *p = buf + off + 4U;
+			size_t plen = (size_t)(rec_len - 4U);
+			if (rec_type == 0x14U && plen >= 2U) {
+				/* Panel sensor geometry: p[0]=drv_num, p[1]=sen_num */
+				if (p[0] >= 8U && p[0] <= WUJI_THP_MAX_DIM &&
+				    p[1] >= 8U && p[1] <= WUJI_THP_MAX_DIM) {
+					out->drv_num = p[0];
+					out->sen_num = p[1];
+				}
+			} else if (rec_type == 0x78U) {
+				/* Command & FW buffer block: p+0x00=cmd_addr, p+0x12=fw_buffer_addr */
+				if (plen >= 4U) {
+					uint32_t a = rd_le32(p + 0x00U);
+					if (goodix_sram_addr_ok(a)) out->cmd_addr = a;
+				}
+				if (plen >= 0x16U) {
+					uint32_t a = rd_le32(p + 0x12U);
+					if (goodix_sram_addr_ok(a)) out->fw_buf_addr = a;
+				}
+			} else if (rec_type == 0xA0U) {
+				/* Frame-Head-Data & Touch-Data block (verified in libgdix_afe.so 0x12128..0x12168):
+				 * p+0x00=frame_data_addr, p+0x04=frame_data_len(u16),
+				 * p+0x07=touch_data_addr, p+0x0F=real_max_x(u16), p+0x11=real_max_y(u16). */
+				if (plen >= 4U) {
+					uint32_t a = rd_le32(p + 0x00U);
+					if (goodix_sram_addr_ok(a)) out->frame_addr = a;
+				}
+				if (plen >= 6U) {
+					out->frame_len = rd_le16(p + 0x04U);
+				}
+				if (plen >= 11U) {
+					uint32_t a = rd_le32(p + 0x07U);
+					if (goodix_sram_addr_ok(a)) out->touch_data_addr = a;
+				}
+				if (plen >= 19U) {
+					uint16_t mx = rd_le16(p + 0x0FU);
+					uint16_t my = rd_le16(p + 0x11U);
+					if (mx >= 100U && my >= 100U) {
+						out->max_x = mx;
+						out->max_y = my;
+					}
+				}
+			} else if (rec_type == 0x12CU) {
+				if (plen >= 4U) {
+					uint32_t a = rd_le32(p + 0x00U);
+					if (goodix_sram_addr_ok(a)) out->mutual_raw_addr = a;
+				}
+				if (plen >= 0x3AU) {
+					uint32_t a = rd_le32(p + 0x36U);
+					if (goodix_sram_addr_ok(a)) out->esd_addr = a;
+				}
+			}
+			off += rec_len;
 		}
-		off += rec_len;
-	}
-
-	/* 2. Standard Goodix Berlin-D fixed ic_info fields if present (version/param/misc layout). */
-	if (len >= 0x80U) {
-		uint8_t drv = buf[0x24U];
-		uint8_t sen = buf[0x25U];
-		if (drv >= 8U && drv <= 48U && sen >= 8U && sen <= 48U) {
+	} else if (len >= 0x38U) {
+		/* v1 packed fw_info format (verified in libgdix_afe.so convert_fw_info 0xf9b4):
+		 * drv=buf[0x1C], sen=buf[0x1D], then 5 variable-length u16 freq arrays from 0x20, then tail block. */
+		uint8_t drv = buf[0x1CU];
+		uint8_t sen = buf[0x1DU];
+		if (drv >= 8U && drv <= WUJI_THP_MAX_DIM && sen >= 8U && sen <= WUJI_THP_MAX_DIM) {
 			out->drv_num = drv;
 			out->sen_num = sen;
 		}
-		uint32_t cmd_a = rd_le32(buf + 0x5CU);
-		uint32_t td_a  = rd_le32(buf + 0x70U);
-		if (cmd_a >= 0x10000U && cmd_a < 0x40000U) {
-			out->cmd_addr = cmd_a;
+		size_t pos = 0x20U;
+		size_t limit = (size_t)(len - 2U);
+		bool ok = true;
+		for (unsigned k = 0; k < 5U; k++) {
+			if (pos >= limit) { ok = false; break; }
+			uint8_t cnt = buf[pos++];
+			if (cnt > 8U || pos + (size_t)cnt * 2U > limit) { ok = false; break; }
+			pos += (size_t)cnt * 2U;
 		}
-		if (td_a >= 0x10000U && td_a < 0x40000U) {
-			out->touch_data_addr = td_a;
+		if (ok && pos + 0x38U <= limit) {
+			const uint8_t *t = buf + pos;
+			uint32_t ca = rd_le32(t + 0x00U);
+			uint32_t fa = rd_le32(t + 0x18U);
+			uint32_t ta = rd_le32(t + 0x2CU);
+			if (goodix_sram_addr_ok(ca)) out->cmd_addr = ca;
+			if (goodix_sram_addr_ok(fa)) out->frame_addr = fa;
+			if (goodix_sram_addr_ok(ta)) out->touch_data_addr = ta;
 		}
 	}
 
@@ -286,15 +351,56 @@ wuji_goodix_check_thp_hdr(const uint8_t hdr[GT9976_THP_HDR_LEN], uint16_t *frame
 	return true;
 }
 
+const int16_t *
+wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
+                               uint8_t rows, uint8_t cols)
+{
+	if (!frame_buf || frame_len <= GT9976_THP_HDR_LEN || rows == 0U || cols == 0U) {
+		return NULL;
+	}
+	size_t need_bytes = (size_t)rows * (size_t)cols * 2U;
+	uint8_t sub_cnt = frame_buf[10]; /* Verified from goodix_poll_rawdata 0x109ec */
+	if (sub_cnt > 0U) {
+		size_t off = GT9976_THP_HDR_LEN;
+		for (uint8_t i = 0; i < sub_cnt && off + 4U <= frame_len; i++) {
+			uint16_t pkg_len  = rd_le16(frame_buf + off);
+			uint16_t pkg_type = rd_le16(frame_buf + off + 2U);
+			if (pkg_len < 4U || off + (size_t)pkg_len > frame_len) {
+				break;
+			}
+			/* Verified from goodix_poll_rawdata 0x10a44..0x10ab4: type 0x000A mutual grid starts at +12 */
+			if (pkg_type == GT9976_THP_PKG_MUTUAL &&
+			    (size_t)pkg_len >= 12U + need_bytes &&
+			    off + 12U + need_bytes <= frame_len) {
+				return (const int16_t *)(frame_buf + off + 12U);
+			}
+			off += (size_t)pkg_len;
+		}
+		return NULL;
+	}
+	/* Direct grid fallback when sub_cnt == 0 */
+	if (frame_len >= GT9976_THP_HDR_LEN + need_bytes) {
+		return (const int16_t *)(frame_buf + GT9976_THP_HDR_LEN);
+	}
+	return NULL;
+}
+
 void
 wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols)
 {
 	if (!t) return;
 	for (size_t i = 0; i < sizeof(*t); i++) ((uint8_t *)t)[i] = 0;
-	if (rows > 48U) rows = 48U;
-	if (cols > 32U) cols = 32U;
+	if (rows > WUJI_THP_MAX_DIM) rows = WUJI_THP_MAX_DIM;
+	if (cols > WUJI_THP_MAX_DIM) cols = WUJI_THP_MAX_DIM;
 	t->rows = rows;
 	t->cols = cols;
+}
+
+static inline int32_t
+thp_abs_delta(int16_t sample, int16_t base)
+{
+	int32_t d = (int32_t)sample - (int32_t)base;
+	return (d < 0) ? -d : d;
 }
 
 int
@@ -322,11 +428,11 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		return 0;
 	}
 
-	/* Find up to 10 local maxima above threshold and compute 3x3 weighted centroids. */
+	/* Find up to 10 local maxima above threshold (abs delta handles both raw mutual drop & positive diff). */
 	uint8_t cnt = 0;
 	for (uint8_t r = 0; r < t->rows && cnt < WUJI_TOUCH_MAX_CONTACTS; r++) {
 		for (uint8_t c = 0; c < t->cols && cnt < WUJI_TOUCH_MAX_CONTACTS; c++) {
-			int32_t d = (int32_t)grid[(size_t)r * t->cols + c] - (int32_t)t->baseline[(size_t)r * t->cols + c];
+			int32_t d = thp_abs_delta(grid[(size_t)r * t->cols + c], t->baseline[(size_t)r * t->cols + c]);
 			if (d < thresh) continue;
 			bool is_peak = true;
 			for (int dr = -1; dr <= 1 && is_peak; dr++) {
@@ -334,8 +440,8 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 					if (dr == 0 && dc == 0) continue;
 					int nr = (int)r + dr, nc = (int)c + dc;
 					if (nr < 0 || nr >= (int)t->rows || nc < 0 || nc >= (int)t->cols) continue;
-					int32_t nd = (int32_t)grid[(size_t)nr * t->cols + (size_t)nc] -
-					             (int32_t)t->baseline[(size_t)nr * t->cols + (size_t)nc];
+					int32_t nd = thp_abs_delta(grid[(size_t)nr * t->cols + (size_t)nc],
+					                           t->baseline[(size_t)nr * t->cols + (size_t)nc]);
 					if (nd > d || (nd == d && (nr < (int)r || (nr == (int)r && nc < (int)c)))) {
 						is_peak = false;
 						break;
@@ -349,8 +455,8 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 				for (int dc = -1; dc <= 1; dc++) {
 					int nr = (int)r + dr, nc = (int)c + dc;
 					if (nr < 0 || nr >= (int)t->rows || nc < 0 || nc >= (int)t->cols) continue;
-					int32_t nd = (int32_t)grid[(size_t)nr * t->cols + (size_t)nc] -
-					             (int32_t)t->baseline[(size_t)nr * t->cols + (size_t)nc];
+					int32_t nd = thp_abs_delta(grid[(size_t)nr * t->cols + (size_t)nc],
+					                           t->baseline[(size_t)nr * t->cols + (size_t)nc]);
 					if (nd > thresh / 4) {
 						sum_w += nd;
 						sum_r += (int64_t)nd * nr;

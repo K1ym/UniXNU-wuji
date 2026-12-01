@@ -107,7 +107,9 @@ struct WujiInputState {
 
 	uint8_t spiTx[280];
 	uint8_t spiRx[280];
-	uint8_t thpBuf[4096];
+	uint8_t thpBuf[8192];
+	uint16_t lastThpSeq;
+	bool hasThpSeq;
 
 	volatile uint32_t tchFrames;
 	volatile uint32_t tchActive;
@@ -134,6 +136,7 @@ struct WujiInputState {
 	uint32_t cfgRst, cfg48, cfg49, cfg50, cfg51;
 	int8_t   misoLvl;
 	uint8_t  rawVer4[4];
+	uint8_t  firstPkt8[8];
 	volatile uint8_t summaryReady;
 };
 
@@ -566,7 +569,7 @@ gpio_spi_init_pins(void)
 static inline void
 gpio_spi_half_cycle(void)
 {
-	for (int k = 0; k < 32; k++) {
+	for (int k = 0; k < 12; k++) {
 		__asm__ volatile("nop" ::: "memory");
 	}
 }
@@ -577,7 +580,7 @@ gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 	if (!gIn.tlmm) return -1;
 	tlmm_set_out(kGpioSpiClk, false);
 	tlmm_set_out(kGpioSpiCs,  false);
-	IODelay(2);
+	IODelay(1);
 
 	for (size_t i = 0; i < len; i++) {
 		uint8_t outb = tx ? tx[i] : 0xFFU;
@@ -596,7 +599,7 @@ gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 		if (rx) rx[i] = inb;
 	}
 
-	IODelay(2);
+	IODelay(1);
 	tlmm_set_out(kGpioSpiCs, true);
 	return 0;
 }
@@ -729,20 +732,38 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 			if (gt_spi_read(gIn.ic.frame_addr, hdr, GT9976_THP_HDR_LEN) &&
 			    wuji_goodix_check_thp_hdr(hdr, &flen) &&
 			    flen <= sizeof(gIn.thpBuf)) {
-				bool ok = true;
-				size_t off = 0;
-				while (off < flen && ok) {
-					size_t chunk = flen - off;
-					if (chunk > 256U) chunk = 256U;
-					ok = gt_spi_read(gIn.ic.frame_addr + (uint32_t)off, gIn.thpBuf + off, chunk);
-					off += chunk;
-				}
-				size_t need_grid = (size_t)gIn.thp.rows * (size_t)gIn.thp.cols * 2U;
-				if (ok && flen >= GT9976_THP_HDR_LEN + need_grid) {
-					rc = wuji_thp_tracker_process(
-					    &gIn.thp,
-					    reinterpret_cast<const int16_t *>(gIn.thpBuf + GT9976_THP_HDR_LEN),
-					    120, &frame);
+				uint16_t seq = (uint16_t)hdr[1] | ((uint16_t)hdr[2] << 8);
+				bool fresh = irq_low || !gIn.hasThpSeq || (seq != gIn.lastThpSeq) || ((hdr[0] & 0x80U) != 0U);
+				if (fresh) {
+					memcpy(gIn.thpBuf, hdr, GT9976_THP_HDR_LEN);
+					bool ok = true;
+					size_t off = GT9976_THP_HDR_LEN;
+					while (off < flen && ok) {
+						size_t chunk = flen - off;
+						if (chunk > 256U) chunk = 256U;
+						ok = gt_spi_read(gIn.ic.frame_addr + (uint32_t)off, gIn.thpBuf + off, chunk);
+						off += chunk;
+					}
+					/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so IRQ releases & next frame arrives */
+					uint8_t zero = 0;
+					(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
+					gIn.lastThpSeq = seq;
+					gIn.hasThpSeq = true;
+					if (ok) {
+						const int16_t *grid = wuji_goodix_extract_thp_mutual(
+						    gIn.thpBuf, flen, gIn.thp.rows, gIn.thp.cols);
+						if (grid) {
+							rc = wuji_thp_tracker_process(&gIn.thp, grid, 160, &frame);
+							if (rc > 0 && (gIn.swapXy || gIn.invertX || gIn.invertY)) {
+								for (uint8_t i = 0; i < frame.count; i++) {
+									uint16_t dx = frame.pts[i].x, dy = frame.pts[i].y;
+									wuji_touch_map_coords(dx, dy, WUJI_DISP_WIDTH, WUJI_DISP_HEIGHT,
+									    gIn.swapXy, gIn.invertX, gIn.invertY,
+									    &frame.pts[i].x, &frame.pts[i].y);
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -879,12 +900,26 @@ stage_goodix_handshake(bool iovdd_ok, bool avdd_ok, uint8_t rb0)
 		if (gIn.ic.frame_addr != 0U) {
 			uint8_t thp_hdr[GT9976_THP_HDR_LEN];
 			uint16_t flen = 0;
-			if (gt_spi_read(gIn.ic.frame_addr, thp_hdr, sizeof(thp_hdr)) &&
-			    wuji_goodix_check_thp_hdr(thp_hdr, &flen)) {
-				gIn.thpMode = true;
-				wuji_thp_tracker_init(&gIn.thp, gIn.ic.sen_num ? gIn.ic.sen_num : 38U,
-				                      gIn.ic.drv_num ? gIn.ic.drv_num : 24U);
+			memset(thp_hdr, 0, sizeof(thp_hdr));
+			bool thp_ok = gt_spi_read(gIn.ic.frame_addr, thp_hdr, sizeof(thp_hdr)) &&
+			              wuji_goodix_check_thp_hdr(thp_hdr, &flen);
+			if (!thp_ok) {
+				uint8_t zero = 0;
+				(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
+				IOSleep(25);
+				thp_ok = gt_spi_read(gIn.ic.frame_addr, thp_hdr, sizeof(thp_hdr)) &&
+				         wuji_goodix_check_thp_hdr(thp_hdr, &flen);
 			}
+			memcpy(gIn.firstPkt8, thp_hdr, sizeof(gIn.firstPkt8));
+			if (thp_ok) {
+				gIn.thpMode = true;
+				/* TB324ZC mutual matrix: sen_num(44) rows (Y) x drv_num(28) cols (X) */
+				wuji_thp_tracker_init(&gIn.thp,
+				                      gIn.ic.sen_num ? gIn.ic.sen_num : 44U,
+				                      gIn.ic.drv_num ? gIn.ic.drv_num : 28U);
+			}
+		} else {
+			(void)gt_spi_read(gIn.ic.touch_data_addr, gIn.firstPkt8, sizeof(gIn.firstPkt8));
 		}
 		__atomic_store_n(&gIn.chipReady, 1U, __ATOMIC_RELEASE);
 	}
@@ -972,7 +1007,7 @@ wuji_input_dump_summary(void)
 	    irq_lvl, (unsigned)polls,
 	    (int)gIn.s6Apid, (unsigned)gIn.s6Rt, (unsigned)gIn.s6Ok,
 	    (unsigned)h_desc, (unsigned)h_open, (unsigned)h_rep, (unsigned)h_err, h_drv);
-	printf("wuji: in-hw: l4b(ap=%d st=%02x en=%02x md=%02x mv=%u) avdd(st=%02x rt=%02x drv=%02x 40=%02x.%02x.%02x.%02x.%02x) cfg(7=%x 48=%x 49=%x 50=%x 51=%x miso=%d) r14=%02x%02x%02x%02x\n",
+	printf("wuji: in-hw: l4b(ap=%d st=%02x en=%02x md=%02x mv=%u) avdd(st=%02x rt=%02x drv=%02x 40=%02x.%02x.%02x.%02x.%02x) cfg(7=%x 48=%x 49=%x 50=%x 51=%x miso=%d) r14=%02x%02x%02x%02x ic(tx=%u rx=%u cmd=0x%x f=0x%x c=0x%x) pkt=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 	    (int)gIn.l4bApid, (unsigned)gIn.l4bStatus, (unsigned)gIn.l4bEn,
 	    (unsigned)gIn.l4bMode, (unsigned)gIn.l4bMv,
 	    (unsigned)gIn.avddSubtype, (unsigned)gIn.avddStatus, (unsigned)gIn.avddDrv,
@@ -980,7 +1015,13 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.avddRegs[3], (unsigned)gIn.avddRegs[4],
 	    gIn.cfgRst, gIn.cfg48, gIn.cfg49, gIn.cfg50, gIn.cfg51, (int)gIn.misoLvl,
 	    (unsigned)gIn.rawVer4[0], (unsigned)gIn.rawVer4[1],
-	    (unsigned)gIn.rawVer4[2], (unsigned)gIn.rawVer4[3]);
+		(unsigned)gIn.rawVer4[2], (unsigned)gIn.rawVer4[3],
+	    (unsigned)gIn.ic.drv_num, (unsigned)gIn.ic.sen_num,
+	    gIn.ic.cmd_addr, gIn.ic.frame_addr, gIn.ic.touch_data_addr,
+	    (unsigned)gIn.firstPkt8[0], (unsigned)gIn.firstPkt8[1],
+	    (unsigned)gIn.firstPkt8[2], (unsigned)gIn.firstPkt8[3],
+	    (unsigned)gIn.firstPkt8[4], (unsigned)gIn.firstPkt8[5],
+	    (unsigned)gIn.firstPkt8[6], (unsigned)gIn.firstPkt8[7]);
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;

@@ -69,11 +69,20 @@ struct wuji_goodix_version {
 	bool    valid;
 };
 
+#define GT9976_THP_PKG_MUTUAL    0x000AU
+#define GT9976_THP_PKG_SELF      0x0014U
+#define WUJI_THP_MAX_DIM         48U
+
 struct wuji_goodix_ic_info {
 	uint16_t length;
+	uint8_t  info_ver;
 	uint32_t touch_data_addr;
 	uint32_t cmd_addr;
 	uint32_t frame_addr;
+	uint16_t frame_len;
+	uint32_t fw_buf_addr;
+	uint32_t mutual_raw_addr;
+	uint32_t esd_addr;
 	uint16_t max_x;
 	uint16_t max_y;
 	uint8_t  drv_num;
@@ -86,7 +95,7 @@ struct wuji_thp_tracker {
 	uint8_t  cols;
 	uint8_t  base_ready;
 	uint8_t  base_frames;
-	int16_t  baseline[48 * 32];
+	int16_t  baseline[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 	struct wuji_touch_frame prev;
 };
 
@@ -116,8 +125,10 @@ int      wuji_goodix_parse_coord_packet(const uint8_t *pkt, size_t pkt_len,
                                         bool swap_xy, bool invert_x, bool invert_y,
                                         struct wuji_touch_frame *out);
 
-/* Mode B: THP raw-frame header check + 2D mutual-capacitance centroid tracker. */
+/* Mode B: THP raw-frame header check, sub-package 0x000A mutual grid extractor, and 2D centroid tracker. */
 bool     wuji_goodix_check_thp_hdr(const uint8_t hdr[GT9976_THP_HDR_LEN], uint16_t *frame_len_out);
+const int16_t *wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
+                                              uint8_t rows, uint8_t cols);
 void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);
 int      wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
                                   int16_t thresh, struct wuji_touch_frame *out);

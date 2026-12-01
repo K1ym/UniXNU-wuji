@@ -600,3 +600,25 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `570f852dc52695b51d82786228bf4a3fa649429574db6c9039ddb35963eb5a5f`
   - `payload.img` (verbose `-v vc-text=1`): `429b87d49e48c3cd5b9e391b7a9958e163b50429622fda9465beea777a057ad8`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `32c29774d611873a1a953e3534713a26d54cd24cf3d7492dc2c1c68b96d4ca2a`
+
+### r34 (Goodix GT9976N `ic_info` v2 TLV (`ic=229`) + THP `0x000A` mutual sub-package parser + negative mutual-cap polarity + sync clear)
+- Real-hardware `r33` milestone: 100% physical layer bring-up verified on TB324ZC (`L4B_E0 1800mV HPM`, `avdd rt=01 drv=01`, TLMM eGPIO `0x1b40/0x1940`, SPI `S5(1,0xaa)`, `r14=4245524c` `"BERLIN/9976N"`, `ic=229`, `irq=0` data ready), leaving only `ic=229` parsing and THP frame extraction.
+- Offline audit against stock TB324ZC `vendor_a/lib64/libgdix_afe.so` (`init_fw_info`, `print_fw_info`, `convert_fw_info`, `vendor_open_project`), `gt9976n_thp_core.ko` (`goodix_thp_get_frame`, `goodix_poll_rawdata`, `goodix_thp_set_reg`), and `vendor_a/firmware/goodix_test_limits.csv`:
+  1. **`ic_info` v2 TLV (`buf[3] == 2`, `len=229`)**: `rec_type 0x78 p+0x12` was `fw_buffer_addr` (config buffer), NOT `frame_data_addr`! Exact `libgdix_afe.so` TLV layout:
+     - `rec 0x14`: `p[0]=drv_num (28)`, `p[1]=sen_num (44)` (matches `goodix_test_limits.csv` `44 rows x 28 cols`, `72` self channels).
+     - `rec 0x78`: `p+0x00=cmd_addr`, `p+0x12=fw_buffer_addr`.
+     - `rec 0xA0`: `p+0x00=frame_data_addr`, `p+0x04=frame_len`, `p+0x07=touch_data_addr`, `p+0x0F=max_x`, `p+0x11=max_y`.
+     - `rec 0x12C`: `p+0x00=mutual_raw_addr`, `p+0x36=esd_addr`.
+  2. **THP sub-package framing (`goodix_poll_rawdata` `0x109ec..0x10ab8`)**: `GT9976N` boots directly into active THP streaming (`vendor_open_project`/`vendor_afe_start` send zero mode-switch commands). Frame header (`16 B`) has `hdr[10] = sub_pkg_cnt`; sub-packages start at offset `16` with `(u16 len, u16 type)`; **`type 0x000A`** holds the `44 x 28` `int16_t` mutual capacitance grid at **`+12`**! Added `wuji_goodix_extract_thp_mutual()`.
+  3. **Mutual-cap touch polarity & grid capacity**: Raised tracker capacity to `48 x 48` (no `cols > 32` clamp) and switched `wuji_thp_tracker_process()` to `abs(grid - baseline)` (threshold `160` > `100` noise floor) so negative mutual-cap finger drops trigger cleanly; write `0x00` to `frame_addr` after each frame read to clear sync & release `irq=0`.
+  4. **Diagnostics & SPI speed**: Bumped `thpBuf` to `8192 B`, tuned bit-bang SPI half-cycle (`12` nops, `1 us` CS), appended `ic(tx=.. rx=.. cmd=0x.. f=0x.. c=0x..) pkt=<8B hex>` to single-line `wuji: in-hw:`.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99 (`97 + 1 + 1`), 0 late-init leaks.
+  - Gate 2: All 12 `r34/r33/r32` symbols verified in `kernel.macho.amfi`.
+  - Gate 3/4/5/6: Single verbose `payload.img` (`-v vc-text=1 dk=0` + 8-core SMP) verified via `mcopy` (kernel + trustcache + ADT `cpu0..cpu7` + handoff parity).
+  - Gate 7 & 8 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites PASS (`test_wuji_goodix_hid` **36/36**).
+- Artifacts:
+  - `kernel.macho` (raw): `b216eb2aa76f930f0a312255272e5f3cc52622dbbbb325c01c3a2e0997bbd2e5`
+  - `kernel.macho` (AMFI no-PMGR): `0ae30756cf7addcacd6f8e1455d8271816c1771fc0de0198a22696e50f7acca3`
+  - `kernel.macho.adt`: `fa5212112272288275e0a411e4c57e62be8ed454fad319e8d4748b70467fe7f4`
+  - `payload.img` (verbose `-v vc-text=1`): `a2b2fdd11a48349890621d77877e86e10564afc2f56c7acfbd24eb631419f25a`

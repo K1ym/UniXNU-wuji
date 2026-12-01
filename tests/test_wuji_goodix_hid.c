@@ -144,17 +144,17 @@ main(void)
 	vbuf[26] ^= 1U;
 	assert(!wuji_goodix_parse_version(vbuf, &ver));
 
-	/* 3. ic_info (0x10070) TLV + Berlin-D offsets */
+	/* 3. ic_info (0x10070) v1 packed layout (libgdix_afe.so convert_fw_info) */
 	uint8_t ibuf[160];
 	memset(ibuf, 0, sizeof(ibuf));
 	wr_le16(ibuf, 160U);
-	/* TLV record 0 at offset 12 (len 28 -> next @ 40 = 0x28), TLV record 1 @ 0x28 type 0x78 len 0x1E */
-	wr_le32(ibuf + 12, (0x01U << 20) | 28U);
-	ibuf[0x24] = 24U; ibuf[0x25] = 38U;
-	wr_le32(ibuf + 40, (0x78U << 20) | 0x1EU);
-	wr_le32(ibuf + 40 + 0x16, 0x00010400U);
-	wr_le32(ibuf + 0x5C, 0x00010174U);
-	wr_le32(ibuf + 0x70, 0x00010308U);
+	ibuf[3] = 1U; /* v1 packed */
+	ibuf[0x1C] = 24U; ibuf[0x1D] = 38U;
+	/* 5 frequency arrays at 0x20: counts = 1, 2, 0, 0, 0 -> tail starts at 0x20 + 5 + 6 = 0x2B */
+	ibuf[0x20] = 1U; ibuf[0x23] = 2U; ibuf[0x28] = 0U; ibuf[0x29] = 0U; ibuf[0x2A] = 0U;
+	wr_le32(ibuf + 0x2B + 0x00, 0x00010174U); /* cmd_addr */
+	wr_le32(ibuf + 0x2B + 0x18, 0x00010400U); /* frame_addr */
+	wr_le32(ibuf + 0x2B + 0x2C, 0x00010308U); /* touch_data_addr */
 	wr_le16(ibuf + 158, wuji_goodix_sum16(ibuf, 158));
 	struct wuji_goodix_ic_info ic;
 	assert(wuji_goodix_parse_ic_info(ibuf, sizeof(ibuf), &ic));
@@ -262,6 +262,83 @@ main(void)
 	/* Non-eGPIO pins (GPIO 101 Vol+, GPIO 158 IRQ) have bit 11=0 -> bit 12 stays 0 */
 	assert(wuji_tlmm_build_gpio_cfg(0x0003U, false, 3U, 0U) == 0x0003U);
 	assert(wuji_tlmm_build_gpio_cfg(0x0000U, true,  0U, 5U) == 0x0340U);
-	printf("goodix gt9976n + buttons + apple hid tests: 30/30 PASS\n");
+
+	/* 10. Real TB324ZC GT9976N ic_info v2 TLV (len=229, buf[3]==2, rec 0x14/0x78/0xA0/0x12C) */
+	{
+		uint8_t icv2[229];
+		memset(icv2, 0, sizeof(icv2));
+		wr_le16(icv2 + 0, 229U);
+		icv2[3] = 2U; /* info_version_id == 2 -> TLV */
+		size_t off = 12U;
+		/* rec 0x14: len=8, drv=28, sen=44 */
+		wr_le32(icv2 + off, (0x14U << 20) | 8U);
+		icv2[off + 4] = 28U; icv2[off + 5] = 44U;
+		off += 8U;
+		/* rec 0x78: len=26, cmd_addr=0x10174 at p+0, fw_buf=0x11000 at p+0x12 */
+		wr_le32(icv2 + off, (0x78U << 20) | 26U);
+		wr_le32(icv2 + off + 4U + 0x00U, 0x10174U);
+		wr_le32(icv2 + off + 4U + 0x12U, 0x11000U);
+		off += 26U;
+		/* rec 0xA0: len=24, frame_addr=0x10400 at p+0, frame_len=2800 at p+4, touch_data=0x10308 at p+7, max=16000x25600 at p+0x0F */
+		wr_le32(icv2 + off, (0xA0U << 20) | 24U);
+		wr_le32(icv2 + off + 4U + 0x00U, 0x10400U);
+		wr_le16(icv2 + off + 4U + 0x04U, 2800U);
+		wr_le32(icv2 + off + 4U + 0x07U, 0x10308U);
+		wr_le16(icv2 + off + 4U + 0x0FU, 16000U);
+		wr_le16(icv2 + off + 4U + 0x11U, 25600U);
+		off += 24U;
+		/* rec 0x12C: len=64, mutual_raw=0x12000 at p+0, esd=0x1017C at p+0x36 */
+		wr_le32(icv2 + off, (0x12CU << 20) | 64U);
+		wr_le32(icv2 + off + 4U + 0x00U, 0x12000U);
+		wr_le32(icv2 + off + 4U + 0x36U, 0x1017CU);
+		off += 64U;
+		uint16_t csum = wuji_goodix_sum16(icv2, 227U);
+		wr_le16(icv2 + 227U, csum);
+
+		struct wuji_goodix_ic_info parsed;
+		assert(wuji_goodix_parse_ic_info(icv2, sizeof(icv2), &parsed));
+		assert(parsed.valid && parsed.length == 229U && parsed.info_ver == 2U);
+		assert(parsed.drv_num == 28U && parsed.sen_num == 44U);
+		assert(parsed.cmd_addr == 0x10174U && parsed.fw_buf_addr == 0x11000U);
+		assert(parsed.frame_addr == 0x10400U && parsed.frame_len == 2800U);
+		assert(parsed.touch_data_addr == 0x10308U);
+		assert(parsed.max_x == 16000U && parsed.max_y == 25600U);
+		assert(parsed.mutual_raw_addr == 0x12000U && parsed.esd_addr == 0x1017CU);
+	}
+
+	/* 11. GT9976N THP sub-package 0x000A extractor + 44x28 negative mutual-cap finger drop */
+	{
+		static uint8_t pkt[16U + 20U + 12U + 44U * 28U * 2U];
+		memset(pkt, 0, sizeof(pkt));
+		pkt[0] = 0x80U;
+		wr_le16(pkt + 3U, (uint16_t)sizeof(pkt));
+		pkt[10] = 2U; /* 2 sub-packages: 0x0014 self (20B) then 0x000A mutual (12 + 2464B) */
+		wr_le16(pkt + 14U, wuji_goodix_sum16(pkt, 14U));
+		wr_le16(pkt + 16U, 20U);
+		wr_le16(pkt + 18U, GT9976_THP_PKG_SELF);
+		size_t moff = 36U;
+		wr_le16(pkt + moff, (uint16_t)(12U + 44U * 28U * 2U));
+		wr_le16(pkt + moff + 2U, GT9976_THP_PKG_MUTUAL);
+		int16_t *cells = (int16_t *)(pkt + moff + 12U);
+		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
+
+		uint16_t flen = 0;
+		assert(wuji_goodix_check_thp_hdr(pkt, &flen) && flen == sizeof(pkt));
+		const int16_t *mut = wuji_goodix_extract_thp_mutual(pkt, flen, 44U, 28U);
+		assert(mut == cells);
+
+		struct wuji_thp_tracker tr44;
+		wuji_thp_tracker_init(&tr44, 44U, 28U);
+		struct wuji_touch_frame f44;
+		for (int k = 0; k < 4; k++) assert(wuji_thp_tracker_process(&tr44, mut, 160, &f44) == 0);
+		/* Simulate mutual-capacitance finger drop (-800 at center row 22, col 14) */
+		cells[22U * 28U + 14U] = 4200;
+		cells[22U * 28U + 13U] = 4600;
+		cells[22U * 28U + 15U] = 4600;
+		assert(wuji_thp_tracker_process(&tr44, mut, 160, &f44) == 1);
+		assert(f44.count == 1U && f44.pts[0].x > 750U && f44.pts[0].x < 900U);
+		assert(f44.pts[0].y > 1250U && f44.pts[0].y < 1400U);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 36/36 PASS\n");
 	return 0;
 }
