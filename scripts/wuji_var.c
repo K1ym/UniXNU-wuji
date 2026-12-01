@@ -853,26 +853,54 @@ struct wuji_th_reg_snap {
 	uint64_t pc;
 	uint64_t lr;
 	uint64_t fp;
+	uint64_t x0;
+	uint64_t x1;
+	uint64_t x2;
+	uint64_t x3;
+	uint64_t x4;
 };
 
 extern int wuji_snapshot_task_user_regs(task_t task, struct wuji_th_reg_snap *out, int max_threads);
+extern int wuji_lookup_port_peer_pid(task_t task, uint32_t port_name);
 extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_offset_t src_addr, void *dst_p, vm_size_t size);
 
-__attribute__((noinline)) static void
-wuji_dump_task_threads_bt(const char *tag, int pid, int max_threads)
+static void
+wuji_walk_map_frames(vm_map_t map, uint64_t start_fp, uint64_t *frames, int max_frames)
 {
-	static struct wuji_th_reg_snap snaps[6];
+	uint64_t cur_fp = start_fp;
+
+	bzero(frames, (size_t)max_frames * sizeof(uint64_t));
+	for (int fi = 0; fi < max_frames; fi++) {
+		uint64_t pair[2] = { 0, 0 };
+		if (cur_fp < 0x100000000ULL || cur_fp >= 0x0000800000000000ULL ||
+		    (cur_fp & 7ULL) != 0) {
+			break;
+		}
+		if (vm_map_read_user(map, (vm_map_offset_t)cur_fp, pair, sizeof(pair)) != KERN_SUCCESS) {
+			break;
+		}
+		frames[fi] = pair[1];
+		if (pair[0] <= cur_fp) {
+			break;
+		}
+		cur_fp = pair[0];
+	}
+}
+
+__attribute__((noinline)) static void
+wuji_dump_sb_blackbox(int pid)
+{
+	static struct wuji_th_reg_snap snaps[1];
+	static uint64_t frames[16];
+	static char peer_name[32];
 	proc_t p;
 	task_t task;
 	vm_map_t map;
 	uint64_t sr_base = 0;
 	int n;
 
-	if (pid <= 0 || max_threads <= 0) {
+	if (pid <= 0) {
 		return;
-	}
-	if (max_threads > 6) {
-		max_threads = 6;
 	}
 	p = proc_find(pid);
 	if (p == PROC_NULL) {
@@ -883,7 +911,110 @@ wuji_dump_task_threads_bt(const char *tag, int pid, int max_threads)
 		proc_rele(p);
 		return;
 	}
-	n = wuji_snapshot_task_user_regs(task, snaps, max_threads);
+	n = wuji_snapshot_task_user_regs(task, snaps, 1);
+	{
+		vm_shared_region_t sr = vm_shared_region_get(task);
+		if (sr != NULL) {
+			mach_vm_offset_t start_addr = 0;
+			if (vm_shared_region_start_address(sr, &start_addr, task) == KERN_SUCCESS) {
+				sr_base = (uint64_t)start_addr;
+			}
+			vm_shared_region_deallocate(sr);
+		}
+	}
+	map = get_task_map_reference(task);
+	if (n <= 0 || map == VM_MAP_NULL) {
+		if (map != VM_MAP_NULL) {
+			vm_map_deallocate(map);
+		}
+		proc_rele(p);
+		printf("wuji: sb-th[0]: sr=0x%llx (unavailable n=%d)\n", (unsigned long long)sr_base, n);
+		return;
+	}
+
+	/* 1. 16-frame full stack of sb-th[0] (3 lines) */
+	wuji_walk_map_frames(map, snaps[0].fp, frames, 16);
+	printf("wuji: sb-th[0]: sr=0x%llx pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx f4=0x%llx f5=0x%llx\n",
+	    (unsigned long long)sr_base,
+	    (unsigned long long)snaps[0].pc, (unsigned long long)snaps[0].lr,
+	    (unsigned long long)frames[0], (unsigned long long)frames[1],
+	    (unsigned long long)frames[2], (unsigned long long)frames[3],
+	    (unsigned long long)frames[4], (unsigned long long)frames[5]);
+	printf("wuji: sb-th0-mid: f6=0x%llx f7=0x%llx f8=0x%llx f9=0x%llx f10=0x%llx\n",
+	    (unsigned long long)frames[6], (unsigned long long)frames[7],
+	    (unsigned long long)frames[8], (unsigned long long)frames[9],
+	    (unsigned long long)frames[10]);
+	printf("wuji: sb-th0-hi: f11=0x%llx f12=0x%llx f13=0x%llx f14=0x%llx f15=0x%llx\n",
+	    (unsigned long long)frames[11], (unsigned long long)frames[12],
+	    (unsigned long long)frames[13], (unsigned long long)frames[14],
+	    (unsigned long long)frames[15]);
+
+	/* 2. Decode mach_msg header at x0 (+ mach_msg2_trap reg fallback x2/x3/x4) and peer daemon */
+	{
+		uint32_t hdr[6] = { 0, 0, 0, 0, 0, 0 };
+		uint64_t x0 = snaps[0].x0;
+		uint32_t bits, sz, rem, loc;
+		int32_t msgh_id;
+		int peer_pid = -1;
+
+		if (x0 >= 0x100000000ULL && x0 < 0x0000800000000000ULL && (x0 & 3ULL) == 0) {
+			(void)vm_map_read_user(map, (vm_map_offset_t)x0, hdr, sizeof(hdr));
+		}
+		bits = hdr[0] ? hdr[0] : (uint32_t)(snaps[0].x2 & 0xffffffffULL);
+		sz   = hdr[1] ? hdr[1] : (uint32_t)(snaps[0].x2 >> 32);
+		rem  = hdr[2] ? hdr[2] : (uint32_t)(snaps[0].x3 & 0xffffffffULL);
+		loc  = hdr[3] ? hdr[3] : (uint32_t)(snaps[0].x3 >> 32);
+		msgh_id = hdr[5] ? (int32_t)hdr[5] : (int32_t)(snaps[0].x4 >> 32);
+
+		strlcpy(peer_name, "(unknown)", sizeof(peer_name));
+		if (rem != 0) {
+			peer_pid = wuji_lookup_port_peer_pid(task, rem);
+			if (peer_pid > 0) {
+				proc_t pp = proc_find(peer_pid);
+				if (pp != PROC_NULL) {
+					const char *pn = pp->p_name[0] ? pp->p_name : pp->p_comm;
+					if (pn != NULL && pn[0] != '\0') {
+						strlcpy(peer_name, pn, sizeof(peer_name));
+					}
+					proc_rele(pp);
+				}
+			}
+		}
+		printf("wuji: sb-wait: x0=0x%llx opt=0x%llx bits=0x%x sz=%u rem=0x%x loc=0x%x id=%d peer=%s(%d)\n",
+		    (unsigned long long)x0, (unsigned long long)snaps[0].x1,
+		    (unsigned)bits, (unsigned)sz, (unsigned)rem, (unsigned)loc,
+		    (int)msgh_id, peer_name, peer_pid);
+	}
+
+	vm_map_deallocate(map);
+	proc_rele(p);
+}
+
+__attribute__((noinline)) static void
+wuji_dump_bb_blackbox(int pid)
+{
+	static struct wuji_th_reg_snap snaps[16];
+	static uint64_t frames[12];
+	proc_t p;
+	task_t task;
+	vm_map_t map;
+	uint64_t sr_base = 0;
+	uint64_t bb0_f2 = 0, bb0_f3 = 0;
+	int n, printed = 0;
+
+	if (pid <= 0) {
+		return;
+	}
+	p = proc_find(pid);
+	if (p == PROC_NULL) {
+		return;
+	}
+	task = proc_task(p);
+	if (task == TASK_NULL) {
+		proc_rele(p);
+		return;
+	}
+	n = wuji_snapshot_task_user_regs(task, snaps, 16);
 	{
 		vm_shared_region_t sr = vm_shared_region_get(task);
 		if (sr != NULL) {
@@ -896,50 +1027,63 @@ wuji_dump_task_threads_bt(const char *tag, int pid, int max_threads)
 	}
 	map = get_task_map_reference(task);
 	proc_rele(p);
-	if (map == VM_MAP_NULL) {
-		printf("wuji: %s[0]: sr=0x%llx (no map)\n", tag, (unsigned long long)sr_base);
+	if (n <= 0 || map == VM_MAP_NULL) {
+		if (map != VM_MAP_NULL) {
+			vm_map_deallocate(map);
+		}
 		return;
 	}
-	for (int i = 0; i < n; i++) {
-		uint64_t frames[4] = { 0, 0, 0, 0 };
-		uint64_t cur_fp = snaps[i].fp;
-		for (int fi = 0; fi < 4; fi++) {
-			uint64_t pair[2] = { 0, 0 };
-			if (cur_fp < 0x100000000ULL || cur_fp >= 0x0000800000000000ULL ||
-			    (cur_fp & 7ULL) != 0) {
-				break;
-			}
-			if (vm_map_read_user(map, (vm_map_offset_t)cur_fp, pair, sizeof(pair)) != KERN_SUCCESS) {
-				break;
-			}
-			frames[fi] = pair[1];
-			if (pair[0] <= cur_fp) {
-				break;
-			}
-			cur_fp = pair[0];
+
+	/* Capture thread 0 (main CFRunLoop baseline) */
+	wuji_walk_map_frames(map, snaps[0].fp, frames, 12);
+	bb0_f2 = frames[2];
+	bb0_f3 = frames[3];
+
+	/* Scan threads 1..n-1 for non-RunLoop / non-idle-workq blocked threads (max 2) */
+	for (int i = 1; i < n && printed < 2; i++) {
+		if (snaps[i].pc == 0) {
+			continue;
 		}
-		if (i == 0) {
-			printf("wuji: %s[0]: sr=0x%llx pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
-			    tag, (unsigned long long)sr_base,
-			    (unsigned long long)snaps[i].pc, (unsigned long long)snaps[i].lr,
-			    (unsigned long long)frames[0], (unsigned long long)frames[1],
-			    (unsigned long long)frames[2], (unsigned long long)frames[3]);
-		} else {
-			printf("wuji: %s[%d]: pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
-			    tag, i,
-			    (unsigned long long)snaps[i].pc, (unsigned long long)snaps[i].lr,
-			    (unsigned long long)frames[0], (unsigned long long)frames[1],
-			    (unsigned long long)frames[2], (unsigned long long)frames[3]);
+		wuji_walk_map_frames(map, snaps[i].fp, frames, 12);
+		/* Skip idle workq threads (shallow <= 2 frames) */
+		if (frames[0] == 0 || frames[1] == 0 || frames[2] == 0) {
+			continue;
 		}
+		/* Skip CFRunLoop threads matching bb-th[0] mach_msg + CFRunLoop frames */
+		if (snaps[i].pc == snaps[0].pc &&
+		    ((bb0_f2 != 0 && frames[2] == bb0_f2) ||
+		     (bb0_f3 != 0 && frames[3] == bb0_f3))) {
+			continue;
+		}
+		printf("wuji: bb-th[%d]: sr=0x%llx pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx f4=0x%llx f5=0x%llx\n",
+		    i, (unsigned long long)sr_base,
+		    (unsigned long long)snaps[i].pc, (unsigned long long)snaps[i].lr,
+		    (unsigned long long)frames[0], (unsigned long long)frames[1],
+		    (unsigned long long)frames[2], (unsigned long long)frames[3],
+		    (unsigned long long)frames[4], (unsigned long long)frames[5]);
+		printf("wuji: bb-th[%d]-hi: f6=0x%llx f7=0x%llx f8=0x%llx f9=0x%llx f10=0x%llx f11=0x%llx\n",
+		    i, (unsigned long long)frames[6], (unsigned long long)frames[7],
+		    (unsigned long long)frames[8], (unsigned long long)frames[9],
+		    (unsigned long long)frames[10], (unsigned long long)frames[11]);
+		printed++;
+	}
+
+	if (printed == 0) {
+		wuji_walk_map_frames(map, snaps[0].fp, frames, 4);
+		printf("wuji: bb-th[0]: sr=0x%llx pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx (all %d idle/rl)\n",
+		    (unsigned long long)sr_base,
+		    (unsigned long long)snaps[0].pc, (unsigned long long)snaps[0].lr,
+		    (unsigned long long)frames[0], (unsigned long long)frames[1],
+		    (unsigned long long)frames[2], (unsigned long long)frames[3], n);
 	}
 	vm_map_deallocate(map);
 }
 
 __attribute__((noinline)) static void
-wuji_dump_cur_proc_bt(proc_t p, const char *tag)
+wuji_dump_cur_proc_bt(proc_t p, const char *name)
 {
 	if (p != current_proc()) {
-		printf("wuji: %s: non-current proc\n", tag);
+		printf("wuji: crash-bt(%s): non-current proc\n", name);
 		return;
 	}
 	struct arm_saved_state *regs = find_user_regs(current_thread());
@@ -953,15 +1097,15 @@ wuji_dump_cur_proc_bt(proc_t p, const char *tag)
 		vm_shared_region_deallocate(sr);
 	}
 	if (regs == NULL || !is_saved_state64(regs)) {
-		printf("wuji: %s: no arm64 regs sr=0x%llx\n", tag, (unsigned long long)sr_base);
+		printf("wuji: crash-bt(%s): no arm64 regs sr=0x%llx\n", name, (unsigned long long)sr_base);
 		return;
 	}
 	uint64_t pc = (uint64_t)get_saved_state_pc(regs);
 	uint64_t lr = (uint64_t)get_saved_state_lr(regs);
 	uint64_t fp = (uint64_t)get_saved_state_fp(regs);
-	uint64_t frames[4] = { 0, 0, 0, 0 };
+	uint64_t frames[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 	uint64_t cur_fp = fp;
-	for (int fi = 0; fi < 4; fi++) {
+	for (int fi = 0; fi < 8; fi++) {
 		uint64_t pair[2] = { 0, 0 };
 		if (cur_fp < 0x100000000ULL || cur_fp >= 0x0000800000000000ULL ||
 		    (cur_fp & 7ULL) != 0) {
@@ -976,10 +1120,12 @@ wuji_dump_cur_proc_bt(proc_t p, const char *tag)
 		}
 		cur_fp = pair[0];
 	}
-	printf("wuji: %s: pc=0x%llx lr=0x%llx sr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
-	    tag, (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)sr_base,
+	printf("wuji: crash-bt(%s): pc=0x%llx lr=0x%llx sr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx f4=0x%llx f5=0x%llx f6=0x%llx f7=0x%llx\n",
+	    name, (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)sr_base,
 	    (unsigned long long)frames[0], (unsigned long long)frames[1],
-	    (unsigned long long)frames[2], (unsigned long long)frames[3]);
+	    (unsigned long long)frames[2], (unsigned long long)frames[3],
+		(unsigned long long)frames[4], (unsigned long long)frames[5],
+	    (unsigned long long)frames[6], (unsigned long long)frames[7]);
 }
 
 static void
@@ -1034,8 +1180,8 @@ wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1
 		    wuji_bb_sc_head, wuji_bb_sc_count, wuji_bb_enoent_cnt,
 		    bb_ms, bb_delta, bb_thr);
 		if (t_sec == 30U) {
-			wuji_dump_task_threads_bt("sb-th", s.sb, 6);
-			wuji_dump_task_threads_bt("bb-th", s.bb, 1);
+			wuji_dump_sb_blackbox(s.sb);
+			wuji_dump_bb_blackbox(s.bb);
 		}
 	}
 
@@ -1104,10 +1250,10 @@ wuji_record_any_exit(proc_t p, const char *name, int rv, uint64_t code, const ch
 	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
 	printf("wuji: any-exit pid=%d comm=%s sig=%d code=0x%x desc=%s\n",
 	    proc_getpid(p), name, sig, show_code, dstr);
-	if (sig != 0 && !strcmp(name, "mobileactivationd")) {
-		static volatile uint32_t wuji_act_bt_dumped = 0;
-		if (OSCompareAndSwap(0U, 1U, (UInt32 *)&wuji_act_bt_dumped)) {
-			wuji_dump_cur_proc_bt(p, "act-bt");
+	if (sig != 0 && sig != 9) {
+		static volatile SInt32 wuji_any_bt_count = 0;
+		if (OSIncrementAtomic(&wuji_any_bt_count) < 4) {
+			wuji_dump_cur_proc_bt(p, name);
 		}
 	}
 }

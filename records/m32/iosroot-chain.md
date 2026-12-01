@@ -341,3 +341,17 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload.img` SHA-256: `4dc3ec2bf658f541f0c7461e5a7ba4995c250c645aeea6fd44ba6d9ac3a57d37`
 - `kernel.macho` (AMFI-patched) SHA-256: `ca17fc1cd8bf218931b9dd44eb3757e3b8e6baaabe8af7aa6aaaa27afc7aef8d`
 - `kernel.macho.adt` SHA-256: `cdcb10749f853ad317c2c5a54f11b5af95b778615beba3bdeae1129b927df325`
+
+### r20: Symbolized r19 traces + all-in-one black-box (16-frame sb-th0, sb-wait peer, bb non-RL scan, 8-frame crash-bt)
+- Offline symbolization of `r19` (`02b299b`) traces via `tmp/dsc`:
+  - `SpringBoard` `sb-th[0]` blocked inside `libsystem_kernel.dylib` `_mach_msg2_trap -> _mach_msg` <- `libdispatch.dylib +0x35538/+0x358d4` (synchronous XPC/Mach send-and-wait-for-reply).
+  - `backboardd` `bb-th[0]` idle in `CoreFoundation` `CFRunLoop` (`+0x50a6c / +0x500dc`).
+  - `mobileactivationd` `SIGTRAP` at `_main.cold.5` (`0x1001eeac0`: `brk #0x1`, `"Migration failed."`) called from `_main` (`0x100056148`: `_performMigration`).
+- `osfmk/kern/bsd_kern.c` & `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`):
+  - Extended lock-safe `wuji_snapshot_task_user_regs()` to capture `x0..x4` under `task_lock` (immediate unlock) and added `wuji_lookup_port_peer_pid()` via `ipc_object_translate` + `ipc_port_get_receiver_task_locked`.
+  - One-shot `hb t=30s` (`frames <= 10`) black-box: 16-frame `sb-th[0]` (`f0..f15` in 3 lines), `wuji: sb-wait:` decoding `mach_msg_header_t` (`bits/sz/rem/loc/id`) + receiver daemon `peer=<comm>(<pid>)`, and 16-thread `backboardd` scan printing up to 2 non-RunLoop/non-workq 12-frame stacks (or `bb-th[0]` idle summary).
+  - Generalized `crash-bt` in `wuji_record_any_exit()` to print an 8-frame user backtrace (`f0..f7`) for the first 4 distinct processes exiting with `sig != 0 && sig != 9`.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o` wuji helpers < 1 KiB, AMFI `0xb40001e0` + `payload.img` readback + ADT checks PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `e88f5c4d7181131df8ed1949bb5cd130bf45a1e0f0b808cd1ceca93d09b52c4e`
+- `kernel.macho` (AMFI-patched) SHA-256: `f344aec044f156d38c0eae4eef02e17afe1bbb58ad5d4b1d5e6eddae164c6175`
+- `kernel.macho.adt` SHA-256: `9d4d859963054bba81d251e3d9c6e8f9c1b22bf98960a43c8774252d6376a96c`
