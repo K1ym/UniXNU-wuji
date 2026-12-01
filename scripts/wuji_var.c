@@ -90,7 +90,10 @@ struct wuji_dir_item {
 	int                   own_vp;
 };
 
-/* --- Lightweight 8-process UI lifecycle tracer (called from kern_exec / kern_exit) --- */
+/* --- Lightweight UI lifecycle tracer (called from kern_exec / proc_prepareexit) --- */
+extern char native_lookup_log[160][112];
+extern volatile unsigned native_lookup_count;
+
 static int
 wuji_is_ui_proc(const char *name)
 {
@@ -107,10 +110,31 @@ wuji_is_ui_proc(const char *name)
 	       !strcmp(name, "PosterBoard");
 }
 
+static void
+wuji_dump_lsd_lookups(const char *proc_name)
+{
+	unsigned total = native_lookup_count;
+	unsigned printed = 0;
+
+	if (total > 160) {
+		total = 160;
+	}
+	for (unsigned i = 0; i < total && printed < 12; i++) {
+		if (native_lookup_log[i][0] == 'L') {
+			printf("wuji: lookup[%u]: %s\n", printed, native_lookup_log[i]);
+			printed++;
+		}
+	}
+	if (printed == 0) {
+		printf("wuji: lookup (%s): none (total=%u)\n", proc_name, total);
+	}
+}
+
 void wuji_trace_ui_exec(proc_t p);
 void
 wuji_trace_ui_exec(proc_t p)
 {
+	static int remindd_exec_count = 0;
 	const char *name;
 	kauth_cred_t cred;
 	uid_t uid = (uid_t)-1;
@@ -120,7 +144,14 @@ wuji_trace_ui_exec(proc_t p)
 	}
 	name = p->p_name[0] ? p->p_name : p->p_comm;
 	if (!wuji_is_ui_proc(name)) {
-		return;
+		if (name != NULL && !strcmp(name, "remindd")) {
+			if (remindd_exec_count >= 2) {
+				return;
+			}
+			remindd_exec_count++;
+		} else {
+			return;
+		}
 	}
 	cred = kauth_cred_proc_ref(p);
 	if (cred != NOCRED) {
@@ -130,11 +161,15 @@ wuji_trace_ui_exec(proc_t p)
 	printf("wuji: ui-exec pid=%d uid=%u %s\n", proc_getpid(p), (unsigned)uid, name);
 }
 
-void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code);
+void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
 void
-wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code)
+wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc)
 {
+	static int remindd_exit_count = 0;
+	static int lsd_lookup_dumped = 0;
+	static int sb_lookup_dumped = 0;
 	const char *name;
+	const char *dstr;
 	int sig;
 
 	if (p == NULL) {
@@ -142,15 +177,27 @@ wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code)
 	}
 	name = p->p_name[0] ? p->p_name : p->p_comm;
 	if (!wuji_is_ui_proc(name)) {
-		return;
+		if (name != NULL && !strcmp(name, "remindd")) {
+			if (remindd_exit_count >= 2) {
+				return;
+			}
+			remindd_exit_count++;
+		} else {
+			return;
+		}
 	}
 	sig = WTERMSIG(rv);
-	if (ns != 0 || code != 0) {
-		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d ns=%u code=0x%llx\n",
-		    proc_getpid(p), name, (unsigned)rv, sig, ns, (unsigned long long)code);
-	} else {
-		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d\n",
-		    proc_getpid(p), name, (unsigned)rv, sig);
+	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
+	printf("wuji: ui-exit pid=%d %s sig=%d ns=%u code=0x%llx desc=%s\n",
+	    proc_getpid(p), name, sig, ns, (unsigned long long)code, dstr);
+	if (rv != 0) {
+		if (!strcmp(name, "lsd") && !lsd_lookup_dumped) {
+			lsd_lookup_dumped = 1;
+			wuji_dump_lsd_lookups(name);
+		} else if (!strcmp(name, "SpringBoard") && !sb_lookup_dumped) {
+			sb_lookup_dumped = 1;
+			wuji_dump_lsd_lookups(name);
+		}
 	}
 }
 
@@ -750,6 +797,10 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "mobile/tmp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0777 },
 		{ "mobile/Library", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Library/Preferences", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Caches", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Data", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Data/InternalDaemon", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "root", 0, 0, 0755 },
 		{ "root/Library", 0, 0, 0755 },
 		{ "root/Library/Preferences", 0, 0, 0755 },
@@ -760,12 +811,14 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "db", 0, 0, 0755 },
 		{ "db/timezone", 0, 0, 0755 },
 		{ "db/com.apple.xpc.launchd", 0, 0, 0755 },
+		{ "db/lsd", 0, 0, 0755 },
 		{ "dirs_cleaner", 0, 0, 0755 },
 		{ "containers", 0, 0, 0755 },
 		{ "containers/Bundle", 0, 0, 0755 },
 		{ "containers/Data", 0, 0, 0755 },
 		{ "containers/Data/System", 0, 0, 0755 },
 		{ "containers/Data/Application", 0, 0, 0755 },
+		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 		{ "containers/Shared", 0, 0, 0755 },
 		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
 		{ "containers/Temp", 0, 0, 01777 },

@@ -3004,10 +3004,10 @@ index 0000000..3723a03
 +}
 diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
-index 0000000..e5b56f9
+index 0000000..736cf97
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,902 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3100,7 +3100,10 @@ index 0000000..e5b56f9
 +	int                   own_vp;
 +};
 +
-+/* --- Lightweight 8-process UI lifecycle tracer (called from kern_exec / kern_exit) --- */
++/* --- Lightweight UI lifecycle tracer (called from kern_exec / proc_prepareexit) --- */
++extern char native_lookup_log[160][112];
++extern volatile unsigned native_lookup_count;
++
 +static int
 +wuji_is_ui_proc(const char *name)
 +{
@@ -3117,10 +3120,31 @@ index 0000000..e5b56f9
 +	       !strcmp(name, "PosterBoard");
 +}
 +
++static void
++wuji_dump_lsd_lookups(const char *proc_name)
++{
++	unsigned total = native_lookup_count;
++	unsigned printed = 0;
++
++	if (total > 160) {
++		total = 160;
++	}
++	for (unsigned i = 0; i < total && printed < 12; i++) {
++		if (native_lookup_log[i][0] == 'L') {
++			printf("wuji: lookup[%u]: %s\n", printed, native_lookup_log[i]);
++			printed++;
++		}
++	}
++	if (printed == 0) {
++		printf("wuji: lookup (%s): none (total=%u)\n", proc_name, total);
++	}
++}
++
 +void wuji_trace_ui_exec(proc_t p);
 +void
 +wuji_trace_ui_exec(proc_t p)
 +{
++	static int remindd_exec_count = 0;
 +	const char *name;
 +	kauth_cred_t cred;
 +	uid_t uid = (uid_t)-1;
@@ -3130,7 +3154,14 @@ index 0000000..e5b56f9
 +	}
 +	name = p->p_name[0] ? p->p_name : p->p_comm;
 +	if (!wuji_is_ui_proc(name)) {
-+		return;
++		if (name != NULL && !strcmp(name, "remindd")) {
++			if (remindd_exec_count >= 2) {
++				return;
++			}
++			remindd_exec_count++;
++		} else {
++			return;
++		}
 +	}
 +	cred = kauth_cred_proc_ref(p);
 +	if (cred != NOCRED) {
@@ -3140,11 +3171,15 @@ index 0000000..e5b56f9
 +	printf("wuji: ui-exec pid=%d uid=%u %s\n", proc_getpid(p), (unsigned)uid, name);
 +}
 +
-+void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code);
++void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
 +void
-+wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code)
++wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc)
 +{
++	static int remindd_exit_count = 0;
++	static int lsd_lookup_dumped = 0;
++	static int sb_lookup_dumped = 0;
 +	const char *name;
++	const char *dstr;
 +	int sig;
 +
 +	if (p == NULL) {
@@ -3152,15 +3187,27 @@ index 0000000..e5b56f9
 +	}
 +	name = p->p_name[0] ? p->p_name : p->p_comm;
 +	if (!wuji_is_ui_proc(name)) {
-+		return;
++		if (name != NULL && !strcmp(name, "remindd")) {
++			if (remindd_exit_count >= 2) {
++				return;
++			}
++			remindd_exit_count++;
++		} else {
++			return;
++		}
 +	}
 +	sig = WTERMSIG(rv);
-+	if (ns != 0 || code != 0) {
-+		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d ns=%u code=0x%llx\n",
-+		    proc_getpid(p), name, (unsigned)rv, sig, ns, (unsigned long long)code);
-+	} else {
-+		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d\n",
-+		    proc_getpid(p), name, (unsigned)rv, sig);
++	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
++	printf("wuji: ui-exit pid=%d %s sig=%d ns=%u code=0x%llx desc=%s\n",
++	    proc_getpid(p), name, sig, ns, (unsigned long long)code, dstr);
++	if (rv != 0) {
++		if (!strcmp(name, "lsd") && !lsd_lookup_dumped) {
++			lsd_lookup_dumped = 1;
++			wuji_dump_lsd_lookups(name);
++		} else if (!strcmp(name, "SpringBoard") && !sb_lookup_dumped) {
++			sb_lookup_dumped = 1;
++			wuji_dump_lsd_lookups(name);
++		}
 +	}
 +}
 +
@@ -3760,6 +3807,10 @@ index 0000000..e5b56f9
 +		{ "mobile/tmp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0777 },
 +		{ "mobile/Library", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 +		{ "mobile/Library/Preferences", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
++		{ "mobile/Library/Caches", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
++		{ "mobile/Containers", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
++		{ "mobile/Containers/Data", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
++		{ "mobile/Containers/Data/InternalDaemon", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 +		{ "root", 0, 0, 0755 },
 +		{ "root/Library", 0, 0, 0755 },
 +		{ "root/Library/Preferences", 0, 0, 0755 },
@@ -3770,12 +3821,14 @@ index 0000000..e5b56f9
 +		{ "db", 0, 0, 0755 },
 +		{ "db/timezone", 0, 0, 0755 },
 +		{ "db/com.apple.xpc.launchd", 0, 0, 0755 },
++		{ "db/lsd", 0, 0, 0755 },
 +		{ "dirs_cleaner", 0, 0, 0755 },
 +		{ "containers", 0, 0, 0755 },
 +		{ "containers/Bundle", 0, 0, 0755 },
 +		{ "containers/Data", 0, 0, 0755 },
 +		{ "containers/Data/System", 0, 0, 0755 },
 +		{ "containers/Data/Application", 0, 0, 0755 },
++		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 +		{ "containers/Shared", 0, 0, 0755 },
 +		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
 +		{ "containers/Temp", 0, 0, 01777 },
@@ -4764,23 +4817,283 @@ index 353993c..ce9e7c6 100644
  #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
  	boot_progress_stage("SystemOS mount enter");
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 760c339..eb8df45 100644
+index 760c339..dceaebf 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1514,6 +1514,13 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
- 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+@@ -1906,6 +1906,14 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		proc_handle_critical_exit(p, rv);
  	}
- #endif
+ 
 +	{
-+		extern void wuji_trace_ui_exit(proc_t, int, uint32_t, uint64_t);
-+		struct os_reason *wuji_er = exit_reason ? exit_reason : p->p_exit_reason;
++		extern void wuji_trace_ui_exit(proc_t, int, uint32_t, uint64_t, const char *);
 +		wuji_trace_ui_exit(p, rv,
-+		    wuji_er ? wuji_er->osr_namespace : 0,
-+		    wuji_er ? wuji_er->osr_code : 0);
++		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++		    p->p_exit_reason ? p->p_exit_reason->osr_code : 0,
++		    exit_reason_get_string_desc(p->p_exit_reason));
++	}
++
+ 	if (task) {
+ 		corpse_source = vm_map_is_corpse_source(get_task_map(task));
+ 	}
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 10ac956..6b3b8c7 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3422,6 +3422,77 @@ struct vnop_compound_open_args {
+ };
+ #endif /* 0 */
+ 
++/*
++ * Emulate Data Protection class storage on writable mounts without MNT_CPROTECT
++ * (such as tmpfs /private/var and /private/tmp on iPadOS).  Without this,
++ * open_dprotected_np / F_SETPROTECTIONCLASS / F_GETPROTECTIONCLASS / setattrlist
++ * fail with ENOTSUP (45) or report unsupported class, causing daemons such as
++ * lsd, remindd, and PosterBoard to abort.  Persist the requested class in a
++ * native xattr and default unset files/dirs to PROTECTION_CLASS_D (4).
++ */
++#define WUJI_DATAPROTECT_XATTR   "com.unixnu.dataprotect-class"
++#define WUJI_DATAPROTECT_CLASS_D 4U
++
++static int
++wuji_dataprotect_mount_emulated(vnode_t vp)
++{
++	mount_t mp = vp != NULLVP ? vnode_mount(vp) : NULL;
++	return mp != NULL && !(vfs_flags(mp) & MNT_CPROTECT) && !vfs_isrdonly(mp);
++}
++
++static int
++wuji_dataprotect_emulated(vnode_t vp)
++{
++	return wuji_dataprotect_mount_emulated(vp) &&
++	       (vnode_isreg(vp) || vnode_isdir(vp));
++}
++
++static void
++wuji_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t dpclass = 0;
++	size_t size = sizeof(dpclass);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio != NULL) {
++		uio_addiov(uio, CAST_USER_ADDR_T(&dpclass), sizeof(dpclass));
++		if (vn_getxattr(vp, WUJI_DATAPROTECT_XATTR, uio, &size,
++		    XATTR_NOSECURITY | XATTR_NODEFAULT, ctx) != 0 ||
++		    size != sizeof(dpclass) || dpclass == 0 || dpclass > 7) {
++			dpclass = WUJI_DATAPROTECT_CLASS_D;
++		}
++		uio_free(uio);
++	} else {
++		dpclass = WUJI_DATAPROTECT_CLASS_D;
++	}
++	vap->va_dataprotect_class = dpclass;
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++}
++
++static void
++wuji_dataprotect_store(vnode_t vp, uint32_t dpclass, vfs_context_t ctx)
++{
++	uio_t uio;
++	if (dpclass == 0 || dpclass > 7) {
++		dpclass = WUJI_DATAPROTECT_CLASS_D;
++	}
++	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&dpclass), sizeof(dpclass));
++	(void)vn_setxattr(vp, WUJI_DATAPROTECT_XATTR, uio,
++	    XATTR_NOSECURITY | XATTR_NODEFAULT, ctx);
++	uio_free(uio);
++}
++
++static void
++wuji_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	wuji_dataprotect_store(vp, vap->va_dataprotect_class, ctx);
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++}
++
+ int
+ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t flags, int32_t fmode, uint32_t *statusp, struct vnode_attr *vap, vfs_context_t ctx)
+ {
+@@ -3431,6 +3502,8 @@ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t fla
+ 	int want_create;
+ 	uint32_t tmp_status = 0;
+ 	struct componentname *cnp = &ndp->ni_cnd;
++	int wuji_dp_pending = 0;
++	uint32_t wuji_dp_class = 0;
+ 
+ 	want_create = (flags & O_CREAT);
+ 
+@@ -3457,6 +3530,13 @@ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t fla
+ 		panic("Don't want create, but have a vap?");
+ 	}
+ 
++	if (want_create && vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    wuji_dataprotect_mount_emulated(dvp)) {
++		wuji_dp_class = vap->va_dataprotect_class;
++		wuji_dp_pending = 1;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_compound_open_desc.vdesc_offset])(&a);
+ 	if (want_create) {
+ 		if (_err == 0 && *vpp) {
+@@ -3474,6 +3554,16 @@ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t fla
+ 		panic("Filesystem did a create, even though none was requested?");
+ 	}
+ 
++	if (wuji_dp_pending) {
++		if (_err == 0 && did_create && vpp != NULL && *vpp != NULLVP && wuji_dataprotect_emulated(*vpp)) {
++			wuji_dataprotect_store(*vpp, wuji_dp_class, ctx);
++			vap->va_dataprotect_class = wuji_dp_class;
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		} else if (_err != 0) {
++			VATTR_SET(vap, va_dataprotect_class, wuji_dp_class);
++		}
++	}
++
+ 	if (did_create) {
+ #if CONFIG_APPLEDOUBLE
+ 		if (!NATIVE_XATTR(dvp)) {
+@@ -3513,6 +3603,8 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
+ {
+ 	int _err;
+ 	struct vnop_create_args a;
++	int wuji_dp_pending = 0;
++	uint32_t wuji_dp_class = 0;
+ 
+ 	a.a_desc = &vnop_create_desc;
+ 	a.a_dvp = dvp;
+@@ -3521,9 +3613,23 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    wuji_dataprotect_mount_emulated(dvp)) {
++		wuji_dp_class = vap->va_dataprotect_class;
++		wuji_dp_pending = 1;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_create_desc.vdesc_offset])(&a);
+ 	if (_err == 0 && *vpp) {
++		if (wuji_dp_pending && wuji_dataprotect_emulated(*vpp)) {
++			wuji_dataprotect_store(*vpp, wuji_dp_class, ctx);
++			vap->va_dataprotect_class = wuji_dp_class;
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		}
+ 		DTRACE_FSINFO(create, vnode_t, *vpp);
++	} else if (_err != 0 && wuji_dp_pending) {
++		VATTR_SET(vap, va_dataprotect_class, wuji_dp_class);
+ 	}
+ 
+ #if CONFIG_APPLEDOUBLE
+@@ -3727,6 +3833,10 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    wuji_dataprotect_emulated(vp)) {
++		wuji_dataprotect_getattr(vp, vap, ctx);
 +	}
  
- 	/*
- 	 * If a thread in this task has already
+ 	return _err;
+ }
+@@ -3749,13 +3859,26 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ {
+ 	int _err;
+ 	struct vnop_setattr_args a;
++	int wuji_dp_handled = 0;
+ 
+ 	a.a_desc = &vnop_setattr_desc;
+ 	a.a_vp = vp;
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && wuji_dataprotect_emulated(vp)) {
++		wuji_dataprotect_setattr(vp, vap, ctx);
++		wuji_dp_handled = 1;
++		if (vap->va_active == 0) {
++			DTRACE_FSINFO(setattr, vnode_t, vp);
++			return 0;
++		}
++	}
++
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
++	if (_err == 0 && wuji_dp_handled) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	}
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+ #if CONFIG_APPLEDOUBLE
+@@ -4904,6 +5027,8 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
+ {
+ 	int _err;
+ 	struct vnop_mkdir_args a;
++	int wuji_dp_pending = 0;
++	uint32_t wuji_dp_class = 0;
+ 
+ 	a.a_desc = &vnop_mkdir_desc;
+ 	a.a_dvp = dvp;
+@@ -4912,9 +5037,23 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    wuji_dataprotect_mount_emulated(dvp)) {
++		wuji_dp_class = vap->va_dataprotect_class;
++		wuji_dp_pending = 1;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_mkdir_desc.vdesc_offset])(&a);
+ 	if (_err == 0 && *vpp) {
++		if (wuji_dp_pending && wuji_dataprotect_emulated(*vpp)) {
++			wuji_dataprotect_store(*vpp, wuji_dp_class, ctx);
++			vap->va_dataprotect_class = wuji_dp_class;
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		}
+ 		DTRACE_FSINFO(mkdir, vnode_t, *vpp);
++	} else if (_err != 0 && wuji_dp_pending) {
++		VATTR_SET(vap, va_dataprotect_class, wuji_dp_class);
+ 	}
+ #if CONFIG_APPLEDOUBLE
+ 	if (_err == 0 && !NATIVE_XATTR(dvp)) {
+@@ -4936,6 +5075,8 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
+ {
+ 	int _err;
+ 	struct vnop_compound_mkdir_args a;
++	int wuji_dp_pending = 0;
++	uint32_t wuji_dp_class = 0;
+ 
+ 	a.a_desc = &vnop_compound_mkdir_desc;
+ 	a.a_dvp = dvp;
+@@ -4949,9 +5090,23 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
+ #endif /* 0 */
+ 	a.a_reserved = NULL;
+ 
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    wuji_dataprotect_mount_emulated(dvp)) {
++		wuji_dp_class = vap->va_dataprotect_class;
++		wuji_dp_pending = 1;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_compound_mkdir_desc.vdesc_offset])(&a);
+ 	if (_err == 0 && *vpp) {
++		if (wuji_dp_pending && wuji_dataprotect_emulated(*vpp)) {
++			wuji_dataprotect_store(*vpp, wuji_dp_class, ctx);
++			vap->va_dataprotect_class = wuji_dp_class;
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		}
+ 		DTRACE_FSINFO(compound_mkdir, vnode_t, *vpp);
++	} else if (_err != 0 && wuji_dp_pending) {
++		VATTR_SET(vap, va_dataprotect_class, wuji_dp_class);
+ 	}
+ #if CONFIG_APPLEDOUBLE
+ 	if (_err == 0 && !NATIVE_XATTR(dvp)) {
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index dcebcb8..a3669ea 100644
 --- a/bsd/vm/vm_unix.c

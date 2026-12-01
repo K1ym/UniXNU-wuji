@@ -24,6 +24,10 @@ extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescrip
     uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
 extern "C" void native_keystore_probe(void);
+extern "C" volatile uint32_t native_keyevents_stage;
+extern "C" volatile int native_keyevents_status;
+extern "C" volatile uint32_t native_aks_opens;
+extern "C" volatile uint32_t native_aks_calls;
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 
 static IOService *pendingLegacyDisplay;
@@ -237,6 +241,14 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 	if (n == 1 || n == 2 || n == 3 || n == 5 || n == 10 || n == 20 || n == 50) {
 		printf("wuji: fb: frame #%u status=0x%x bytes=%llu\n",
 		    n, (unsigned)status, (unsigned long long)bytes);
+		if (n == 1 || n == 5) {
+			printf("wuji: status aks_stage=%u aks_rc=%d aks_opens=%u aks_calls=%u vsync_hz=%u vsync_start=%llu vsync_arm=%llu vsync_sent=%llu\n",
+			    native_keyevents_stage, native_keyevents_status,
+			    native_aks_opens, native_aks_calls, wuji_vsync_hz,
+			    (unsigned long long)wuji_vsync_events[4],
+			    (unsigned long long)wuji_vsync_events[0],
+			    (unsigned long long)wuji_vsync_events[1]);
+		}
 	} else if (status != kIOReturnSuccess && n <= 8) {
 		printf("wuji: fb: transfer #%u status=0x%x bytes=%llu\n",
 		    n, (unsigned)status, (unsigned long long)bytes);

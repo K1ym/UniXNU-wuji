@@ -163,3 +163,26 @@ Apple Logo. r9 fixes the primary SpringBoard blocker and adds lightweight live d
   exit reason `ns`/`code`), plus one-shot VSYNC active (`wuji: fb: vsync active`), milestone frame
   counts (`#1,2,3,5,10,20,50`), and `wuji: aks: first client open`.
 - Added `vsync=60 vsync-fixed=1` to `board.toml` default `kernel_args` while retaining `vc-text=1`.
+
+## M3-r10 bring-up (2026-12-01 12:15): tmpfs Data Protection emulation + lsd dirs + ui-exit desc/lookup dump
+Device r9 (f0bdee8) reached `Early boot complete`, kept `backboardd` (pid=55, uid=501) alive, and
+streamed continuous 60 Hz frames (`wuji: fb: frame #1/#2/#3/#5 status=0x0 bytes=16384000`), while
+the UI probe isolated the desktop stall to `lsd` (uid=501) looping in `SIGABRT` (`ns=2 code=0x6`)
+and `remindd` crashing repeatedly. r10 changes:
+- `bsd/vfs/kpi_vfs.c` (in `patches/xnu/0002-wuji-ufs-driver.patch`): emulate Data Protection class
+  (`va_dataprotect_class`) on writable mounts without `MNT_CPROTECT` (`/private/var` and
+  `/private/tmp` tmpfs) across `VNOP_COMPOUND_OPEN`, `VNOP_CREATE`, `VNOP_MKDIR`,
+  `VNOP_COMPOUND_MKDIR`, `VNOP_GETATTR`, and `VNOP_SETATTR`, persisting requested classes in native
+  xattr `"com.unixnu.dataprotect-class"` (`XATTR_NOSECURITY | XATTR_NODEFAULT`) and defaulting
+  unset files/dirs to `PROTECTION_CLASS_D` (4) instead of returning `ENOTSUP (45)`.
+- `scripts/wuji_var.c`: pre-create `lsd` required dirs with explicit ownership/modes:
+  `mobile/Library/Caches` (`501:501` `0755`), `mobile/Containers`, `mobile/Containers/Data`,
+  `mobile/Containers/Data/InternalDaemon` (`501:501` `0755`), `containers/Data/InternalDaemon`
+  (`0:0` `0755`), and `db/lsd` (`0:0` `0755`).
+- `bsd/kern/kern_exit.c` & `scripts/wuji_var.c`: move `wuji_trace_ui_exit` into `proc_prepareexit()`
+  and print `exit_reason_get_string_desc(p->p_exit_reason)` (`desc=%s`); on first abnormal exit of
+  `lsd` or `SpringBoard`, dump up to 12 `'L'` failed lookup entries from `native_lookup_log`; add
+  `remindd` exec/exit tracing capped at 2 prints each.
+- `scripts/wuji_legacy_display_probe.cpp`: emit one-line AKS + VSYNC runtime summary
+  (`wuji: status aks_stage=... aks_opens=... aks_calls=... vsync_hz=... vsync_start=... vsync_arm=... vsync_sent=...`)
+  on frames `#1` and `#5`.
