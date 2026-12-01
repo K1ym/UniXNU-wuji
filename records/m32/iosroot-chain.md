@@ -302,3 +302,19 @@ while `x19` (`0x10170a060`) remained intact. Offline disassembly verified `conta
 - `security/mac_base.c` & `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): record up to
   8 deduplicated failing `__mac_syscall` entries `(tag, policy, call, err)` for `cm`/`cms`/`lsd` silently
   and print one `wuji: mac-sys:` line on `lsd` first `SIGABRT` and `frame #5`.
+
+## M3-r17 bring-up (2026-12-01 15:45): tmpfs 3-step VFS_RENAME_SWAP emulation + host unit test
+Device r16 (e18ab6a) exposed the exact ENOTSUP(45) blocker preventing `UMD_INIT` from saving the
+persona manifest (`/private/var/keybags/persona.kb`) and `dirs_cleaner` from swapping `/private/var/tmp`,
+`/private/var/run`, and `/private/var/mobile/tmp`: stock `tmpfs.kext` does not implement `VNOP_RENAMEX`,
+so `VFS_RENAME_SWAP` still returned `ENOTSUP (45)` (while `cms:Sandbox#4=45` was verified against
+`libsystem_sandbox` / `Sandbox.kext` `mpo_policy_syscall` to be `_sandbox_container_path_for_audit_token`,
+which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS_RENAME_SWAP`:
+- `bsd/vfs/kpi_vfs.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): implement `wuji_vn_rename_swap_emul()`
+  in `vn_rename()` when `VNOP_RENAMEX` returns `ENOTSUP` with `VFS_RENAME_SWAP` on a writable mount,
+  performing a deadlock-free 3-step `VNOP_RENAME` swap via a unique `.wuji_swap_<seq>` entry in `fdvp`
+  with full Step-2 and Step-3 rollback, `VROOT`/`EXDEV`/`ENOENT`/`fvp==tvp` guards, and
+  `cache_purge` + `vnode_update_identity` for both files (`persona.kb`) and cross-directory swaps
+  (`dirs_cleaner`).
+- `tests/test_wuji_rename_swap.c`: add 10-case ASan+UBSan host unit test covering same-dir file swap,
+  cross-dir dir swap, Step-2/Step-3 rollback, and all error guards.

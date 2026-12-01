@@ -5554,7 +5554,7 @@ index 760c339..dceaebf 100644
  		corpse_source = vm_map_is_corpse_source(get_task_map(task));
  	}
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 10ac956..572a354 100644
+index 10ac956..76e64ef 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
 @@ -3422,6 +3422,77 @@ struct vnop_compound_open_args {
@@ -5746,25 +5746,145 @@ index 10ac956..572a354 100644
  	DTRACE_FSINFO(setattr, vnode_t, vp);
  
  #if CONFIG_APPLEDOUBLE
-@@ -4483,6 +4606,17 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+@@ -4367,6 +4490,117 @@ VNOP_LINK(vnode_t vp, vnode_t tdvp, struct componentname * cnp, vfs_context_t ct
+ 	return _err;
+ }
+ 
++/*
++ * Emulate VFS_RENAME_SWAP on writable mounts that implement VNOP_RENAME but not
++ * VNOP_RENAMEX (such as stock tmpfs on /private/var).  Uses a 3-step VNOP_RENAME
++ * sequence through a unique temporary name in fdvp with full rollback on error:
++ *   1) fdvp/fcnp   -> fdvp/.wuji_swap_<seq>
++ *   2) tdvp/tcnp   -> fdvp/fcnp
++ *   3) fdvp/.wuji_swap_<seq> -> tdvp/tcnp
++ * Supports both regular files (e.g. UMD_INIT persona.kb) and directories across
++ * parents (e.g. dirs_cleaner swapping /private/var/tmp with /private/var/dirs_cleaner/*).
++ */
++static int
++wuji_vn_rename_swap_emul(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp,
++    vnode_t tdvp, vnode_t tvp, struct componentname *tcnp, vfs_context_t ctx)
++{
++	static volatile SInt32 wuji_swap_seq = 0;
++	char tmp_name[32];
++	int tmp_len;
++	struct componentname f_del, f_ren, t_del, t_ren, tmp_del, tmp_ren;
++	int err, rb_err;
++
++	if (fdvp == NULLVP || tdvp == NULLVP || fvp == NULLVP || tvp == NULLVP) {
++		return ENOENT;
++	}
++	if (fdvp->v_mount != tdvp->v_mount) {
++		return EXDEV;
++	}
++	if (vfs_isrdonly(fdvp->v_mount)) {
++		return ENOTSUP;
++	}
++	if (fvp == tvp) {
++		return 0;
++	}
++	if ((fvp->v_flag & VROOT) || (tvp->v_flag & VROOT) ||
++	    fvp == fdvp || fvp == tdvp || tvp == fdvp || tvp == tdvp) {
++		return EINVAL;
++	}
++
++	uint32_t seq = (uint32_t)OSIncrementAtomic(&wuji_swap_seq) + 1U;
++	tmp_len = snprintf(tmp_name, sizeof(tmp_name), ".wuji_swap_%08x", seq);
++	if (tmp_len <= 0 || tmp_len >= (int)sizeof(tmp_name)) {
++		return EINVAL;
++	}
++
++	f_del = *fcnp;
++	f_del.cn_nameiop = DELETE;
++	f_del.cn_flags = (fcnp->cn_flags & ~HASBUF) | ISLASTCN;
++	f_del.cn_context = ctx;
++	f_del.cn_hash = 0;
++
++	f_ren = f_del;
++	f_ren.cn_nameiop = RENAME;
++
++	t_del = *tcnp;
++	t_del.cn_nameiop = DELETE;
++	t_del.cn_flags = (tcnp->cn_flags & ~HASBUF) | ISLASTCN;
++	t_del.cn_context = ctx;
++	t_del.cn_hash = 0;
++
++	t_ren = t_del;
++	t_ren.cn_nameiop = RENAME;
++
++	bzero(&tmp_ren, sizeof(tmp_ren));
++	tmp_ren.cn_nameiop = RENAME;
++	tmp_ren.cn_flags = ISLASTCN | LOCKLEAF;
++	tmp_ren.cn_context = ctx;
++	tmp_ren.cn_pnbuf = tmp_name;
++	tmp_ren.cn_pnlen = (int)sizeof(tmp_name);
++	tmp_ren.cn_nameptr = tmp_name;
++	tmp_ren.cn_namelen = tmp_len;
++
++	tmp_del = tmp_ren;
++	tmp_del.cn_nameiop = DELETE;
++
++	/* Step 1: fdvp/fcnp -> fdvp/.wuji_swap_<seq> */
++	err = VNOP_RENAME(fdvp, fvp, &f_del, fdvp, NULLVP, &tmp_ren, ctx);
++	if (err != 0) {
++		return err;
++	}
++
++	/* Step 2: tdvp/tcnp -> fdvp/fcnp */
++	err = VNOP_RENAME(tdvp, tvp, &t_del, fdvp, NULLVP, &f_ren, ctx);
++	if (err != 0) {
++		rb_err = VNOP_RENAME(fdvp, fvp, &tmp_del, fdvp, NULLVP, &f_ren, ctx);
++		if (rb_err != 0) {
++			printf("wuji: rename_swap step2 rollback err=%d\n", rb_err);
++		}
++		return err;
++	}
++
++	/* Step 3: fdvp/.wuji_swap_<seq> -> tdvp/tcnp */
++	err = VNOP_RENAME(fdvp, fvp, &tmp_del, tdvp, NULLVP, &t_ren, ctx);
++	if (err != 0) {
++		rb_err = VNOP_RENAME(fdvp, tvp, &f_del, tdvp, NULLVP, &t_ren, ctx);
++		if (rb_err == 0) {
++			rb_err = VNOP_RENAME(fdvp, fvp, &tmp_del, fdvp, NULLVP, &f_ren, ctx);
++		}
++		if (rb_err != 0) {
++			printf("wuji: rename_swap step3 rollback err=%d\n", rb_err);
++		}
++		return err;
++	}
++
++	cache_purge(fvp);
++	cache_purge(tvp);
++	vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, 0,
++	    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
++	vnode_update_identity(tvp, fdvp, fcnp->cn_nameptr, fcnp->cn_namelen, 0,
++	    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
++	return 0;
++}
++
+ errno_t
+ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, struct vnode_attr *fvap,
+     struct vnode *tdvp, struct vnode **tvpp, struct componentname *tcnp, struct vnode_attr *tvap,
+@@ -4483,6 +4717,19 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
  					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
  				}
  			}
-+			if (_err == ENOTSUP && !(flags & VFS_RENAME_SWAP) &&
-+			    !vfs_isrdonly(fdvp->v_mount)) {
-+				/*
-+				 * tmpfs implements VNOP_RENAME but not VNOP_RENAMEX.
-+				 * VFS (renameatx_internal / namei) already enforced
-+				 * VFS_RENAME_EXCL (EEXIST) and VFS_RENAME_NOFOLLOW_ANY,
-+				 * so fall back to VNOP_RENAME for non-SWAP flags while
-+				 * preserving ENOTSUP for VFS_RENAME_SWAP.
-+				 */
-+				_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
++			if (_err == ENOTSUP && !vfs_isrdonly(fdvp->v_mount)) {
++				if (flags & VFS_RENAME_SWAP) {
++					_err = wuji_vn_rename_swap_emul(fdvp, *fvpp, fcnp,
++					    tdvp, *tvpp, tcnp, ctx);
++				} else {
++					/*
++					 * tmpfs implements VNOP_RENAME but not VNOP_RENAMEX.
++					 * VFS (renameatx_internal / namei) already enforced
++					 * VFS_RENAME_EXCL (EEXIST) and VFS_RENAME_NOFOLLOW_ANY.
++					 */
++					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
++				}
 +			}
  		} else {
  			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
  		}
-@@ -4904,6 +5038,8 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
+@@ -4904,6 +5151,8 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
  {
  	int _err;
  	struct vnop_mkdir_args a;
@@ -5773,7 +5893,7 @@ index 10ac956..572a354 100644
  
  	a.a_desc = &vnop_mkdir_desc;
  	a.a_dvp = dvp;
-@@ -4912,9 +5048,23 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
+@@ -4912,9 +5161,23 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
  	a.a_vap = vap;
  	a.a_context = ctx;
  
@@ -5797,7 +5917,7 @@ index 10ac956..572a354 100644
  	}
  #if CONFIG_APPLEDOUBLE
  	if (_err == 0 && !NATIVE_XATTR(dvp)) {
-@@ -4936,6 +5086,8 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
+@@ -4936,6 +5199,8 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
  {
  	int _err;
  	struct vnop_compound_mkdir_args a;
@@ -5806,7 +5926,7 @@ index 10ac956..572a354 100644
  
  	a.a_desc = &vnop_compound_mkdir_desc;
  	a.a_dvp = dvp;
-@@ -4949,9 +5101,23 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
+@@ -4949,9 +5214,23 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
  #endif /* 0 */
  	a.a_reserved = NULL;
  
