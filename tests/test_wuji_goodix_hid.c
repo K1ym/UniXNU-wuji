@@ -438,6 +438,49 @@ main(void)
 		assert(wuji_tlmm_build_func_cfg(0x0940U, 1U, 0U, 2U) == 0x1084U);
 		assert(wuji_tlmm_build_func_cfg(0x0000U, 1U, 0U, 2U) == 0x0084U);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 54/54 PASS\n");
+	/* 13. r37 Real-size 3,402-byte THP4 frame (sub=7) + 3,410-byte SPI TX builder */
+	{
+		static uint8_t tx3410[3402U + GT9976_SPI_RD_PREFIX];
+		size_t txn = wuji_goodix_build_read_tx(0x00010474U, 3402U, tx3410, sizeof(tx3410));
+		assert(txn == 3402U + GT9976_SPI_RD_PREFIX && tx3410[0] == GT9976_SPI_FLAG_RD);
+		assert(tx3410[3] == 0x04U && tx3410[4] == 0x74U);
+
+		/* Realistic 3,402-byte THP4 frame with 7 sub-packages (including 0x000A mutual 44x28) */
+		static uint8_t f3402[3402U];
+		memset(f3402, 0, sizeof(f3402));
+		f3402[0] = 0x80U;
+		wr_le16(f3402 + 1U, 0x055AU); /* head_seq */
+		wr_le16(f3402 + 3U, 3402U);
+		f3402[10] = 7U; /* sub=7 matching real TB324ZC r36 telemetry! */
+		wr_le16(f3402 + 14U, wuji_goodix_sum16(f3402, 14U));
+		size_t off = 16U;
+		/* 5 small aux/self sub-packages before mutual */
+		static const uint16_t aux_lens[5]  = { 32U, 158U, 48U, 64U, 120U };
+		static const uint16_t aux_types[5] = { 0x0001U, 0x0014U, 0x0028U, 0x0046U, 0x044CU };
+		for (int k = 0; k < 5; k++) {
+			wr_le16(f3402 + off, aux_lens[k]);
+			wr_le16(f3402 + off + 2U, aux_types[k]);
+			off += aux_lens[k];
+		}
+		/* 6th sub-package: 0x000A mutual (12 + 2464 + 10 trailer = 2486B) */
+		size_t moff = off;
+		wr_le16(f3402 + off, 2486U);
+		wr_le16(f3402 + off + 2U, GT9976_THP_PKG_MUTUAL);
+		int16_t *g3402 = (int16_t *)(f3402 + off + 12U);
+		for (size_t i = 0; i < 44U * 28U; i++) g3402[i] = 4500;
+		off += 2486U;
+		/* 7th sub-package: remaining aux bytes before 6B tail */
+		size_t rem = 3402U - 6U - off;
+		wr_le16(f3402 + off, (uint16_t)rem);
+		wr_le16(f3402 + off + 2U, 0x0640U);
+		wr_le16(f3402 + 3402U - 6U, 0x055AU); /* matching tail_seq */
+
+		struct wuji_thp_frame_meta m3402;
+		const int16_t *got = wuji_goodix_extract_thp_mutual_ex(f3402, sizeof(f3402), 44U, 28U, &m3402);
+		assert(got == (const int16_t *)(f3402 + moff + 12U));
+		assert(m3402.fail_reason == WUJI_THP_FAIL_NONE && m3402.frame_len == 3402U && m3402.sub_cnt == 7U);
+		assert(m3402.pkg_type == GT9976_THP_PKG_MUTUAL && m3402.mutual_len == 2486U);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 60/60 PASS\n");
 	return 0;
 }

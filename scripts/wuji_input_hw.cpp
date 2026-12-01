@@ -132,8 +132,17 @@ struct WujiInputState {
 	volatile uint32_t thpOkFrames;
 	volatile uint32_t thpTornDrops;
 	volatile uint32_t lastReadUs;
+	/* r37 S5b persistent diagnostics (printed in wuji: in-spi: at hb t=15s) */
+	uint8_t  s5bRc;        /* 0=ok, 1=gcc_cbcr, 2=geni_init, 3=link_fail */
+	uint8_t  s5bCbcrFail;  /* 5-bit mask of CBCRs still halted */
+	uint8_t  s5bLinkRb;    /* link test readback byte on GENI */
+	uint32_t seClkHz;      /* active GCC SE clock (60 MHz GPLL0_OUT_EVEN or 19.2 MHz bi_tcxo) */
+	uint32_t geniHwVer;
 	uint32_t geniFwRev;
 	uint32_t geniIfDis;
+	uint32_t geniDmaEn;
+	int32_t  geniInitRc;
+	volatile int32_t lastGeniRc;
 	uint32_t geniSpeedHz;
 
 	volatile uint32_t tchFrames;
@@ -585,44 +594,68 @@ static uint32_t se19_rd(void *ctx, uint32_t off) { return mmio_rd32(static_cast<
 static void     se19_wr(void *ctx, uint32_t off, uint32_t v) { mmio_wr32(static_cast<volatile uint8_t *>(ctx), off, v); }
 
 static bool
+gcc_rcg2_set(volatile uint8_t *gcc, uint32_t cfg_val)
+{
+	/* Pure integer divider (M=N=D=0, MODE=0 bypass) */
+	mmio_wr32(gcc, kGccQup4S0CfgRcgr, cfg_val);
+	mmio_wr32(gcc, kGccQup4S0CmdRcgr, mmio_rd32(gcc, kGccQup4S0CmdRcgr) | 1U);
+	for (unsigned i = 0; i < 2000U; i++) {
+		if ((mmio_rd32(gcc, kGccQup4S0CmdRcgr) & 1U) == 0U) return true;
+		IODelay(1);
+	}
+	return false;
+}
+
+static bool
 gcc_enable_qup4_se19_clocks(void)
 {
 	printf("wuji: in: S5b gcc-qup4\n");
 	volatile uint8_t *gcc = nullptr;
 	IOMemoryMap *map = map_phys_nc(kGccBase, kGccMapSize, &gcc);
 	if (!map) {
+		gIn.s5bCbcrFail = 0x1FU;
 		printf("wuji: in: S5b gcc map failed\n");
 		return false;
 	}
-	/* Program gcc_qupv3_wrap4_s0_clk_src RCG2 (0xA9014) to 19.2 MHz bi_tcxo (src=0, div=/1, no PLL needed) */
-	mmio_wr32(gcc, kGccQup4S0CfgRcgr, 0U);
-	mmio_wr32(gcc, kGccQup4S0CmdRcgr, mmio_rd32(gcc, kGccQup4S0CmdRcgr) | 1U);
-	for (unsigned i = 0; i < 2000U; i++) {
-		if ((mmio_rd32(gcc, kGccQup4S0CmdRcgr) & 1U) == 0U) break;
-		IODelay(1);
-	}
+
 	/* Vote all 5 QUP4 SE19 clocks in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_3 (0x52018 bits 22..26) */
 	uint32_t vote = mmio_rd32(gcc, kGccQup4VoteReg);
 	mmio_wr32(gcc, kGccQup4VoteReg, vote | kGccQup4VoteMask);
 
-	/* Poll CLK_OFF (bit 31 == 0) on ALL 5 CBCRs before touching QUP4 MMIO (prevents NoC hang!) */
+	/* Verified from gcc-canoe.ko (gcc_parent_map_0 + ftbl_gcc_qupv3_wrap1_s4_clk_src):
+	 * 1st try: CFG_RCGR = 0x609 (GPLL0_OUT_EVEN 300 MHz, hid_div=9 -> /5 = 60 MHz, enables 20/15/10 MHz SPI!)
+	 * Fallback: CFG_RCGR = 0x000 (bi_tcxo 19.2 MHz -> 9.6/4.8 MHz SPI). */
 	static const uint32_t kCbcrs[5] = {
 		kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4CbcrS0
 	};
+	static const struct { uint32_t cfg; uint32_t hz; } kRates[2] = {
+		{ 0x00000609U, 60000000U },
+		{ 0x00000000U, 19200000U },
+	};
 	uint32_t vals[5] = { 0, 0, 0, 0, 0 };
+	uint8_t fail_mask = 0x1FU;
 	bool all_on = false;
-	for (unsigned t = 0; t < 2000U; t++) {
-		all_on = true;
-		for (unsigned k = 0; k < 5U; k++) {
-			vals[k] = mmio_rd32(gcc, kCbcrs[k]);
-			if ((vals[k] & (1U << 31)) != 0U) all_on = false;
+
+	for (unsigned ri = 0; ri < 2U && !all_on; ri++) {
+		if (!gcc_rcg2_set(gcc, kRates[ri].cfg)) continue;
+		for (unsigned t = 0; t < 2000U; t++) {
+			fail_mask = 0U;
+			for (unsigned k = 0; k < 5U; k++) {
+				vals[k] = mmio_rd32(gcc, kCbcrs[k]);
+				if ((vals[k] & (1U << 31)) != 0U) fail_mask |= (uint8_t)(1U << k);
+			}
+			if (fail_mask == 0U) {
+				all_on = true;
+				gIn.seClkHz = kRates[ri].hz;
+				break;
+			}
+			IODelay(1);
 		}
-		if (all_on) break;
-		IODelay(1);
 	}
 	map->release();
-	printf("wuji: in: S5b gcc cbcr=%08x,%08x,%08x,%08x,%08x ok=%d\n",
-	    vals[0], vals[1], vals[2], vals[3], vals[4], all_on ? 1 : 0);
+	gIn.s5bCbcrFail = fail_mask;
+	printf("wuji: in: S5b gcc se=%u cbcr=%08x,%08x,%08x,%08x,%08x fm=0x%x ok=%d\n",
+	    gIn.seClkHz, vals[0], vals[1], vals[2], vals[3], vals[4], (unsigned)fail_mask, all_on ? 1 : 0);
 	return all_on;
 }
 
@@ -697,7 +730,15 @@ static int
 spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 {
 	if (gIn.busMode == kBusGeniFifo) {
-		return geni_spi_transfer(&gIn.geni, tx, rx, len, 0);
+		/* Drive GPIO 51 (CS) manually in software so Goodix [0xF1,addr,dummy,payload] stays in
+		 * one glitch-free CS-low window even when GENI SE_SPI_TRANS_CFG.CS_TOGGLE == 0. */
+		tlmm_set_out(kGpioSpiCs, false);
+		IODelay(1);
+		int rc = geni_spi_transfer(&gIn.geni, tx, rx, len, 0);
+		IODelay(1);
+		tlmm_set_out(kGpioSpiCs, true);
+		__atomic_store_n(&gIn.lastGeniRc, rc, __ATOMIC_RELAXED);
+		return rc;
 	}
 	if (gIn.busMode == kBusGpioSpi) {
 		return gpio_spi_xfer(tx, rx, len);
@@ -905,7 +946,12 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
-		uint32_t ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
+		uint32_t ms;
+		if (gIn.busMode == kBusGeniFifo) {
+			ms = (gIn.hadTouch || irq_low) ? 4U : 8U;
+		} else {
+			ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
+		}
 		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gIn.pollCall, dl);
 	}
@@ -1144,6 +1190,12 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.firstPkt8[2], (unsigned)gIn.firstPkt8[3],
 	    (unsigned)gIn.firstPkt8[4], (unsigned)gIn.firstPkt8[5],
 	    (unsigned)gIn.firstPkt8[6], (unsigned)gIn.firstPkt8[7]);
+	printf("wuji: in-spi: s5b_rc=%u cbcr_fail=0x%x hw_ver=0x%08x fw_rev=0x%08x proto=%u if_dis=0x%x dma_en=0x%x geni_rc=%d rb=0x%02x spi_khz=%u\n",
+	    (unsigned)gIn.s5bRc, (unsigned)gIn.s5bCbcrFail,
+	    gIn.geniHwVer, gIn.geniFwRev, (unsigned)((gIn.geniFwRev >> GENI_FW_PROTO_SHIFT) & 0xFFU),
+	    gIn.geniIfDis, gIn.geniDmaEn,
+	    (gIn.geniInitRc != 0) ? (int)gIn.geniInitRc : (int)__atomic_load_n(&gIn.lastGeniRc, __ATOMIC_RELAXED),
+	    (unsigned)gIn.s5bLinkRb, (unsigned)(gIn.geniSpeedHz / 1000U));
 	const char *cal_bus = (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
 	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u\n",
@@ -1229,63 +1281,93 @@ wuji_input_probe(void)
 		printf("wuji: in: S5 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
 
-	/* S5b: Upgrade to hardware QUP4 SE19 SPI (9.6 MHz -> ~2.3 ms per 2.7 KB THP4 frame < 8.33 ms scan period)
-	 * ONLY after enabling & verifying all 5 GCC QUP4 CBCRs (CLK_OFF == 0). Falls back cleanly to GPIO-SPI on any error. */
-	if (gIn.linkOk && use_geni && gIn.tlmm && gcc_enable_qup4_se19_clocks()) {
-		printf("wuji: in: S5b geni-probe\n");
-		gIn.wrap4Map = map_phys_nc(kQup4WrapBase, kQup4WrapSize, &gIn.wrap4);
-		gIn.se19Map  = map_phys_nc(kQupSe19Base,  kQupSe19Size,  &gIn.se19);
-		bool geni_ok = false;
-		if (gIn.wrap4 && gIn.se19) {
-			uint32_t se_rev = mmio_rd32(gIn.se19, GENI_FW_REVISION_RO);
-			uint32_t if_dis = mmio_rd32(gIn.se19, GENI_IF_DISABLE_RO);
-			uint32_t q_ver  = mmio_rd32(gIn.wrap4, QUPV3_HW_VER_REG);
-			gIn.geniFwRev = se_rev;
-			gIn.geniIfDis = if_dis;
-			printf("wuji: in: S5b se fw=0x%08x ifd=0x%x ver=0x%08x\n", se_rev, if_dis, q_ver);
-			if (((se_rev >> GENI_FW_PROTO_SHIFT) & 0xFFU) == GENI_PROTO_SPI) {
-				/* Pinmux GPIO 48..51 -> func 1 (qup4_se0_l0..l3, 6 mA, no pull, preserving EGPIO_ENABLE bit 12) */
-				tlmm_config_func(kGpioSpiMiso, 1U, 0U, 2U);
-				tlmm_config_func(kGpioSpiMosi, 1U, 0U, 2U);
-				tlmm_config_func(kGpioSpiClk,  1U, 0U, 2U);
-				tlmm_config_func(kGpioSpiCs,   1U, 0U, 2U);
-				IODelay(20);
+	/* S5b: Upgrade to hardware QUP4 SE19 SPI (up to 20 MHz -> ~1.36 ms per 3,402 B THP4 frame!)
+	 * ONLY after enabling & verifying all 5 GCC QUP4 CBCRs (CLK_OFF == 0). Keeps GPIO 51 (CS) in
+	 * software GPIO mode so Goodix CS timing is 100% glitch-free. Falls back cleanly to GPIO-SPI. */
+	gIn.s5bRc = 1U;
+	gIn.s5bLinkRb = 0xFFU;
+	if (gIn.linkOk && use_geni && gIn.tlmm) {
+		if (!gcc_enable_qup4_se19_clocks()) {
+			gIn.s5bRc = 1U; /* gcc_cbcr */
+		} else {
+			printf("wuji: in: S5b geni-probe\n");
+			gIn.wrap4Map = map_phys_nc(kQup4WrapBase, kQup4WrapSize, &gIn.wrap4);
+			gIn.se19Map  = map_phys_nc(kQupSe19Base,  kQupSe19Size,  &gIn.se19);
+			bool geni_ok = false;
+			gIn.s5bRc = 2U; /* geni_init */
+			if (gIn.wrap4 && gIn.se19) {
+				uint32_t se_rev = mmio_rd32(gIn.se19, GENI_FW_REVISION_RO);
+				uint32_t if_dis = mmio_rd32(gIn.se19, GENI_IF_DISABLE_RO);
+				uint32_t dma_en = mmio_rd32(gIn.se19, SE_GENI_DMA_MODE_EN);
+				uint32_t q_ver  = mmio_rd32(gIn.wrap4, QUPV3_HW_VER_REG);
+				gIn.geniHwVer = q_ver;
+				gIn.geniFwRev = se_rev;
+				gIn.geniIfDis = if_dis;
+				gIn.geniDmaEn = dma_en;
+				printf("wuji: in: S5b se fw=0x%08x ifd=0x%x dma=0x%x ver=0x%08x\n", se_rev, if_dis, dma_en, q_ver);
+				uint32_t proto = (se_rev >> GENI_FW_PROTO_SHIFT) & 0xFFU;
+				if (proto == GENI_PROTO_SPI) {
+					/* Mux ONLY GPIO 48..50 (MISO/MOSI/CLK) -> func 1 (qup4_se0_l0..l2, 6 mA, preserving EGPIO bit 12).
+					 * Keep GPIO 51 (CS) as manual software GPIO output HIGH idle! */
+					tlmm_config_func(kGpioSpiMiso, 1U, 0U, 2U);
+					tlmm_config_func(kGpioSpiMosi, 1U, 0U, 2U);
+					tlmm_config_func(kGpioSpiClk,  1U, 0U, 2U);
+					tlmm_config_gpio(kGpioSpiCs,   true, 0U, 5U);
+					tlmm_set_out(kGpioSpiCs, true);
+					IODelay(20);
 
-				memset(&gIn.geni, 0, sizeof(gIn.geni));
-				gIn.geni.se.ctx              = const_cast<uint8_t *>(gIn.se19);
-				gIn.geni.se.rd               = se19_rd;
-				gIn.geni.se.wr               = se19_wr;
-				gIn.geni.se.delay_us         = nullptr; /* Pure spin-poll for full wire-speed FIFO refill */
-				gIn.geni.wrapper.ctx         = const_cast<uint8_t *>(gIn.wrap4);
-				gIn.geni.wrapper.rd          = se19_rd;
-				gIn.geni.wrapper.wr          = se19_wr;
-				gIn.geni.poll_limit          = 5000000U;
-				gIn.geni.poll_only           = 1;
-				gIn.geni.allow_fifo_disabled = 1;
-				int irc = geni_spi_init(&gIn.geni);
-				if (irc == 0 && geni_spi_setup(&gIn.geni, 0U, 0U) == 0) {
-					static const uint32_t kSpeeds[2] = { 9600000U, 4800000U };
-					for (unsigned si = 0; si < 2U && !geni_ok; si++) {
-						if (geni_spi_set_clock(&gIn.geni, kSpeeds[si], 19200000U, 0U) == 0) {
-							gIn.busMode = kBusGeniFifo;
-							uint8_t rb_g = 0xFFU;
-							if (gt_link_test(&rb_g)) {
-								gIn.geniSpeedHz = kSpeeds[si];
-								rb0 = rb_g;
-								geni_ok = true;
-								printf("wuji: in: S5b geni-ok hz=%u rb=0x%02x\n", kSpeeds[si], (unsigned)rb_g);
+					memset(&gIn.geni, 0, sizeof(gIn.geni));
+					gIn.geni.se.ctx              = const_cast<uint8_t *>(gIn.se19);
+					gIn.geni.se.rd               = se19_rd;
+					gIn.geni.se.wr               = se19_wr;
+					gIn.geni.se.delay_us         = nullptr; /* Pure spin-poll for wire-speed FIFO refill */
+					gIn.geni.wrapper.ctx         = const_cast<uint8_t *>(gIn.wrap4);
+					gIn.geni.wrapper.rd          = se19_rd;
+					gIn.geni.wrapper.wr          = se19_wr;
+					gIn.geni.poll_limit          = 5000000U;
+					gIn.geni.poll_only           = 1;
+					gIn.geni.allow_fifo_disabled = 1;
+					int irc = geni_spi_init(&gIn.geni);
+					gIn.geniInitRc = irc;
+					if (irc == 0 && geni_spi_setup(&gIn.geni, 0U, 0U) == 0) {
+						mmio_wr32(gIn.se19, 0x278U /* SE_SPI_PRE_POST_CMD_DLY */, 0U);
+						gIn.s5bRc = 3U; /* link_fail unless one speed passes */
+						static const uint32_t kSpeeds60[4] = { 20000000U, 15000000U, 10000000U, 5000000U };
+						static const uint32_t kSpeeds19[2] = { 9600000U, 4800000U };
+						const uint32_t *speeds = (gIn.seClkHz >= 50000000U) ? kSpeeds60 : kSpeeds19;
+						unsigned nspeeds = (gIn.seClkHz >= 50000000U) ? 4U : 2U;
+						for (unsigned si = 0; si < nspeeds && !geni_ok; si++) {
+							if (geni_spi_set_clock(&gIn.geni, speeds[si], gIn.seClkHz, 0U) == 0) {
+								gIn.busMode = kBusGeniFifo;
+								uint8_t rb_g = 0xFFU;
+								bool lk = gt_link_test(&rb_g);
+								gIn.s5bLinkRb = rb_g;
+								if (lk) {
+									/* Also verify multi-FIFO (>64B) integrity via 256B ic_info readback */
+									uint8_t ic_chk[GT9976_IC_INFO_MAX_LEN];
+									struct wuji_goodix_ic_info tmp_ic;
+									if (gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk)) &&
+									    wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic)) {
+										gIn.geniSpeedHz = speeds[si];
+										rb0 = rb_g;
+										gIn.s5bRc = 0U;
+										geni_ok = true;
+										printf("wuji: in: S5b geni-ok hz=%u rb=0x%02x ic=%u\n",
+										    speeds[si], (unsigned)rb_g, (unsigned)tmp_ic.length);
+									}
+								}
 							}
 						}
+					} else {
+						printf("wuji: in: S5b geni_init err=%d\n", irc);
 					}
-				} else {
-					printf("wuji: in: S5b geni_init err=%d\n", irc);
 				}
 			}
-		}
-		if (!geni_ok) {
-			printf("wuji: in: S5b geni fallback->gpio\n");
-			gpio_spi_init_pins();
-			gIn.busMode = kBusGpioSpi;
+			if (!geni_ok) {
+				printf("wuji: in: S5b geni fallback->gpio rc=%u\n", (unsigned)gIn.s5bRc);
+				gpio_spi_init_pins();
+				gIn.busMode = kBusGpioSpi;
+			}
 		}
 	}
 

@@ -656,3 +656,20 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho` (AMFI no-PMGR): `7a9465c6255aa2d69b2af48ac75be78e8f47648dfc2bc112ce6646dc915fcbcb`
   - `kernel.macho.adt`: `2d76e2578256ff2572fc0d00f81d651997bfd94b0b4ffa7e5271bbdded82e2a0`
   - `payload.img` (verbose `-v vc-text=1`): `9fcb1854bcf760acc7d3c2e5ca4cb356a64e43547aeeee87e49209ada560a966`
+
+### r37 (Fix QcomGeniSpi CS/FIFO bugs + 60 MHz GPLL0_OUT_EVEN -> 20 MHz QUP4 SE19 hardware SPI + persistent `wuji: in-spi:`)
+- Real-hardware `r36` proved zero bus hang (8/8 cores to iPadOS desktop), `gcc_enable_qup4_se19_clocks()` passed, and measured true THP4 frame size `flen=3402 sub=7` (45.055 ms on GPIO-SPI), while `S5b geni fallback->gpio` fired inside `geni_probe`.
+- Offline disassembly of stock TB324ZC `spi-msm-geni.ko`, `spi-geni-qcom.ko`, and `gcc-canoe.ko` pinpointed two exact bugs in `r36` + the 60 MHz SE clock path:
+  1. **Hardware CS0 never asserted (`spi-geni-qcom.ko` `0x1090..0x10a8` vs `GeniSpi.c` line 107)**: `GeniSpi.c` clears `SE_SPI_TRANS_CFG.CS_TOGGLE = 0` without issuing `SPI_CS_ASSERT (0x40000000)` / `SPI_CS_DEASSERT (0x48000000)`, so muxing `GPIO 51` to `qup4_se0_l3` kept CS0 idle HIGH during `gt_link_test()`. Fixed by muxing only `GPIO 48..50` (MISO/MOSI/CLK) to `func=1` (preserving `EGPIO_ENABLE` bit 12) and driving `GPIO 51` (CS) manually in software around `geni_spi_transfer()` with 1 us setup/hold.
+  2. **`GeniSpi.c` TX FIFO overflow & IRQ clear ordering on >64 B transfers (`spi-geni-qcom.ko` `0x13c0..0x1450`)**: `GeniSpi.c` wrote `SE_GENI_M_IRQ_CLEAR` BEFORE `handle_tx()`, causing level-triggered `TX_FIFO_WATERMARK` to re-latch and trigger a double-fill `TX_FIFO_WR_ERR` on multi-FIFO transfers (such as 3,402 B THP4 frames). Fixed in `drivers/QcomGeniSpi/GeniSpi.c` by checking actual `SE_GENI_TX_FIFO_STATUS` free words in `handle_tx()` and clearing `SE_GENI_M_IRQ_CLEAR` AFTER `handle_rx()` + `handle_tx()`. Verified with both `QcomGeniSpi/Test/geni-spi.c` and a strict 16-word-FIFO overflow-enforcing 3,410 B ASan+UBSan loopback test (0 overflows).
+  3. **60 MHz `GPLL0_OUT_EVEN` SE clock (`gcc-canoe.ko` `gcc_parent_map_0` + `ftbl_gcc_qupv3_wrap1_s4_clk_src`)**: `CFG_RCGR = 0x609` (`GPLL0_OUT_EVEN 300 MHz / 5 = 60 MHz`, pure integer divider) enables **20 / 15 / 10 / 5 MHz** SPI SCLK (20 MHz reads 3,402 B in **~1.36 ms**; 15 MHz in **~1.81 ms**), with automatic fallback to `19.2 MHz bi_tcxo` (`9.6 / 4.8 MHz`) and then GPIO-SPI. Each candidate speed verifies both `gt_link_test` AND a 256 B multi-FIFO `ic_info` checksum readback.
+  4. **Persistent bottom telemetry**: Added single-line `wuji: in-spi: s5b_rc=.. cbcr_fail=.. hw_ver=.. fw_rev=.. proto=.. if_dis=.. dma_en=.. geni_rc=.. rb=.. spi_khz=..` right after `wuji: in-hw:` at `hb t=15s`. `WujiHidInput` HID descriptor left 100% untouched.
+- Gate verification:
+  - Gate 1/2: `__mod_init_func` unchanged (`99 = 97+1+1`), `_geni_spi_init`, `_geni_spi_transfer`, `wuji: in-spi:`, `wuji: tch-cal:` verified; ADT `cpu0..cpu7` verified.
+  - Gate 3/4/5/6: Single verbose `payload.img` verified via `mcopy` (kernel + trustcache + ADT + handoff parity).
+  - Gate 7 & 9 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites (`test_wuji_goodix_hid` **60/60**) + `QcomGeniSpi/Test/geni-spi.c` + 3,410 B strict FIFO test ALL PASS.
+- Artifacts:
+  - `kernel.macho` (raw): `7ecedf10b6ae9dfce20c58ce2220f2ec70fe7c5ed52ae0c6bc341efcd7d5bbe0`
+  - `kernel.macho` (AMFI no-PMGR): `4da05e118c22373150c730e5a556b32ccd3066b379aa625f6630fef3e4ea3d4e`
+  - `kernel.macho.adt`: `259bf5acddbeec7a127a4ba8e005faf1c00390a8cd2e1884f4848719132a6abe`
+  - `payload.img` (verbose `-v vc-text=1`): `2450324d5ee4fd4644940ac4e4e5fb3940211ea49cc1461791c2f53e742c7f45`
