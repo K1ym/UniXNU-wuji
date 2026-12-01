@@ -252,3 +252,22 @@ and adds `containermanagerd` / `usermanagerd` visibility:
   record a 16-entry non-`ENOENT` failing-syscall ring for `containermanagerd` (`wuji: cm-syscalls:`),
   and print extended `wuji: procs total=... sb=... rb=... cm=... kb=... bb=... lsd=... um=...` +
   `wuji: status` at `frame #5`, `#10`, and `#20`.
+
+## M3-r14 bring-up (2026-12-01 14:43): tmpfs APFSIOC_MAINTAIN_DIR_STATS compat, containers/Temp 0755, containermanagerd_system tracking & cm path probes
+Device r13 (37fbd0d) confirmed `VNOP_RENAMEX` eliminated all `ENOTSUP (45)` from `containermanagerd`
+and kept all core daemons + `usermanagerd` alive (`total=151 sb=26 rb=27 cm=61 kb=45 bb=55 lsd=185 um=81`),
+while `wuji: cm-syscalls` captured `#242:25` (`fsctl -> ENOTTY`), `#10:1` (`unlink -> EPERM`), and
+`enoent=85`. Offline analysis of `ContainerManagerCommon` (`.25`), `containermanagerd.plist`
+FeatureFlags (`user_system_split=True`), and `com.apple.containermanagerd.system.plist` revealed
+`APFSIOC_MAINTAIN_DIR_STATS (0xc1104a71)` in `enableFastDiskUsageForURL:`, sticky `01777` vs
+`data.dbr` `0755` on `/private/var/containers/Temp`, and split `containermanagerd_system` daemon.
+r14 applies:
+- `bsd/vfs/vfs_syscalls.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): treat
+  `APFSIOC_MAINTAIN_DIR_STATS (0xc1104a71)` returning `ENOTTY` on writable non-`MNT_CPROTECT` mounts
+  (`tmpfs /private/var`) as a harmless no-op (`error = 0`), and invoke zero-spam `containermanagerd` /
+  `containermanagerd_system` path probes on failing `fsctl` (first 5), `EPERM`/`EACCES` `unlink`/`unlinkat`
+  (first 5), and `/private/var/` or `/var/` `ENOENT` in `open`/`stat64`/`lstat64`/`mkdir` (deduped first 8).
+- `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): align `/private/var/containers/Temp`
+  mode to `0755` (matching `data.dbr`), trace `containermanagerd_system` in UI exec/exit and
+  `wuji: procs` (`cms=<pid>`), and implement static-buffered `wuji_cm_log_{fsctl,unlink,enoent}`
+  (keeping `wuji_var.o` peak stack frame at 416 bytes).

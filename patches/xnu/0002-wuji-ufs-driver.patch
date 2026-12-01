@@ -3159,10 +3159,10 @@ index 0000000..3723a03
 +}
 diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
-index 0000000..6ba53bf
+index 0000000..1fe00b4
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,1198 @@
+@@ -0,0 +1,1281 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3278,6 +3278,7 @@ index 0000000..6ba53bf
 +	       !strcmp(name, "lsd") ||
 +	       !strcmp(name, "keybagd") ||
 +	       !strcmp(name, "containermanagerd") ||
++	       !strcmp(name, "containermanagerd_system") ||
 +	       !strcmp(name, "installd") ||
 +	       !strcmp(name, "usermanagerd") ||
 +	       !strcmp(name, "PosterBoard");
@@ -3432,6 +3433,86 @@ index 0000000..6ba53bf
 +	printf(" enoent=%u\n", (unsigned)wuji_cm_enoent_cnt);
 +}
 +
++static int
++wuji_is_cm_proc(proc_t p)
++{
++	const char *name;
++	if (p == NULL) {
++		return 0;
++	}
++	name = p->p_name[0] ? p->p_name : p->p_comm;
++	if (name[0] != 'c' || name[1] != 'o') {
++		return 0;
++	}
++	return !strcmp(name, "containermanagerd") ||
++	       !strcmp(name, "containermanagerd_system");
++}
++
++static char wuji_cm_path_buf[160];
++static char wuji_cm_enoent_seen[8][128];
++static uint32_t wuji_cm_fsctl_logged = 0;
++static uint32_t wuji_cm_unlink_logged = 0;
++static uint32_t wuji_cm_enoent_logged = 0;
++
++void wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath);
++void
++wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath)
++{
++	size_t got = 0;
++	if (wuji_cm_fsctl_logged >= 5U || !wuji_is_cm_proc(p)) {
++		return;
++	}
++	wuji_cm_path_buf[0] = '\0';
++	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
++		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
++	}
++	wuji_cm_fsctl_logged++;
++	printf("wuji: cm-fsctl cmd=0x%lx err=%d path=%s\n", cmd, error, wuji_cm_path_buf);
++}
++
++void wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath);
++void
++wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath)
++{
++	size_t got = 0;
++	if (wuji_cm_unlink_logged >= 5U || !wuji_is_cm_proc(p)) {
++		return;
++	}
++	wuji_cm_path_buf[0] = '\0';
++	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
++		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
++	}
++	wuji_cm_unlink_logged++;
++	printf("wuji: cm-unlink err=%d path=%s\n", error, wuji_cm_path_buf);
++}
++
++void wuji_cm_log_enoent(proc_t p, user_addr_t upath);
++void
++wuji_cm_log_enoent(proc_t p, user_addr_t upath)
++{
++	size_t got = 0;
++	if (wuji_cm_enoent_logged >= 8U || upath == 0 || !wuji_is_cm_proc(p)) {
++		return;
++	}
++	if (copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
++		return;
++	}
++	if (strncmp(wuji_cm_path_buf, "/private/var/", 13) != 0 &&
++	    strncmp(wuji_cm_path_buf, "/var/", 5) != 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < wuji_cm_enoent_logged; i++) {
++		if (!strncmp(wuji_cm_enoent_seen[i], wuji_cm_path_buf,
++		    sizeof(wuji_cm_enoent_seen[0]) - 1)) {
++			return;
++		}
++	}
++	strlcpy(wuji_cm_enoent_seen[wuji_cm_enoent_logged], wuji_cm_path_buf,
++	    sizeof(wuji_cm_enoent_seen[0]));
++	wuji_cm_enoent_logged++;
++	printf("wuji: cm-enoent: %s\n", wuji_cm_path_buf);
++}
++
 +static void
 +wuji_dump_lsd_abrt_diag(proc_t p)
 +{
@@ -3505,7 +3586,7 @@ index 0000000..6ba53bf
 +
 +struct wuji_proc_snap {
 +	uint32_t total;
-+	int sb, rb, cm, kb, bb, lsd, um;
++	int sb, rb, cm, cms, kb, bb, lsd, um;
 +};
 +
 +static int
@@ -3527,6 +3608,8 @@ index 0000000..6ba53bf
 +		s->rb = pid;
 +	} else if (!strcmp(name, "containermanagerd")) {
 +		s->cm = pid;
++	} else if (!strcmp(name, "containermanagerd_system")) {
++		s->cms = pid;
 +	} else if (!strcmp(name, "keybagd")) {
 +		s->kb = pid;
 +	} else if (!strcmp(name, "backboardd")) {
@@ -3547,8 +3630,8 @@ index 0000000..6ba53bf
 +
 +	bzero(&s, sizeof(s));
 +	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
-+	printf("wuji: procs total=%u sb=%d rb=%d cm=%d kb=%d bb=%d lsd=%d um=%d\n",
-+	    s.total, s.sb, s.rb, s.cm, s.kb, s.bb, s.lsd, s.um);
++	printf("wuji: procs total=%u sb=%d rb=%d cm=%d cms=%d kb=%d bb=%d lsd=%d um=%d\n",
++	    s.total, s.sb, s.rb, s.cm, s.cms, s.kb, s.bb, s.lsd, s.um);
 +	if (!wuji_cm_sc_dumped && wuji_cm_sc_count > 0) {
 +		wuji_cm_sc_dumped = 1;
 +		wuji_dump_cm_syscalls();
@@ -4261,7 +4344,7 @@ index 0000000..6ba53bf
 +		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 +		{ "containers/Shared", 0, 0, 0755 },
 +		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
-+		{ "containers/Temp", 0, 0, 01777 },
++		{ "containers/Temp", 0, 0, 0755 },
 +		{ "containers/Temp/System", 0, 0, 0755 },
 +		{ "containers/Temp/Bundle", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
 +		{ "containers/Temp/Data", 0, 0, 0755 },
@@ -5823,3 +5906,154 @@ index 67ea6a8..b2649d4 100644
  //	Now check if we are trying to root on a memory device
  //
  
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 34c921b..bb04fcb 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5088,6 +5088,10 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
+ 	           uap->class, uap->dpflags, AT_FDCWD, AUTH_OPEN_NOAUTHFD, UIO_USERSPACE, retval);
+ }
+ 
++extern void wuji_cm_log_fsctl(proc_t p, u_long cmd, int error, user_addr_t upath);
++extern void wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath);
++extern void wuji_cm_log_enoent(proc_t p, user_addr_t upath);
++
+ static int
+ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+     int fd, enum uio_seg segflg, int *retval)
+@@ -5118,6 +5122,10 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 
+ 	kfree_type(typeof(*__open_data), __open_data);
+ 
++	if (__improbable(error == ENOENT && segflg == UIO_USERSPACE)) {
++		wuji_cm_log_enoent(vfs_context_proc(ctx), path);
++	}
++
+ 	return error;
+ }
+ 
+@@ -6348,16 +6356,21 @@ delete(__unused proc_t p, struct delete_args *uap, __unused int32_t *retval)
+  * Delete a name from the filesystem using POSIX semantics.
+  */
+ int
+-unlink(__unused proc_t p, struct unlink_args *uap, __unused int32_t *retval)
++unlink(proc_t p, struct unlink_args *uap, __unused int32_t *retval)
+ {
+-	return unlinkat_internal(vfs_context_current(), AT_FDCWD, NULLVP,
++	int error = unlinkat_internal(vfs_context_current(), AT_FDCWD, NULLVP,
+ 	           uap->path, UIO_USERSPACE, 0);
++	if (__improbable(error == EPERM || error == EACCES)) {
++		wuji_cm_log_unlink(p, error, uap->path);
++	}
++	return error;
+ }
+ 
+ int
+-unlinkat(__unused proc_t p, struct unlinkat_args *uap, __unused int32_t *retval)
++unlinkat(proc_t p, struct unlinkat_args *uap, __unused int32_t *retval)
+ {
+ 	int unlink_flags = 0;
++	int error;
+ 
+ 	if (uap->flag & ~(AT_REMOVEDIR | AT_REMOVEDIR_DATALESS | AT_SYMLINK_NOFOLLOW_ANY)) {
+ 		return EINVAL;
+@@ -6371,12 +6384,16 @@ unlinkat(__unused proc_t p, struct unlinkat_args *uap, __unused int32_t *retval)
+ 		if (uap->flag & AT_REMOVEDIR_DATALESS) {
+ 			unlink_flags |= VNODE_REMOVE_DATALESS_DIR;
+ 		}
+-		return rmdirat_internal(vfs_context_current(), uap->fd,
++		error = rmdirat_internal(vfs_context_current(), uap->fd,
+ 		           uap->path, UIO_USERSPACE, unlink_flags);
+ 	} else {
+-		return unlinkat_internal(vfs_context_current(), uap->fd,
++		error = unlinkat_internal(vfs_context_current(), uap->fd,
+ 		           NULLVP, uap->path, UIO_USERSPACE, unlink_flags);
+ 	}
++	if (__improbable(error == EPERM || error == EACCES)) {
++		wuji_cm_log_unlink(p, error, uap->path);
++	}
++	return error;
+ }
+ 
+ /*
+@@ -7166,10 +7183,14 @@ stat(__unused proc_t p, struct stat_args *uap, __unused int32_t *retval)
+ }
+ 
+ int
+-stat64(__unused proc_t p, struct stat64_args *uap, __unused int32_t *retval)
++stat64(proc_t p, struct stat64_args *uap, __unused int32_t *retval)
+ {
+-	return fstatat_internal(vfs_context_current(), uap->path, uap->ub,
++	int error = fstatat_internal(vfs_context_current(), uap->path, uap->ub,
+ 	           0, 0, 1, UIO_USERSPACE, AT_FDCWD, 0);
++	if (__improbable(error == ENOENT)) {
++		wuji_cm_log_enoent(p, uap->path);
++	}
++	return error;
+ }
+ 
+ /*
+@@ -7231,10 +7252,14 @@ lstat(__unused proc_t p, struct lstat_args *uap, __unused int32_t *retval)
+ }
+ 
+ int
+-lstat64(__unused proc_t p, struct lstat64_args *uap, __unused int32_t *retval)
++lstat64(proc_t p, struct lstat64_args *uap, __unused int32_t *retval)
+ {
+-	return fstatat_internal(vfs_context_current(), uap->path, uap->ub,
++	int error = fstatat_internal(vfs_context_current(), uap->path, uap->ub,
+ 	           0, 0, 1, UIO_USERSPACE, AT_FDCWD, AT_SYMLINK_NOFOLLOW);
++	if (__improbable(error == ENOENT)) {
++		wuji_cm_log_enoent(p, uap->path);
++	}
++	return error;
+ }
+ 
+ /*
+@@ -9911,12 +9936,17 @@ int
+ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ {
+ 	struct vnode_attr va;
++	int error;
+ 
+ 	VATTR_INIT(&va);
+ 	VATTR_SET(&va, va_mode, (uap->mode & ACCESSPERMS) & ~p->p_fd.fd_cmask);
+ 
+-	return mkdir1at(vfs_context_current(), uap->path, &va, AT_FDCWD,
++	error = mkdir1at(vfs_context_current(), uap->path, &va, AT_FDCWD,
+ 	           UIO_USERSPACE);
++	if (__improbable(error == ENOENT)) {
++		wuji_cm_log_enoent(p, uap->path);
++	}
++	return error;
+ }
+ 
+ int
+@@ -12950,6 +12980,17 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		if (error == ENOTTY && (uint32_t)cmd == 0xc1104a71U) {
++			/*
++			 * APFSIOC_MAINTAIN_DIR_STATS on writable non-CPROTECT mounts
++			 * (tmpfs /private/var): treat as harmless no-op so
++			 * containermanagerd enableFastDiskUsageForURL: succeeds cleanly.
++			 */
++			mount_t mp = vnode_mount(vp);
++			if (mp != NULL && !vfs_isrdonly(mp) && !(vfs_flags(mp) & MNT_CPROTECT)) {
++				error = 0;
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -13019,6 +13060,9 @@ done:
+ 	if (vp) {
+ 		vnode_put(vp);
+ 	}
++	if (__improbable(error != 0)) {
++		wuji_cm_log_fsctl(p, uap->cmd, error, uap->path);
++	}
+ 	return error;
+ }
+ /* ARGSUSED */

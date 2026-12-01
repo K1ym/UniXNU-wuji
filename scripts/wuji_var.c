@@ -113,6 +113,7 @@ wuji_is_ui_proc(const char *name)
 	       !strcmp(name, "lsd") ||
 	       !strcmp(name, "keybagd") ||
 	       !strcmp(name, "containermanagerd") ||
+	       !strcmp(name, "containermanagerd_system") ||
 	       !strcmp(name, "installd") ||
 	       !strcmp(name, "usermanagerd") ||
 	       !strcmp(name, "PosterBoard");
@@ -267,6 +268,86 @@ wuji_dump_cm_syscalls(void)
 	printf(" enoent=%u\n", (unsigned)wuji_cm_enoent_cnt);
 }
 
+static int
+wuji_is_cm_proc(proc_t p)
+{
+	const char *name;
+	if (p == NULL) {
+		return 0;
+	}
+	name = p->p_name[0] ? p->p_name : p->p_comm;
+	if (name[0] != 'c' || name[1] != 'o') {
+		return 0;
+	}
+	return !strcmp(name, "containermanagerd") ||
+	       !strcmp(name, "containermanagerd_system");
+}
+
+static char wuji_cm_path_buf[160];
+static char wuji_cm_enoent_seen[8][128];
+static uint32_t wuji_cm_fsctl_logged = 0;
+static uint32_t wuji_cm_unlink_logged = 0;
+static uint32_t wuji_cm_enoent_logged = 0;
+
+void wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath);
+void
+wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath)
+{
+	size_t got = 0;
+	if (wuji_cm_fsctl_logged >= 5U || !wuji_is_cm_proc(p)) {
+		return;
+	}
+	wuji_cm_path_buf[0] = '\0';
+	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
+		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
+	}
+	wuji_cm_fsctl_logged++;
+	printf("wuji: cm-fsctl cmd=0x%lx err=%d path=%s\n", cmd, error, wuji_cm_path_buf);
+}
+
+void wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath);
+void
+wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath)
+{
+	size_t got = 0;
+	if (wuji_cm_unlink_logged >= 5U || !wuji_is_cm_proc(p)) {
+		return;
+	}
+	wuji_cm_path_buf[0] = '\0';
+	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
+		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
+	}
+	wuji_cm_unlink_logged++;
+	printf("wuji: cm-unlink err=%d path=%s\n", error, wuji_cm_path_buf);
+}
+
+void wuji_cm_log_enoent(proc_t p, user_addr_t upath);
+void
+wuji_cm_log_enoent(proc_t p, user_addr_t upath)
+{
+	size_t got = 0;
+	if (wuji_cm_enoent_logged >= 8U || upath == 0 || !wuji_is_cm_proc(p)) {
+		return;
+	}
+	if (copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
+		return;
+	}
+	if (strncmp(wuji_cm_path_buf, "/private/var/", 13) != 0 &&
+	    strncmp(wuji_cm_path_buf, "/var/", 5) != 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < wuji_cm_enoent_logged; i++) {
+		if (!strncmp(wuji_cm_enoent_seen[i], wuji_cm_path_buf,
+		    sizeof(wuji_cm_enoent_seen[0]) - 1)) {
+			return;
+		}
+	}
+	strlcpy(wuji_cm_enoent_seen[wuji_cm_enoent_logged], wuji_cm_path_buf,
+	    sizeof(wuji_cm_enoent_seen[0]));
+	wuji_cm_enoent_logged++;
+	printf("wuji: cm-enoent: %s\n", wuji_cm_path_buf);
+}
+
 static void
 wuji_dump_lsd_abrt_diag(proc_t p)
 {
@@ -340,7 +421,7 @@ wuji_dump_lsd_abrt_diag(proc_t p)
 
 struct wuji_proc_snap {
 	uint32_t total;
-	int sb, rb, cm, kb, bb, lsd, um;
+	int sb, rb, cm, cms, kb, bb, lsd, um;
 };
 
 static int
@@ -362,6 +443,8 @@ wuji_proc_snap_cb(proc_t p, void *arg)
 		s->rb = pid;
 	} else if (!strcmp(name, "containermanagerd")) {
 		s->cm = pid;
+	} else if (!strcmp(name, "containermanagerd_system")) {
+		s->cms = pid;
 	} else if (!strcmp(name, "keybagd")) {
 		s->kb = pid;
 	} else if (!strcmp(name, "backboardd")) {
@@ -382,8 +465,8 @@ wuji_print_proc_snapshot(void)
 
 	bzero(&s, sizeof(s));
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
-	printf("wuji: procs total=%u sb=%d rb=%d cm=%d kb=%d bb=%d lsd=%d um=%d\n",
-	    s.total, s.sb, s.rb, s.cm, s.kb, s.bb, s.lsd, s.um);
+	printf("wuji: procs total=%u sb=%d rb=%d cm=%d cms=%d kb=%d bb=%d lsd=%d um=%d\n",
+	    s.total, s.sb, s.rb, s.cm, s.cms, s.kb, s.bb, s.lsd, s.um);
 	if (!wuji_cm_sc_dumped && wuji_cm_sc_count > 0) {
 		wuji_cm_sc_dumped = 1;
 		wuji_dump_cm_syscalls();
@@ -1096,7 +1179,7 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 		{ "containers/Shared", 0, 0, 0755 },
 		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
-		{ "containers/Temp", 0, 0, 01777 },
+		{ "containers/Temp", 0, 0, 0755 },
 		{ "containers/Temp/System", 0, 0, 0755 },
 		{ "containers/Temp/Bundle", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
 		{ "containers/Temp/Data", 0, 0, 0755 },
