@@ -76,6 +76,21 @@ struct wuji_tmpfs_args {
 #define WUJI_MOBILE_GID          501U
 #define WUJI_INSTALLD_UID        33U
 #define WUJI_INSTALLD_GID        33U
+#define WUJI_NETWORKD_UID        24U
+#define WUJI_NETWORKD_GID        24U
+#define WUJI_SECURITYD_UID       64U
+#define WUJI_SECURITYD_GID       64U
+#define WUJI_USBMUXD_UID         213U
+#define WUJI_USBMUXD_GID         213U
+#define WUJI_ANALYTICSD_UID      263U
+#define WUJI_ANALYTICSD_GID      263U
+#define WUJI_TIMED_UID           266U
+#define WUJI_TIMED_GID           266U
+#define WUJI_TRUSTD_UID          282U
+#define WUJI_TRUSTD_GID          282U
+#define WUJI_ELIGIBILITYD_UID    297U
+#define WUJI_ELIGIBILITYD_GID    297U
+#define WUJI_SYSTEMUSERS_GID     299U
 
 /* Single heap-allocated scratch context shared across all helpers so no function
  * places large path buffers, I/O buffers, nameidata, or vnode_attr on the 16 KiB
@@ -220,6 +235,11 @@ static uint32_t wuji_act_sc_head = 0;
 static uint32_t wuji_act_sc_count = 0;
 static uint32_t wuji_act_enoent_cnt = 0;
 
+static struct wuji_lsd_sc_entry wuji_sec_sc_ring[16];
+static uint32_t wuji_sec_sc_head = 0;
+static uint32_t wuji_sec_sc_count = 0;
+static uint32_t wuji_sec_enoent_cnt = 0;
+
 volatile uint32_t wuji_var_copy_dirs = 0;
 volatile uint32_t wuji_var_copy_files = 0;
 volatile uint32_t wuji_var_copy_links = 0;
@@ -361,6 +381,27 @@ wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error)
 		wuji_act_sc_head = (wuji_act_sc_head + 1U) & 15U;
 		if (wuji_act_sc_count < 16U) {
 			wuji_act_sc_count++;
+		}
+		return;
+	}
+	if (p->p_name[0] == 's' && p->p_name[1] == 'e' &&
+	    !strcmp(p->p_name, "securityd")) {
+		if (error == ENOENT) {
+			wuji_sec_enoent_cnt++;
+			return;
+		}
+		if (wuji_sec_sc_count > 0) {
+			uint32_t prev = (wuji_sec_sc_head + 15U) & 15U;
+			if (wuji_sec_sc_ring[prev].code == (uint16_t)code &&
+			    wuji_sec_sc_ring[prev].err == (uint16_t)error) {
+				return;
+			}
+		}
+		wuji_sec_sc_ring[wuji_sec_sc_head & 15U].code = (uint16_t)code;
+		wuji_sec_sc_ring[wuji_sec_sc_head & 15U].err = (uint16_t)error;
+		wuji_sec_sc_head = (wuji_sec_sc_head + 1U) & 15U;
+		if (wuji_sec_sc_count < 16U) {
+			wuji_sec_sc_count++;
 		}
 	}
 }
@@ -807,7 +848,7 @@ wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
 
 struct wuji_hb_snap {
 	int total;
-	int sb, bb, rb, lsd, inst, icn, act, bud;
+	int sb, bb, rb, lsd, inst, icn, act, sec, bud;
 };
 
 static int
@@ -839,6 +880,8 @@ wuji_hb_snap_cb(proc_t p, void *arg)
 		s->icn = pid;
 	} else if (!strcmp(name, "mobileactivationd")) {
 		s->act = pid;
+	} else if (!strcmp(name, "securityd")) {
+		s->sec = pid;
 	} else if (!strcmp(name, "Setup") || !strcmp(name, "PurpleBuddy")) {
 		s->bud = pid;
 	}
@@ -1182,6 +1225,8 @@ wuji_dump_cur_proc_bt(proc_t p, const char *name)
 	if (!strcmp(name, "mobileactivationd")) {
 		wuji_dump_proc_sc_ring("act-syscalls", wuji_act_sc_ring,
 		    wuji_act_sc_head, wuji_act_sc_count, wuji_act_enoent_cnt, 0, 0, 0);
+		wuji_dump_proc_sc_ring("sec-syscalls", wuji_sec_sc_ring,
+		    wuji_sec_sc_head, wuji_sec_sc_count, wuji_sec_enoent_cnt, 0, 0, 0);
 		uint32_t n = wuji_act_enoent_count;
 		uint32_t st = (n < 8U) ? 0U : wuji_act_enoent_head;
 		for (uint32_t i = 0; i < n; i++) {
@@ -1213,9 +1258,9 @@ wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1
 	bzero(&s, sizeof(s));
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_hb_snap_cb, &s, NULL, NULL);
 
-	printf("wuji: hb t=%us frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d bud=%d\n",
+	printf("wuji: hb t=%us frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
 	    (unsigned)t_sec, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
-	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.bud);
+	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud);
 
 	wuji_sample_proc_cpu(s.sb, &sb_ms, &sb_thr);
 	wuji_sample_proc_cpu(s.bb, &bb_ms, &bb_thr);
@@ -1977,7 +2022,8 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 
 	static const struct { const char *path; uid_t uid; gid_t gid; int mode; } dirs[] = {
 		{ "keybags", 0, 0, 0755 },
-		{ "Keychains", 0, 0, 0755 },
+		{ "Keychains", WUJI_SECURITYD_UID, WUJI_SYSTEMUSERS_GID, 0775 },
+		{ "Keychains/Analytics", WUJI_SECURITYD_UID, WUJI_SYSTEMUSERS_GID, 0775 },
 		{ "installd", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
 		{ "mobile", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/tmp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0777 },
@@ -2027,12 +2073,14 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "db/com.apple.xpc.launchd/config", 0, 0, 0755 },
 		{ "db/lsd", 0, 0, 0755 },
 		{ "db/Sandbox", 0, 0, 0700 },
-		{ "db/lockdown", 0, 0, 0700 },
-		{ "db/os_eligibility", 0, 0, 0755 },
-		{ "db/eligibilityd", 0, 0, 0755 },
+		{ "db/lockdown", WUJI_USBMUXD_UID, WUJI_USBMUXD_GID, 0755 },
+		{ "db/os_eligibility", WUJI_ELIGIBILITYD_UID, WUJI_ELIGIBILITYD_GID, 0755 },
+		{ "db/eligibilityd", WUJI_ELIGIBILITYD_UID, WUJI_ELIGIBILITYD_GID, 0755 },
 		{ "db/biome", 0, 0, 0751 },
 		{ "db/diagnostics", 0, 0, 0751 },
-		{ "db/timed", 0, 0, 0750 },
+		{ "db/timed", WUJI_TIMED_UID, WUJI_TIMED_GID, 0750 },
+		{ "db/analyticsd", WUJI_ANALYTICSD_UID, WUJI_ANALYTICSD_GID, 0755 },
+		{ "networkd", WUJI_NETWORKD_UID, WUJI_NETWORKD_GID, 0755 },
 		{ "db/systemstats", 0, 0, 0755 },
 		{ "dirs_cleaner", 0, 0, 0755 },
 		{ "containers", 0, 0, 0755 },
@@ -2069,7 +2117,7 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "datamigrator", 0, 0, 0755 },
 		{ "folders", 0, 0, 0755 },
 		{ "protected", 0, 0, 0755 },
-		{ "protected/trustd", 0, 0, 0755 },
+		{ "protected/trustd", WUJI_TRUSTD_UID, WUJI_TRUSTD_GID, 0755 },
 		{ "vm", 0, 0, 0755 },
 		{ "msgs", 0, 0, 0755 },
 		{ "audit", 0, 0, 0700 },

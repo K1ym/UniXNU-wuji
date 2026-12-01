@@ -377,3 +377,13 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload.img` SHA-256: `75dd9315eacaf629974b2d57d83049d169ed5dace3b1ea322384f2abf44a7120`
 - `kernel.macho` (AMFI-patched) SHA-256: `490745882e005081465417267378b183af72416ece712a3d7272a70283cbdcc1`
 - `kernel.macho.adt` SHA-256: `a20a4153b4133bf810b188b70d2d1e812639e9a249d755b6c0b4d0fb5fdbac92`
+
+### r23: Fix /private/var/Keychains (_securityd) & system daemon directory ownership to unblock Keychain / mobileactivationd
+- Real-hardware `r22` (`df76dd8`) photo proved `mobileactivationd` passed `-[DeviceType init]` (`act-enoent[7]: /AppleInternal/Lockdown/.hactivateoff`) and `Library/ucrt` `mkdirat (#475:17 EEXIST)`, then failed inside `_perform_sydro_data_migration_tasks` at `_load_certificate -> SecItemCopyMatching()` because `/private/var/Keychains` was root-owned (`0:0 0755`) while `securityd` runs as `_securityd (64:64)` / `mobile (501)` (matching upstream `fajita.md` Keychains owner fix).
+- `scripts/wuji_var.c` & `patches/xnu/0002-wuji-ufs-driver.patch`:
+  - Changed `Keychains` and `Keychains/Analytics` to `64:299 0775` (`_securityd:systemusers`, writable by both `_securityd` and `mobile`), `protected/trustd` to `282:282 0755` (`_trustd`), `db/timed` to `266:266 0750` (`_timed`), `db/eligibilityd` & `db/os_eligibility` to `297:297 0755` (`_eligibilityd`), `db/lockdown` to `213:213 0755` (`_usbmuxd`), `db/analyticsd` to `263:263 0755`, `networkd` to `24:24 0755`.
+  - Added `sec=%d` (`securityd` PID) to `wuji: hb` and zero-spam `sec-syscalls` fallback dumped only if `mobileactivationd` crashes.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o`=64 B / `kpi_vfs.o`=448 B, AMFI `0xb40001e0` + `payload.img` readback OK, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `675fb72b641978d9e9aa3b033be47f25ec178893fdac078760d3a95c705bf111`
+- `kernel.macho` (AMFI-patched) SHA-256: `3140c5c9d01bf8a4e546e5197401d26c7f7e76d3fde3393d029fae7c286ddf9d`
+- `kernel.macho.adt` SHA-256: `5824e6c3282e2e5a5237c50f88322999fa5e921495e9a350adcdc2dca6c3f086`
