@@ -413,3 +413,18 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload-clean.img` (8-core SMP, clean screen) SHA-256: `4c30f7e9c1e90757ad91f04a338a083658c066a4bae819dafe5d7c9f3ded58e2`
 - `kernel.macho` (AMFI-patched) SHA-256: `97420ee59bb7a3ccbaeb25d036274ca1984013ce2c2948f5e312678e6ae2497f`
 - `kernel.macho.adt` SHA-256: `08cb64574c199ff2a5d21e07daaa54b6b2104f0a8f0b3e918d890a8e880bae34`
+
+### r26 (SMP native GICv3 SGI + smp-gic=1, fix Mutex interlock timeout on CPU 1)
+- Root cause of r25 CPU 1 `panic(cpu 1 caller 0xfffffff007a1fcb8): Mutex interlock timeout ... @lock_mtx.c:327`:
+  - `0xfffffff007a1fcb8` = `lck_mtx_ilk_timeout_panic` (`osfmk/kern/lock_mtx.c:327`, `lock_panic_timeout = 0xc00000` = `12582912` ticks @ 19.2 MHz in `osfmk/arm/locks_arm.c:106`).
+  - `r25` passed `armcpu-spi-ipi=1` (software-pended GICD SPI `1008..1015`), which are unroutable on SM8850 Oryon 6+2, dropping cross-CPU IPIs and stalling mutex interlock owners.
+  - Audited `drivers/ArmCpu/ArmCpu.cpp` and upstream SM8750 Oryon 6+2 reference (`docs/devices/oneplus13t.md`): `ArmCpu::signalCPU` already encodes full 32-bit `ICC_SGI1R_EL1` affinity including `Aff2` (`[39:32]`), and `wakeRedistributor` matches full `GICR_TYPER` affinity.
+- Fixes:
+  - `board.toml`: replaced `armcpu-spi-ipi=1` with `smp-gic=1` (`smp=1 smp-gic=1 armcpu-self-ipi=1 cpus=8 armcpu-diagnostics=1`), matching `oneplus13t` native GICv3 SGI + CPU 0 pre-PSCI remote GICR setup (`IGROUPR0`, `ISENABLER0` for SGI 0 + Timer PPI 27).
+  - `scripts/wuji_var.c` (synced to `0002-wuji-ufs-driver.patch`): added 1-line SMP status `wuji: smp: online=%u ipi=%llu/%llu` (`processor_avail_count`, `armcpu_ipi_sent`, `armcpu_ipi_interrupts`) in `wuji_print_proc_snapshot()`.
+- Artifacts:
+  - `kernel.macho` (raw): `1cde2219adc729a3f535c38bdb73be66cb14ff308f22fa62bd54b7db20b40420`
+  - `kernel.macho` (AMFI no-PMGR): `e8866069ff250b57a864865d6c75c65908c5f792449c0c5255df033bec024aef`
+  - `kernel.macho.adt`: `49c3dddb1763e36dc387e7b4f59e52124501bd642db1096bddefde5a3dea5835`
+  - `payload.img` (verbose `-v vc-text=1`): `6e7f7a0b1e7abf5e9221f1cd2906771943544d45bbeac6861fcd857ab912472a`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `732d1fc922fced90b1943be66abad6b74c4574c01e235f367f4b4a33c780259b`

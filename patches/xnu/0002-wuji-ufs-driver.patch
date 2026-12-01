@@ -3161,7 +3161,7 @@ diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,2226 @@
+@@ -0,0 +1,2236 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3965,6 +3965,10 @@ new file mode 100644
 +	return PROC_RETURNED;
 +}
 +
++extern uint32_t processor_avail_count;
++extern volatile uint64_t armcpu_ipi_sent;
++extern volatile uint64_t armcpu_ipi_interrupts;
++
 +void wuji_print_proc_snapshot(void);
 +void
 +wuji_print_proc_snapshot(void)
@@ -3975,6 +3979,10 @@ new file mode 100644
 +	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
 +	printf("wuji: procs total=%u sb=%d rb=%d cm=%d cms=%d kb=%d bb=%d lsd=%d um=%d\n",
 +	    s.total, s.sb, s.rb, s.cm, s.cms, s.kb, s.bb, s.lsd, s.um);
++	printf("wuji: smp: online=%u ipi=%llu/%llu\n",
++	    (unsigned)processor_avail_count,
++	    (unsigned long long)armcpu_ipi_sent,
++	    (unsigned long long)armcpu_ipi_interrupts);
 +	if (!wuji_cm_sc_dumped && wuji_cm_sc_count > 0) {
 +		wuji_cm_sc_dumped = 1;
 +		wuji_dump_cm_syscalls();
@@ -3987,6 +3995,8 @@ new file mode 100644
 +extern volatile uint32_t armcpu_smp_step[8];
 +extern volatile uint32_t armcpu_smp_fail[8];
 +extern volatile int32_t armcpu_smp_psci_rc[8];
++extern volatile uint64_t armcpu_ipi_sent;
++extern volatile uint64_t armcpu_ipi_interrupts;
 +
 +static uint32_t
 +wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
