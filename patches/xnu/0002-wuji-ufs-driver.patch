@@ -3161,7 +3161,7 @@ diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,1798 @@
+@@ -0,0 +1,1942 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3204,6 +3204,7 @@ new file mode 100644
 +#include <mach/vm_param.h>
 +#include <mach/arm/thread_status.h>
 +#include <arm/thread.h>
++#include <vm/vm_map.h>
 +#include <vm/vm_shared_region.h>
 +
 +#include "wuji_var_seed_plists.h"
@@ -4012,6 +4013,139 @@ new file mode 100644
 +static int wuji_hb_prev_sb_pid = 0;
 +static int wuji_hb_prev_bb_pid = 0;
 +
++struct wuji_th_reg_snap {
++	uint64_t pc;
++	uint64_t lr;
++	uint64_t fp;
++};
++
++extern int wuji_snapshot_task_user_regs(task_t task, struct wuji_th_reg_snap *out, int max_threads);
++extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_offset_t src_addr, void *dst_p, vm_size_t size);
++
++__attribute__((noinline)) static void
++wuji_dump_task_threads_bt(const char *tag, int pid, int max_threads)
++{
++	static struct wuji_th_reg_snap snaps[6];
++	proc_t p;
++	task_t task;
++	vm_map_t map;
++	uint64_t sr_base = 0;
++	int n;
++
++	if (pid <= 0 || max_threads <= 0) {
++		return;
++	}
++	if (max_threads > 6) {
++		max_threads = 6;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return;
++	}
++	task = proc_task(p);
++	if (task == TASK_NULL) {
++		proc_rele(p);
++		return;
++	}
++	n = wuji_snapshot_task_user_regs(task, snaps, max_threads);
++	{
++		vm_shared_region_t sr = vm_shared_region_get(task);
++		if (sr != NULL) {
++			mach_vm_offset_t start_addr = 0;
++			if (vm_shared_region_start_address(sr, &start_addr, task) == KERN_SUCCESS) {
++				sr_base = (uint64_t)start_addr;
++			}
++			vm_shared_region_deallocate(sr);
++		}
++	}
++	map = get_task_map_reference(task);
++	proc_rele(p);
++	if (map == VM_MAP_NULL) {
++		printf("wuji: %s[0]: sr=0x%llx (no map)\n", tag, (unsigned long long)sr_base);
++		return;
++	}
++	for (int i = 0; i < n; i++) {
++		uint64_t frames[4] = { 0, 0, 0, 0 };
++		uint64_t cur_fp = snaps[i].fp;
++		for (int fi = 0; fi < 4; fi++) {
++			uint64_t pair[2] = { 0, 0 };
++			if (cur_fp < 0x100000000ULL || cur_fp >= 0x0000800000000000ULL ||
++			    (cur_fp & 7ULL) != 0) {
++				break;
++			}
++			if (vm_map_read_user(map, (vm_map_offset_t)cur_fp, pair, sizeof(pair)) != KERN_SUCCESS) {
++				break;
++			}
++			frames[fi] = pair[1];
++			if (pair[0] <= cur_fp) {
++				break;
++			}
++			cur_fp = pair[0];
++		}
++		if (i == 0) {
++			printf("wuji: %s[0]: sr=0x%llx pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
++			    tag, (unsigned long long)sr_base,
++			    (unsigned long long)snaps[i].pc, (unsigned long long)snaps[i].lr,
++			    (unsigned long long)frames[0], (unsigned long long)frames[1],
++			    (unsigned long long)frames[2], (unsigned long long)frames[3]);
++		} else {
++			printf("wuji: %s[%d]: pc=0x%llx lr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
++			    tag, i,
++			    (unsigned long long)snaps[i].pc, (unsigned long long)snaps[i].lr,
++			    (unsigned long long)frames[0], (unsigned long long)frames[1],
++			    (unsigned long long)frames[2], (unsigned long long)frames[3]);
++		}
++	}
++	vm_map_deallocate(map);
++}
++
++__attribute__((noinline)) static void
++wuji_dump_cur_proc_bt(proc_t p, const char *tag)
++{
++	if (p != current_proc()) {
++		printf("wuji: %s: non-current proc\n", tag);
++		return;
++	}
++	struct arm_saved_state *regs = find_user_regs(current_thread());
++	uint64_t sr_base = 0;
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	if (sr != NULL) {
++		mach_vm_offset_t start_addr = 0;
++		if (vm_shared_region_start_address(sr, &start_addr, current_task()) == KERN_SUCCESS) {
++			sr_base = (uint64_t)start_addr;
++		}
++		vm_shared_region_deallocate(sr);
++	}
++	if (regs == NULL || !is_saved_state64(regs)) {
++		printf("wuji: %s: no arm64 regs sr=0x%llx\n", tag, (unsigned long long)sr_base);
++		return;
++	}
++	uint64_t pc = (uint64_t)get_saved_state_pc(regs);
++	uint64_t lr = (uint64_t)get_saved_state_lr(regs);
++	uint64_t fp = (uint64_t)get_saved_state_fp(regs);
++	uint64_t frames[4] = { 0, 0, 0, 0 };
++	uint64_t cur_fp = fp;
++	for (int fi = 0; fi < 4; fi++) {
++		uint64_t pair[2] = { 0, 0 };
++		if (cur_fp < 0x100000000ULL || cur_fp >= 0x0000800000000000ULL ||
++		    (cur_fp & 7ULL) != 0) {
++			break;
++		}
++		if (copyin((user_addr_t)cur_fp, pair, sizeof(pair)) != 0) {
++			break;
++		}
++		frames[fi] = pair[1];
++		if (pair[0] <= cur_fp) {
++			break;
++		}
++		cur_fp = pair[0];
++	}
++	printf("wuji: %s: pc=0x%llx lr=0x%llx sr=0x%llx f0=0x%llx f1=0x%llx f2=0x%llx f3=0x%llx\n",
++	    tag, (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)sr_base,
++	    (unsigned long long)frames[0], (unsigned long long)frames[1],
++	    (unsigned long long)frames[2], (unsigned long long)frames[3]);
++}
++
 +static void
 +wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1 __unused)
 +{
@@ -4063,6 +4197,10 @@ new file mode 100644
 +		wuji_dump_proc_sc_ring("bb-syscalls", wuji_bb_sc_ring,
 +		    wuji_bb_sc_head, wuji_bb_sc_count, wuji_bb_enoent_cnt,
 +		    bb_ms, bb_delta, bb_thr);
++		if (t_sec == 30U) {
++			wuji_dump_task_threads_bt("sb-th", s.sb, 6);
++			wuji_dump_task_threads_bt("bb-th", s.bb, 1);
++		}
 +	}
 +
 +	if (wuji_hb_idx < 8U && wuji_hb_call != NULL) {
@@ -4130,6 +4268,12 @@ new file mode 100644
 +	dstr = (desc != NULL && desc[0] != '\0') ? desc : "(none)";
 +	printf("wuji: any-exit pid=%d comm=%s sig=%d code=0x%x desc=%s\n",
 +	    proc_getpid(p), name, sig, show_code, dstr);
++	if (sig != 0 && !strcmp(name, "mobileactivationd")) {
++		static volatile uint32_t wuji_act_bt_dumped = 0;
++		if (OSCompareAndSwap(0U, 1U, (UInt32 *)&wuji_act_bt_dumped)) {
++			wuji_dump_cur_proc_bt(p, "act-bt");
++		}
++	}
 +}
 +
 +void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
@@ -6717,3 +6861,63 @@ index 9f90247..9a3966f 100644
  	return error;
  }
  
+diff --git a/osfmk/kern/bsd_kern.c b/osfmk/kern/bsd_kern.c
+index e047852..de1af3b 100644
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -51,6 +51,10 @@
+ 
+ #include <machine/limits.h>
+ #include <sys/codesign.h> /* CS_CDHASH_LEN */
++#if defined(__arm64__)
++#include <mach/arm/thread_status.h>
++#include <arm/thread.h>
++#endif
+ 
+ #undef thread_should_halt
+ 
+@@ -1526,3 +1530,44 @@ bsd_to_mach_failure(int bsd_err)
+ 		return KERN_FAILURE;
+ 	}
+ }
++
++#if defined(__arm64__)
++struct wuji_th_reg_snap {
++	uint64_t pc;
++	uint64_t lr;
++	uint64_t fp;
++};
++
++int wuji_snapshot_task_user_regs(task_t task, struct wuji_th_reg_snap *out, int max_threads);
++int
++wuji_snapshot_task_user_regs(task_t task, struct wuji_th_reg_snap *out, int max_threads)
++{
++	int count = 0;
++	thread_t thact;
++
++	if (task == TASK_NULL || out == NULL || max_threads <= 0) {
++		return 0;
++	}
++	task_lock(task);
++	for (thact = (thread_t)(void *)queue_first(&task->threads);
++	    !queue_end(&task->threads, (queue_entry_t)thact) && count < max_threads;
++	    thact = (thread_t)(void *)queue_next(&thact->task_threads)) {
++		if (!thact->active) {
++			continue;
++		}
++		struct arm_saved_state *regs = find_user_regs(thact);
++		if (regs != NULL && is_saved_state64(regs)) {
++			out[count].pc = (uint64_t)get_saved_state_pc(regs);
++			out[count].lr = (uint64_t)get_saved_state_lr(regs);
++			out[count].fp = (uint64_t)get_saved_state_fp(regs);
++		} else {
++			out[count].pc = 0;
++			out[count].lr = 0;
++			out[count].fp = 0;
++		}
++		count++;
++	}
++	task_unlock(task);
++	return count;
++}
++#endif

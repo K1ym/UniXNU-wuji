@@ -330,3 +330,14 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B (`_wuji_hb_callback`=304 B) & `wuji_legacy_display_probe.o`=304 B, AMFI `0xb40001e0` + `payload.img` readback OK, 6 parallel ASan+UBSan suites PASS (81+ checks).
 - `payload.img` SHA-256: `a03c82a14d948c866119e0524da97de862f1086c8b08d58e5d41004b17eb997f`
 - `kernel.macho` (AMFI-patched) SHA-256: `c57a06df1220062ddd13f2839783f19a5bbf1c5375aafc87383e05184ca37109`
+
+### r19: Complete iPadOS ADT identity + SpringBoard/backboardd thread backtraces + mobileactivationd crash bt
+- Real-hardware `r18` (`c956a60`) heartbeat proved `var_free=1803M`, `lsd=96`/`inst=186`/`icn=189`/`rb=26` stable, while `SpringBoard (sb=27)` slept at `350ms` CPU / `thr=4` (`frames=6`, `vsync=0/0`) and `mobileactivationd` exited via `sig=5 code=0x5`.
+- `board.toml`: completed missing/mismatched iPadOS 17.7.11 ADT properties per `docs/guide/mobilegestalt.md` & `docs/guide/skip-setup.md`: added `/chosen/display-scale = 2`, updated `/product/artwork-display-gamut = "P3"`, and added `/product/thin-bezel = 1` (verified all 17 ADT identity/activation/buttons properties in built `kernel.macho.adt`).
+- `osfmk/kern/bsd_kern.c` & `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`):
+  - Added lock-safe `wuji_snapshot_task_user_regs()` (non-blocking `find_user_regs` snapshot under `task_lock`, immediate `task_unlock`) + `wuji_dump_task_threads_bt()` using `get_task_map_reference()` + `vm_map_read_user()` + `vm_map_deallocate()` to print `sb-th[0..N]` (up to 6 threads) and `bb-th[0]` once at `hb t=30s` when `frames <= 10`.
+  - Added one-shot `wuji: act-bt:` user backtrace on first `mobileactivationd` signal exit inside `wuji_record_any_exit()`.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B & `_wuji_snapshot_task_user_regs` < 1 KiB, AMFI `0xb40001e0` + `payload.img` readback + all 17 ADT checks PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `4dc3ec2bf658f541f0c7461e5a7ba4995c250c645aeea6fd44ba6d9ac3a57d37`
+- `kernel.macho` (AMFI-patched) SHA-256: `ca17fc1cd8bf218931b9dd44eb3757e3b8e6baaabe8af7aa6aaaa27afc7aef8d`
+- `kernel.macho.adt` SHA-256: `cdcb10749f853ad317c2c5a54f11b5af95b778615beba3bdeae1129b927df325`
