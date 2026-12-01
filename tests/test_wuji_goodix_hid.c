@@ -192,7 +192,7 @@ main(void)
 	assert(wuji_goodix_parse_coord_packet(lift, sizeof(lift), 16000U, 25600U, false, false, false, &f) == 0);
 	assert(f.count == 0);
 
-	/* 5. THP 16-byte header + 2D centroid tracker (calibrate -> 2 fingers -> move -> lift) */
+	/* 5. THP 16-byte header + 16+16 warmup + unidirectional polarity + 2-frame debounce + hysteresis */
 	uint8_t thdr[16];
 	memset(thdr, 0, sizeof(thdr));
 	wr_le16(thdr + 3, 2000U);
@@ -203,23 +203,54 @@ main(void)
 	struct wuji_thp_tracker tr;
 	wuji_thp_tracker_init(&tr, 16U, 10U);
 	int16_t grid[16 * 10];
-	for (size_t i = 0; i < 160; i++) grid[i] = 1000;
-	for (int k = 0; k < 4; k++) assert(wuji_thp_tracker_process(&tr, grid, 120, &f) == 0);
-	/* Touch at (r=8, c=5) and (r=3, c=2) */
-	grid[8 * 10 + 5] = 1600; grid[8 * 10 + 4] = 1200; grid[8 * 10 + 6] = 1200;
-	grid[3 * 10 + 2] = 1500;
-	assert(wuji_thp_tracker_process(&tr, grid, 120, &f) == 2);
+	/* First 16 warmup frames have settling AFE values (8000) -> MUST be discarded */
+	for (size_t i = 0; i < 160; i++) grid[i] = 8000;
+	for (int k = 0; k < 16; k++) assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && !tr.base_ready);
+	/* Next 16 frames average cleanly to 4000 */
+	for (int k = 0; k < 16; k++) {
+		int16_t val = (k & 1) ? 4010 : 3990;
+		for (size_t i = 0; i < 160; i++) grid[i] = val;
+		assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0);
+	}
+	assert(tr.base_ready == 1U && tr.baseline[0] == 4000);
+
+	/* Negative polarity (grid > baseline = anti-touch noise) -> MUST produce 0 touches */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	grid[8 * 10 + 5] = 4800; grid[8 * 10 + 4] = 4400; grid[8 * 10 + 6] = 4400;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+
+	/* Single-frame positive spike (even strong 3x3) -> suppressed by 2-frame debounce (0 ghost touches!) */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	grid[8 * 10 + 5] = 3200; grid[8 * 10 + 4] = 3600; grid[8 * 10 + 6] = 3600;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* frame 1: pending only */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* spike gone -> 0 ghosts */
+
+	/* Single-cell hot pixel (no 3x3 neighbors, sum3x3=400 < 640) -> rejected even across 2 frames */
+	grid[5 * 10 + 5] = 3600;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
+
+	/* Real 2-finger mutual-cap touch (raw drops below 4000) -> confirmed on frame 2 with persistent IDs */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	grid[8 * 10 + 5] = 3300; grid[8 * 10 + 4] = 3700; grid[8 * 10 + 6] = 3700;
+	grid[3 * 10 + 2] = 3350; grid[3 * 10 + 1] = 3750; grid[3 * 10 + 3] = 3750;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0); /* frame 1: pending */
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 2 && f.count == 2); /* frame 2: confirmed! */
 	uint8_t id_a = f.pts[0].id, id_b = f.pts[1].id;
 	assert(id_a != id_b);
-	/* Move slightly -> persistent IDs preserved */
-	for (size_t i = 0; i < 160; i++) grid[i] = 1000;
-	grid[9 * 10 + 5] = 1600;
-	grid[3 * 10 + 3] = 1500;
-	assert(wuji_thp_tracker_process(&tr, grid, 120, &f) == 2);
+	/* Move slightly & drop pressure into hysteresis band (peak=220 between release=160 and press=320) -> sustained! */
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	grid[9 * 10 + 5] = 3780; grid[9 * 10 + 4] = 3900; grid[9 * 10 + 6] = 3900;
+	grid[3 * 10 + 3] = 3760; grid[3 * 10 + 2] = 3880; grid[3 * 10 + 4] = 3880;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 2);
 	assert(f.pts[0].id == id_a && f.pts[1].id == id_b);
+	/* Baseline MUST stay frozen during touch */
+	assert(tr.baseline[9 * 10 + 5] == 4000);
 	/* Lift */
-	for (size_t i = 0; i < 160; i++) grid[i] = 1000;
-	assert(wuji_thp_tracker_process(&tr, grid, 120, &f) == 0 && f.count == 0);
+	for (size_t i = 0; i < 160; i++) grid[i] = 4000;
+	assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && f.count == 0);
 
 	/* 6. Button debouncer + Vol+/Vol- -> AC Home chord */
 	struct wuji_btn_debouncer deb;
@@ -306,11 +337,12 @@ main(void)
 		assert(parsed.mutual_raw_addr == 0x12000U && parsed.esd_addr == 0x1017CU);
 	}
 
-	/* 11. GT9976N THP sub-package 0x000A extractor + 44x28 negative mutual-cap finger drop */
+	/* 11. GT9976N THP4 torn-frame tail-seq guard + 0x000A/0x000B + 44x28 3x3 centroid & idle drift */
 	{
-		static uint8_t pkt[16U + 20U + 12U + 44U * 28U * 2U];
+		static uint8_t pkt[16U + 20U + 12U + 44U * 28U * 2U + 8U];
 		memset(pkt, 0, sizeof(pkt));
 		pkt[0] = 0x80U;
+		wr_le16(pkt + 1U, 0x1234U); /* head_seq */
 		wr_le16(pkt + 3U, (uint16_t)sizeof(pkt));
 		pkt[10] = 2U; /* 2 sub-packages: 0x0014 self (20B) then 0x000A mutual (12 + 2464B) */
 		wr_le16(pkt + 14U, wuji_goodix_sum16(pkt, 14U));
@@ -322,23 +354,62 @@ main(void)
 		int16_t *cells = (int16_t *)(pkt + moff + 12U);
 		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
 
-		uint16_t flen = 0;
-		assert(wuji_goodix_check_thp_hdr(pkt, &flen) && flen == sizeof(pkt));
-		const int16_t *mut = wuji_goodix_extract_thp_mutual(pkt, flen, 44U, 28U);
-		assert(mut == cells);
+		/* Torn frame: tail_seq != head_seq -> MUST be rejected! */
+		wr_le16(pkt + sizeof(pkt) - 6U, 0x1235U);
+		struct wuji_thp_frame_meta meta;
+		assert(!wuji_goodix_validate_thp_frame(pkt, sizeof(pkt), &meta));
+		assert(meta.head_seq == 0x1234U && meta.tail_seq == 0x1235U);
+		assert(wuji_goodix_extract_thp_mutual_ex(pkt, sizeof(pkt), 44U, 28U, &meta) == NULL);
+
+		/* Matching tail_seq == head_seq -> accepted! */
+		wr_le16(pkt + sizeof(pkt) - 6U, 0x1234U);
+		uint16_t flen44 = 0;
+		assert(wuji_goodix_check_thp_hdr(pkt, &flen44) && flen44 == sizeof(pkt));
+		const int16_t *mut = wuji_goodix_extract_thp_mutual_ex(pkt, flen44, 44U, 28U, &meta);
+		assert(mut == cells && meta.pkg_type == GT9976_THP_PKG_MUTUAL && meta.sub_cnt == 2U);
+
+		/* 0x000B dual mutual sub-package is also accepted */
+		wr_le16(pkt + moff + 2U, GT9976_THP_PKG_MUTUAL_EX);
+		assert(wuji_goodix_extract_thp_mutual_ex(pkt, flen44, 44U, 28U, &meta) == cells);
+		assert(meta.pkg_type == GT9976_THP_PKG_MUTUAL_EX);
+		wr_le16(pkt + moff + 2U, GT9976_THP_PKG_MUTUAL);
 
 		struct wuji_thp_tracker tr44;
 		wuji_thp_tracker_init(&tr44, 44U, 28U);
 		struct wuji_touch_frame f44;
-		for (int k = 0; k < 4; k++) assert(wuji_thp_tracker_process(&tr44, mut, 160, &f44) == 0);
-		/* Simulate mutual-capacitance finger drop (-800 at center row 22, col 14) */
+		/* 16 warmup discard + 16 baseline average = 32 frames */
+		for (int k = 0; k < 32; k++) assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		assert(tr44.base_ready == 1U && tr44.last_base_avg == 5000);
+
+		/* Quiet-only slow idle drift (+32 shift < 120): baseline slowly tracks upward after 4 quiet frames */
+		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5032;
+		for (int k = 0; k < 4; k++) assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		assert(tr44.baseline[0] == 5001 && tr44.last_idle_maxd == 32);
+		for (size_t i = 0; i < 44U * 28U; i++) { cells[i] = 5000; tr44.baseline[i] = 5000; }
+
+		/* Whole-frame glitch (>30% cells jump >2000) -> discarded with 0 ghost touches */
+		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 2000;
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0 && tr44.glitch_drops == 1U);
+		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
+
+		/* Simulate mutual-capacitance finger drop (-800 at center row 22, col 14) across 2 frames */
 		cells[22U * 28U + 14U] = 4200;
 		cells[22U * 28U + 13U] = 4600;
 		cells[22U * 28U + 15U] = 4600;
-		assert(wuji_thp_tracker_process(&tr44, mut, 160, &f44) == 1);
-		assert(f44.count == 1U && f44.pts[0].x > 750U && f44.pts[0].x < 900U);
-		assert(f44.pts[0].y > 1250U && f44.pts[0].y < 1400U);
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0); /* frame 1: pending */
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1); /* frame 2: confirmed! */
+		/* Expected exact center: col 14/27 * 1600 = 830, row 22/43 * 2560 = 1310 */
+		assert(f44.count == 1U && f44.pts[0].x >= 820U && f44.pts[0].x <= 840U);
+		assert(f44.pts[0].y >= 1300U && f44.pts[0].y <= 1320U);
+
+		/* Edge touch at top-left (r=0, c=0) reaches near (0,0) via edge extrapolation */
+		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5000;
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		cells[0] = 4100; cells[1] = 4700; cells[28] = 4700;
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 1);
+		assert(f44.pts[0].x <= 25U && f44.pts[0].y <= 25U);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 36/36 PASS\n");
+	printf("goodix gt9976n + buttons + apple hid tests: 46/46 PASS\n");
 	return 0;
 }

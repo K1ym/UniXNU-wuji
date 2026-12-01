@@ -70,8 +70,16 @@ struct wuji_goodix_version {
 };
 
 #define GT9976_THP_PKG_MUTUAL    0x000AU
+#define GT9976_THP_PKG_MUTUAL_EX 0x000BU
 #define GT9976_THP_PKG_SELF      0x0014U
 #define WUJI_THP_MAX_DIM         48U
+
+/* r35 THP4 calibration & anti-ghost constants (verified against TB324ZC goodix_test_limits.csv & libgdix_tsa.so) */
+#define WUJI_THP_WARMUP_SKIP     16U
+#define WUJI_THP_BASE_AVG_FRAMES 16U
+#define WUJI_THP_PRESS_PEAK      320
+#define WUJI_THP_IDLE_DRIFT_MAX  120
+#define WUJI_THP_GLITCH_DELTA    2000
 
 struct wuji_goodix_ic_info {
 	uint16_t length;
@@ -90,13 +98,44 @@ struct wuji_goodix_ic_info {
 	bool     valid;
 };
 
+struct wuji_thp_frame_meta {
+	uint16_t frame_len;
+	uint16_t head_seq;
+	uint16_t tail_seq;
+	uint8_t  sub_cnt;
+	uint16_t pkg_type;
+	uint16_t mutual_len;
+};
+
+struct wuji_thp_slot {
+	uint8_t  state;    /* 0 = free, 1 = pending (1st frame), 2 = confirmed active */
+	uint16_t r_q;      /* Q8 row coordinate */
+	uint16_t c_q;      /* Q8 col coordinate */
+	uint16_t smooth_x; /* smoothed display X (0..WUJI_DISP_WIDTH) */
+	uint16_t smooth_y; /* smoothed display Y (0..WUJI_DISP_HEIGHT) */
+	uint16_t weight;   /* peak diff */
+};
+
 struct wuji_thp_tracker {
 	uint8_t  rows;
 	uint8_t  cols;
 	uint8_t  base_ready;
+	uint8_t  warmup_skipped;
 	uint8_t  base_frames;
+	uint8_t  quiet_frames;
 	int16_t  baseline[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	int32_t  base_accum[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	struct wuji_thp_slot slots[WUJI_TOUCH_MAX_CONTACTS];
 	struct wuji_touch_frame prev;
+	/* Calibration & runtime telemetry (read by wuji: tch-cal:) */
+	int16_t  last_base_avg;
+	int16_t  last_min;
+	int16_t  last_max;
+	int32_t  last_idle_maxd;
+	uint16_t last_touch_x;
+	uint16_t last_touch_y;
+	uint32_t valid_frames;
+	uint32_t glitch_drops;
 };
 
 struct wuji_btn_debouncer {
@@ -125,8 +164,13 @@ int      wuji_goodix_parse_coord_packet(const uint8_t *pkt, size_t pkt_len,
                                         bool swap_xy, bool invert_x, bool invert_y,
                                         struct wuji_touch_frame *out);
 
-/* Mode B: THP raw-frame header check, sub-package 0x000A mutual grid extractor, and 2D centroid tracker. */
+/* Mode B: THP4 raw-frame header + torn-frame tail-seq check, 0x000A/0x000B extractor, and anti-ghost tracker. */
 bool     wuji_goodix_check_thp_hdr(const uint8_t hdr[GT9976_THP_HDR_LEN], uint16_t *frame_len_out);
+bool     wuji_goodix_validate_thp_frame(const uint8_t *frame_buf, size_t frame_len,
+                                        struct wuji_thp_frame_meta *meta_out);
+const int16_t *wuji_goodix_extract_thp_mutual_ex(const uint8_t *frame_buf, size_t frame_len,
+                                                 uint8_t rows, uint8_t cols,
+                                                 struct wuji_thp_frame_meta *meta_out);
 const int16_t *wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
                                               uint8_t rows, uint8_t cols);
 void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);

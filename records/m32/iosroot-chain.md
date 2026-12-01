@@ -622,3 +622,20 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho` (AMFI no-PMGR): `0ae30756cf7addcacd6f8e1455d8271816c1771fc0de0198a22696e50f7acca3`
   - `kernel.macho.adt`: `fa5212112272288275e0a411e4c57e62be8ed454fad319e8d4748b70467fe7f4`
   - `payload.img` (verbose `-v vc-text=1`): `a2b2fdd11a48349890621d77877e86e10564afc2f56c7acfbd24eb631419f25a`
+
+### r35 (Goodix GT9976N THP4 torn-frame guard, 16+16 warmup baseline, unidirectional polarity, anti-ghost filter & single-burst SPI)
+- Real-hardware `r34` milestone: `WujiHidInput -> IOHIDInterface -> IOHIDEventDriver` touch delivery chain 100% live-verified (even unlocked lock screen & launched Safari!), leaving only THP4 ghost touches (`1534` triggers in `1718` polls over 15s) and coordinate jitter/inaccuracy.
+- Offline binary audit against stock TB324ZC `vendor_a/lib64/libgdix_tsa.so` (`ParseFramedataThp4`, `ParseFramedata+0x304`, `RefUpdate`, `GetDiff`, `CoordTransform`, `MutualDataReadyProc`), `goodix_config.cfgb`, and `goodix_test_limits.csv`:
+  1. **THP4 torn-frame guard (`ParseFramedataThp4` `0x17c8f8..0x17c904`)**: `head_seq = le16(buf+1)` MUST equal `tail_seq = le16(buf+flen-6)`. Reading ~2.7 KB in 10 separate 256 B bit-bang chunks exceeded GT9976N's 8.3 ms (120 Hz) scan period, causing mid-read SRAM overwrites. Fixed by enlarging static BSS `spiTx/spiRx[8208]`, accelerating `gpio_spi_xfer` (cached register pointers, 4-nop half-cycle), reading the entire frame in **one atomic SPI burst** when `irq_low`, and rejecting any frame with `head_seq != tail_seq` via `wuji_goodix_validate_thp_frame()`. Also accepts both `0x000A` and `0x000B` mutual sub-packages (`ParseFramedata+0x304` `0x17bb2c..0x17bb64`).
+  2. **Verified mutual-cap polarity (`RefUpdate` `0x1516e0` + `GetDiff` `0x16d868`)**: `+0x8b` is `ref` (baseline), `+0x93/+0xbb` is `raw`, and `diff = ref - raw`. Touch strictly reduces mutual capacitance; switched `wuji_thp_tracker_process()` to unidirectional `diff = baseline - grid > 0` (rejecting opposite-polarity spikes) plus a whole-frame glitch guard (`>30%` cells jumping `>2000`).
+  3. **Verified `44 x 28` orientation (`goodix_test_limits.csv` + `goodix_config.cfgb` `id=0x2e` `gstCoordTranCfg[0]=0x01`)**: SRAM mutual buffer is row-major `44 rows (sen_num, Y 2560 px) x 28 cols (drv_num, X 1600 px)` with rounded-corner cells at `(0,0)/(0,27)/(43,0)/(43,27)`; `id=0x2e` swaps TSA's internal `(r,c)` -> `(X=col, Y=row)` with `inv_x=0, inv_y=0`.
+  4. **Anti-ghost filtering & calibration (`wuji_goodix_proto.c`)**: 16-frame startup warmup discard + 16-frame integer average baseline; quiet-only slow idle baseline drift (`max_abs_diff < 120` & 0 active/pending contacts, frozen during touch); dual-threshold hysteresis (`press_peak=320`, `press_sum3x3=640`, `release_peak=160`, `release_sum3x3=240`); 2-frame confirmation debounce (0% single-frame ghost touches); 3x3 weighted centroid + edge extrapolation + 70/30 low-pass smoothing; compact 1-line `wuji: tch-cal:` telemetry printed once at `hb t=15s`. `WujiHidInput` HID descriptor left 100% untouched.
+- Gate verification:
+  - Gate 1/2: `__mod_init_func` unchanged (0 late-init leaks); `wuji_goodix_validate_thp_frame`, `wuji_goodix_extract_thp_mutual_ex`, `wuji_thp_tracker_process`, `wuji: tch-cal:` verified in `kernel.macho.amfi`; ADT `cpu0..cpu7` verified.
+  - Gate 3/4/5/6: Single verbose `payload.img` (`-v vc-text=1 dk=0` + 8-core SMP, no `payload-clean.img`) verified via `mcopy` (kernel + trustcache + ADT + handoff parity).
+  - Gate 7 & 8 Host Suites: `porting-record.py check` PASS; 8/8 parallel ASan+UBSan suites PASS (`test_wuji_goodix_hid` **46/46**).
+- Artifacts:
+  - `kernel.macho` (raw): `10f5a7ab759e031a2163725fc819cf1b292f578b8043107e57ba6db2f1a8e607`
+  - `kernel.macho` (AMFI no-PMGR): `a533a483b8a344e5be888d4a327fe1df67e3aa3049760791a706fe09324b2851`
+  - `kernel.macho.adt`: `fc3a30abbcfb7af821cda6005c0ce1a680970576d566e1f43465f993632ed850`
+  - `payload.img` (verbose `-v vc-text=1`): `2b002bc9463fb1075505d696a98a892c8eebbf1bfd7bde5f2704781490cf2e57`

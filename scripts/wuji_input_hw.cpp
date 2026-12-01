@@ -105,11 +105,16 @@ struct WujiInputState {
 	uint8_t prevTouchCnt;
 	bool hadTouch;
 
-	uint8_t spiTx[280];
-	uint8_t spiRx[280];
+	uint8_t spiTx[8208];
+	uint8_t spiRx[8208];
 	uint8_t thpBuf[8192];
 	uint16_t lastThpSeq;
+	uint16_t knownThpLen;
 	bool hasThpSeq;
+	/* r35 THP4 calibration & integrity telemetry (printed once in wuji: tch-cal:) */
+	struct wuji_thp_frame_meta lastMeta;
+	volatile uint32_t thpOkFrames;
+	volatile uint32_t thpTornDrops;
 
 	volatile uint32_t tchFrames;
 	volatile uint32_t tchActive;
@@ -569,7 +574,7 @@ gpio_spi_init_pins(void)
 static inline void
 gpio_spi_half_cycle(void)
 {
-	for (int k = 0; k < 12; k++) {
+	for (int k = 0; k < 4; k++) {
 		__asm__ volatile("nop" ::: "memory");
 	}
 }
@@ -578,29 +583,43 @@ static int
 gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 {
 	if (!gIn.tlmm) return -1;
-	tlmm_set_out(kGpioSpiClk, false);
-	tlmm_set_out(kGpioSpiCs,  false);
+	volatile uint32_t *mosi_reg = reinterpret_cast<volatile uint32_t *>(gIn.tlmm + kGpioSpiMosi * kTlmmPinStride + 0x4U);
+	volatile uint32_t *clk_reg  = reinterpret_cast<volatile uint32_t *>(gIn.tlmm + kGpioSpiClk  * kTlmmPinStride + 0x4U);
+	volatile uint32_t *miso_reg = reinterpret_cast<volatile uint32_t *>(gIn.tlmm + kGpioSpiMiso * kTlmmPinStride + 0x4U);
+	volatile uint32_t *cs_reg   = reinterpret_cast<volatile uint32_t *>(gIn.tlmm + kGpioSpiCs   * kTlmmPinStride + 0x4U);
+
+	*clk_reg = 0U;
+	*cs_reg  = 0U;
+	__asm__ volatile("dsb sy" ::: "memory");
 	IODelay(1);
 
+	uint32_t prev_mosi = 0xFFFFFFFFU;
 	for (size_t i = 0; i < len; i++) {
 		uint8_t outb = tx ? tx[i] : 0xFFU;
 		uint8_t inb = 0;
 		for (int b = 7; b >= 0; b--) {
-			tlmm_set_out(kGpioSpiMosi, ((outb >> b) & 1U) != 0U);
+			uint32_t mbit = ((outb >> b) & 1U) ? 2U : 0U;
+			if (mbit != prev_mosi) {
+				*mosi_reg = mbit;
+				prev_mosi = mbit;
+			}
 			gpio_spi_half_cycle();
-			tlmm_set_out(kGpioSpiClk, true);
+			*clk_reg = 2U;
+			__asm__ volatile("dsb sy" ::: "memory");
 			gpio_spi_half_cycle();
-			if (tlmm_get_in(kGpioSpiMiso)) {
+			if ((*miso_reg & 1U) != 0U) {
 				inb |= (uint8_t)(1U << b);
 			}
-			tlmm_set_out(kGpioSpiClk, false);
+			*clk_reg = 0U;
 			gpio_spi_half_cycle();
 		}
 		if (rx) rx[i] = inb;
 	}
 
+	__asm__ volatile("dsb sy" ::: "memory");
 	IODelay(1);
-	tlmm_set_out(kGpioSpiCs, true);
+	*cs_reg = 2U;
+	__asm__ volatile("dsb sy" ::: "memory");
 	return 0;
 }
 
@@ -727,40 +746,55 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				}
 			}
 		} else if (gIn.ic.frame_addr != 0U) {
-			uint8_t hdr[GT9976_THP_HDR_LEN];
+			/* Single-burst atomic THP4 read so head_seq (off +1) and tail_seq (off flen-6)
+			 * are sampled in one contiguous transfer (<5 ms < 8.3 ms 120 Hz scan period). */
 			uint16_t flen = 0;
-			if (gt_spi_read(gIn.ic.frame_addr, hdr, GT9976_THP_HDR_LEN) &&
-			    wuji_goodix_check_thp_hdr(hdr, &flen) &&
-			    flen <= sizeof(gIn.thpBuf)) {
-				uint16_t seq = (uint16_t)hdr[1] | ((uint16_t)hdr[2] << 8);
-				bool fresh = irq_low || !gIn.hasThpSeq || (seq != gIn.lastThpSeq) || ((hdr[0] & 0x80U) != 0U);
-				if (fresh) {
-					memcpy(gIn.thpBuf, hdr, GT9976_THP_HDR_LEN);
-					bool ok = true;
-					size_t off = GT9976_THP_HDR_LEN;
-					while (off < flen && ok) {
-						size_t chunk = flen - off;
-						if (chunk > 256U) chunk = 256U;
-						ok = gt_spi_read(gIn.ic.frame_addr + (uint32_t)off, gIn.thpBuf + off, chunk);
-						off += chunk;
+			bool have_frame = false;
+			if (irq_low && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
+				if (gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, gIn.knownThpLen) &&
+				    wuji_goodix_check_thp_hdr(gIn.thpBuf, &flen)) {
+					if (flen <= gIn.knownThpLen) {
+						have_frame = true;
+					} else if (flen <= sizeof(gIn.thpBuf)) {
+						gIn.knownThpLen = flen;
+						have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
 					}
-					/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so IRQ releases & next frame arrives */
-					uint8_t zero = 0;
-					(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
-					gIn.lastThpSeq = seq;
-					gIn.hasThpSeq = true;
-					if (ok) {
-						const int16_t *grid = wuji_goodix_extract_thp_mutual(
-						    gIn.thpBuf, flen, gIn.thp.rows, gIn.thp.cols);
-						if (grid) {
-							rc = wuji_thp_tracker_process(&gIn.thp, grid, 160, &frame);
-							if (rc > 0 && (gIn.swapXy || gIn.invertX || gIn.invertY)) {
-								for (uint8_t i = 0; i < frame.count; i++) {
-									uint16_t dx = frame.pts[i].x, dy = frame.pts[i].y;
-									wuji_touch_map_coords(dx, dy, WUJI_DISP_WIDTH, WUJI_DISP_HEIGHT,
-									    gIn.swapXy, gIn.invertX, gIn.invertY,
-									    &frame.pts[i].x, &frame.pts[i].y);
-								}
+				}
+			} else {
+				uint8_t hdr[GT9976_THP_HDR_LEN];
+				if (gt_spi_read(gIn.ic.frame_addr, hdr, GT9976_THP_HDR_LEN) &&
+				    wuji_goodix_check_thp_hdr(hdr, &flen) &&
+				    flen <= sizeof(gIn.thpBuf)) {
+					gIn.knownThpLen = flen;
+					have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
+				}
+			}
+			if (have_frame) {
+				/* Clear sync byte (matches goodix_poll_rawdata 0x10830) so IRQ releases & next frame arrives */
+				uint8_t zero = 0;
+				(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
+
+				struct wuji_thp_frame_meta meta;
+				const int16_t *grid = wuji_goodix_extract_thp_mutual_ex(
+				    gIn.thpBuf, flen, gIn.thp.rows, gIn.thp.cols, &meta);
+				if (!grid) {
+					if (meta.head_seq != meta.tail_seq) {
+						__atomic_fetch_add(&gIn.thpTornDrops, 1U, __ATOMIC_RELAXED);
+					}
+				} else {
+					bool is_new = !gIn.hasThpSeq || (meta.head_seq != gIn.lastThpSeq);
+					if (is_new) {
+						gIn.lastThpSeq = meta.head_seq;
+						gIn.hasThpSeq = true;
+						gIn.lastMeta = meta;
+						__atomic_fetch_add(&gIn.thpOkFrames, 1U, __ATOMIC_RELAXED);
+						rc = wuji_thp_tracker_process(&gIn.thp, grid, WUJI_THP_PRESS_PEAK, &frame);
+						if (rc > 0 && (gIn.swapXy || gIn.invertX || gIn.invertY)) {
+							for (uint8_t i = 0; i < frame.count; i++) {
+								uint16_t dx = frame.pts[i].x, dy = frame.pts[i].y;
+								wuji_touch_map_coords(dx, dy, WUJI_DISP_WIDTH, WUJI_DISP_HEIGHT,
+								    gIn.swapXy, gIn.invertX, gIn.invertY,
+								    &frame.pts[i].x, &frame.pts[i].y);
 							}
 						}
 					}
@@ -913,6 +947,7 @@ stage_goodix_handshake(bool iovdd_ok, bool avdd_ok, uint8_t rb0)
 			memcpy(gIn.firstPkt8, thp_hdr, sizeof(gIn.firstPkt8));
 			if (thp_ok) {
 				gIn.thpMode = true;
+				gIn.knownThpLen = flen;
 				/* TB324ZC mutual matrix: sen_num(44) rows (Y) x drv_num(28) cols (X) */
 				wuji_thp_tracker_init(&gIn.thp,
 				                      gIn.ic.sen_num ? gIn.ic.sen_num : 44U,
@@ -1022,6 +1057,14 @@ wuji_input_dump_summary(void)
 	    (unsigned)gIn.firstPkt8[2], (unsigned)gIn.firstPkt8[3],
 	    (unsigned)gIn.firstPkt8[4], (unsigned)gIn.firstPkt8[5],
 	    (unsigned)gIn.firstPkt8[6], (unsigned)gIn.firstPkt8[7]);
+	printf("wuji: tch-cal: flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u\n",
+	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
+	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
+	    (int)gIn.thp.last_base_avg, (int)gIn.thp.last_min, (int)gIn.thp.last_max,
+	    (int)gIn.thp.last_idle_maxd,
+	    (unsigned)gIn.thp.last_touch_x, (unsigned)gIn.thp.last_touch_y,
+	    (unsigned)__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED));
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
