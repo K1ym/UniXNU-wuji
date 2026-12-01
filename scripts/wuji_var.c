@@ -487,6 +487,8 @@ void wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath);
 void
 wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath)
 {
+	(void)p; (void)error; (void)upath;
+	return;
 	size_t got = 0;
 	if (wuji_cm_unlink_logged >= 5U || !wuji_is_cm_proc(p)) {
 		return;
@@ -817,6 +819,7 @@ wuji_print_proc_snapshot(void)
 
 /* --- r18: /private/var free-space probe, 8-tick heartbeat, and any-exit monitor --- */
 extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
+extern uint32_t processor_avail_count;
 
 static uint32_t
 wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
@@ -1258,8 +1261,8 @@ wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1
 	bzero(&s, sizeof(s));
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_hb_snap_cb, &s, NULL, NULL);
 
-	printf("wuji: hb t=%us frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
-	    (unsigned)t_sec, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
+	printf("wuji: hb t=%us cpus=%u frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
+	    (unsigned)t_sec, (unsigned)processor_avail_count, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
 	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud);
 
 	wuji_sample_proc_cpu(s.sb, &sb_ms, &sb_thr);

@@ -387,3 +387,14 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload.img` SHA-256: `675fb72b641978d9e9aa3b033be47f25ec178893fdac078760d3a95c705bf111`
 - `kernel.macho` (AMFI-patched) SHA-256: `3140c5c9d01bf8a4e546e5197401d26c7f7e76d3fde3393d029fae7c286ddf9d`
 - `kernel.macho.adt` SHA-256: `5824e6c3282e2e5a5237c50f88322999fa5e921495e9a350adcdc2dca6c3f086`
+
+### r24: Enable 8-core Oryon Gen 3 SMP (6E+2P) + heartbeat `cpus=%u` + dual payloads (`payload.img` & `payload-clean.img`)
+- Milestone: `r23` (`e254cc3`) reached the native 1600x2560 iPadOS 17.7.11 graphical lock screen on real Lenovo Legion Y700 Wuji hardware (`procs=203`, `act=129`, `sec=106`, 0 crashes, 0 panics).
+- `soc/sm8850/dts/sm8850.dtsi`: tagged `cpu0..cpu5` with `unixnu,cluster-type = "E"` and `cpu6..cpu7` with `unixnu,cluster-type = "P"` (verified 8 cores MPIDR `0x0..0x500, 0x10000..0x10100`, PSCI `method = "smc"`, GICv3 redistributor `0x200000` / stride `0x40000`).
+- `board.toml`: enabled 8-core SMP boot args (`smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 cpus=8 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0`, 516 bytes < 1000 B limit).
+- `scripts/wuji_var.c` & `patches/xnu/0002-wuji-ufs-driver.patch`: added `cpus=%u` (`processor_avail_count`) to `wuji: hb` and silenced retired `cm-unlink` spam.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o`=64 B / `kpi_vfs.o`=448 B, AMFI `0xb40001e0` + dual payload readback + 8-core 6E+2P ADT PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` (8-core SMP + `-v vc-text=1`) SHA-256: `ec06e5f89ea1fd9cb3d32a3ce6a1d4eb4dadbedb8d901e001f9aee36c3f5ec1b`
+- `payload-clean.img` (8-core SMP, clean screen without `-v vc-text=1`) SHA-256: `d086bf68f56482d8f89f385d59172a6d35e084e2fae9d029b4878ce4d176541d`
+- `kernel.macho` (AMFI-patched) SHA-256: `8d7ea1ca7b408856bf8f0c36caf87e332006d5e55ed2baffb076b75a1c98db34`
+- `kernel.macho.adt` SHA-256: `d5f2c9d234fdcab94ba25de856181567787317735a5160ef08688267f6108f64`
