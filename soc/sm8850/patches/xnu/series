@@ -6,3 +6,4 @@ arch:../../../patches/xnu/native-smp-secondary.patch
 # tree that carries it. Without it the series cannot apply.
 arch:../../../patches/xnu/sheng-platform-power.patch
 0003-gunyah-virtual-timer-only.patch
+0004-sm8850-mpidr-aff2-cpu-number.patch

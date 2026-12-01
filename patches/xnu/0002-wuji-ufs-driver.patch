@@ -3161,7 +3161,7 @@ diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,2236 @@
+@@ -0,0 +1,2271 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -3622,11 +3622,10 @@ new file mode 100644
 +	       !strcmp(name, "containermanagerd_system");
 +}
 +
-+static char wuji_cm_path_buf[160];
 +static char wuji_cm_enoent_seen[8][128];
-+static uint32_t wuji_cm_fsctl_logged = 0;
-+static uint32_t wuji_cm_unlink_logged = 0;
-+static uint32_t wuji_cm_enoent_logged = 0;
++static volatile uint32_t wuji_cm_fsctl_logged = 0;
++static volatile uint32_t wuji_cm_enoent_logged = 0;
++static volatile uint32_t wuji_cm_log_lock = 0;
 +static char wuji_act_enoent_seen[8][96];
 +static uint32_t wuji_act_enoent_head = 0;
 +static uint32_t wuji_act_enoent_count = 0;
@@ -3635,16 +3634,18 @@ new file mode 100644
 +void
 +wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath)
 +{
++	char path_buf[160];
 +	size_t got = 0;
-+	if (wuji_cm_fsctl_logged >= 5U || !wuji_is_cm_proc(p)) {
++	if (__atomic_load_n(&wuji_cm_fsctl_logged, __ATOMIC_RELAXED) >= 5U || !wuji_is_cm_proc(p)) {
 +		return;
 +	}
-+	wuji_cm_path_buf[0] = '\0';
-+	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
-+		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
++	path_buf[0] = '\0';
++	if (upath != 0 && copyinstr(upath, path_buf, sizeof(path_buf), &got) != 0) {
++		strlcpy(path_buf, "(copyinstr-err)", sizeof(path_buf));
 +	}
-+	wuji_cm_fsctl_logged++;
-+	printf("wuji: cm-fsctl cmd=0x%lx err=%d path=%s\n", cmd, error, wuji_cm_path_buf);
++	if (__atomic_fetch_add(&wuji_cm_fsctl_logged, 1U, __ATOMIC_RELAXED) < 5U) {
++		printf("wuji: cm-fsctl cmd=0x%lx err=%d path=%s\n", cmd, error, path_buf);
++	}
 +}
 +
 +void wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath);
@@ -3652,17 +3653,6 @@ new file mode 100644
 +wuji_cm_log_unlink(proc_t p, int error, user_addr_t upath)
 +{
 +	(void)p; (void)error; (void)upath;
-+	return;
-+	size_t got = 0;
-+	if (wuji_cm_unlink_logged >= 5U || !wuji_is_cm_proc(p)) {
-+		return;
-+	}
-+	wuji_cm_path_buf[0] = '\0';
-+	if (upath != 0 && copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
-+		strlcpy(wuji_cm_path_buf, "(copyinstr-err)", sizeof(wuji_cm_path_buf));
-+	}
-+	wuji_cm_unlink_logged++;
-+	printf("wuji: cm-unlink err=%d path=%s\n", error, wuji_cm_path_buf);
 +}
 +
 +void wuji_cm_log_enoent(proc_t p, user_addr_t upath);
@@ -3675,44 +3665,58 @@ new file mode 100644
 +	}
 +	if (p->p_name[0] == 'm' && p->p_name[1] == 'o' &&
 +	    !strcmp(p->p_name, "mobileactivationd")) {
-+		static char act_tmp[96];
++		char act_tmp[96];
 +		if (copyinstr(upath, act_tmp, sizeof(act_tmp), &got) == 0 && act_tmp[0] != '\0') {
++			if (__atomic_exchange_n(&wuji_cm_log_lock, 1U, __ATOMIC_ACQUIRE) == 0U) {
++				int dup = 0;
++				for (uint32_t i = 0; i < wuji_act_enoent_count && i < 8U; i++) {
++					if (!strcmp(wuji_act_enoent_seen[i], act_tmp)) {
++						dup = 1;
++						break;
++					}
++				}
++				if (!dup) {
++					strlcpy(wuji_act_enoent_seen[wuji_act_enoent_head & 7U], act_tmp, sizeof(wuji_act_enoent_seen[0]));
++					wuji_act_enoent_head = (wuji_act_enoent_head + 1U) & 7U;
++					if (wuji_act_enoent_count < 8U) {
++						wuji_act_enoent_count++;
++					}
++				}
++				__atomic_store_n(&wuji_cm_log_lock, 0U, __ATOMIC_RELEASE);
++			}
++		}
++		return;
++	}
++	if (__atomic_load_n(&wuji_cm_enoent_logged, __ATOMIC_RELAXED) >= 8U || !wuji_is_cm_proc(p)) {
++		return;
++	}
++	{
++		char cm_tmp[160];
++		if (copyinstr(upath, cm_tmp, sizeof(cm_tmp), &got) != 0) {
++			return;
++		}
++		if (strncmp(cm_tmp, "/private/var/", 13) != 0 &&
++		    strncmp(cm_tmp, "/var/", 5) != 0) {
++			return;
++		}
++		if (__atomic_exchange_n(&wuji_cm_log_lock, 1U, __ATOMIC_ACQUIRE) == 0U) {
++			uint32_t cnt = wuji_cm_enoent_logged;
 +			int dup = 0;
-+			for (uint32_t i = 0; i < wuji_act_enoent_count && i < 8U; i++) {
-+				if (!strcmp(wuji_act_enoent_seen[i], act_tmp)) {
++			for (uint32_t i = 0; i < cnt && i < 8U; i++) {
++				if (!strncmp(wuji_cm_enoent_seen[i], cm_tmp,
++				    sizeof(wuji_cm_enoent_seen[0]) - 1)) {
 +					dup = 1;
 +					break;
 +				}
 +			}
-+			if (!dup) {
-+				strlcpy(wuji_act_enoent_seen[wuji_act_enoent_head & 7U], act_tmp, sizeof(wuji_act_enoent_seen[0]));
-+				wuji_act_enoent_head = (wuji_act_enoent_head + 1U) & 7U;
-+				if (wuji_act_enoent_count < 8U) {
-+					wuji_act_enoent_count++;
-+				}
++			if (!dup && cnt < 8U) {
++				strlcpy(wuji_cm_enoent_seen[cnt], cm_tmp,
++				    sizeof(wuji_cm_enoent_seen[0]));
++				wuji_cm_enoent_logged = cnt + 1U;
 +			}
-+		}
-+		return;
-+	}
-+	if (wuji_cm_enoent_logged >= 8U || !wuji_is_cm_proc(p)) {
-+		return;
-+	}
-+	if (copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
-+		return;
-+	}
-+	if (strncmp(wuji_cm_path_buf, "/private/var/", 13) != 0 &&
-+	    strncmp(wuji_cm_path_buf, "/var/", 5) != 0) {
-+		return;
-+	}
-+	for (uint32_t i = 0; i < wuji_cm_enoent_logged; i++) {
-+		if (!strncmp(wuji_cm_enoent_seen[i], wuji_cm_path_buf,
-+		    sizeof(wuji_cm_enoent_seen[0]) - 1)) {
-+			return;
++			__atomic_store_n(&wuji_cm_log_lock, 0U, __ATOMIC_RELEASE);
 +		}
 +	}
-+	strlcpy(wuji_cm_enoent_seen[wuji_cm_enoent_logged], wuji_cm_path_buf,
-+	    sizeof(wuji_cm_enoent_seen[0]));
-+	wuji_cm_enoent_logged++;
 +}
 +
 +struct wuji_mac_sc_entry {
@@ -3966,23 +3970,54 @@ new file mode 100644
 +}
 +
 +extern uint32_t processor_avail_count;
++extern volatile uint32_t armcpu_registered;
++extern volatile uint32_t armcpu_smp_step[8];
++extern volatile uint32_t armcpu_smp_fail[8];
++extern volatile int32_t armcpu_smp_psci_rc[8];
++extern volatile uint32_t armcpu_core_timer[8];
++extern volatile uint32_t armcpu_core_sgi[8];
 +extern volatile uint64_t armcpu_ipi_sent;
 +extern volatile uint64_t armcpu_ipi_interrupts;
++
++static void
++wuji_smp_health(uint32_t *reg_out, uint32_t *tmask_out, uint32_t *imask_out)
++{
++	uint32_t reg = __atomic_load_n(&armcpu_registered, __ATOMIC_RELAXED) ? 1U : 0U;
++	uint32_t tmask = 0, imask = 0;
++
++	for (unsigned i = 0; i < 8U; i++) {
++		if (i > 0 && __atomic_load_n(&armcpu_smp_step[i], __ATOMIC_RELAXED) >= 2U) {
++			reg++;
++		}
++		if (__atomic_load_n(&armcpu_core_timer[i], __ATOMIC_RELAXED) != 0U) {
++			tmask |= (1U << i);
++		}
++		if (__atomic_load_n(&armcpu_core_sgi[i], __ATOMIC_RELAXED) != 0U) {
++			imask |= (1U << i);
++		}
++	}
++	*reg_out = reg;
++	*tmask_out = tmask;
++	*imask_out = imask;
++}
 +
 +void wuji_print_proc_snapshot(void);
 +void
 +wuji_print_proc_snapshot(void)
 +{
 +	struct wuji_proc_snap s;
++	uint32_t reg = 0, tmask = 0, imask = 0;
 +
 +	bzero(&s, sizeof(s));
 +	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
++	wuji_smp_health(&reg, &tmask, &imask);
 +	printf("wuji: procs total=%u sb=%d rb=%d cm=%d cms=%d kb=%d bb=%d lsd=%d um=%d\n",
 +	    s.total, s.sb, s.rb, s.cm, s.cms, s.kb, s.bb, s.lsd, s.um);
-+	printf("wuji: smp: online=%u ipi=%llu/%llu\n",
-+	    (unsigned)processor_avail_count,
-+	    (unsigned long long)armcpu_ipi_sent,
-+	    (unsigned long long)armcpu_ipi_interrupts);
++	printf("wuji: smp: reg=%u online=%u T=0x%02x I=0x%02x ipi=%llu/%llu\n",
++	    (unsigned)reg, (unsigned)processor_avail_count,
++	    (unsigned)tmask, (unsigned)imask,
++	    (unsigned long long)__atomic_load_n(&armcpu_ipi_sent, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&armcpu_ipi_interrupts, __ATOMIC_RELAXED));
 +	if (!wuji_cm_sc_dumped && wuji_cm_sc_count > 0) {
 +		wuji_cm_sc_dumped = 1;
 +		wuji_dump_cm_syscalls();
@@ -3991,12 +4026,6 @@ new file mode 100644
 +
 +/* --- r18: /private/var free-space probe, 8-tick heartbeat, and any-exit monitor --- */
 +extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
-+extern uint32_t processor_avail_count;
-+extern volatile uint32_t armcpu_smp_step[8];
-+extern volatile uint32_t armcpu_smp_fail[8];
-+extern volatile int32_t armcpu_smp_psci_rc[8];
-+extern volatile uint64_t armcpu_ipi_sent;
-+extern volatile uint64_t armcpu_ipi_interrupts;
 +
 +static uint32_t
 +wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
@@ -4438,10 +4467,15 @@ new file mode 100644
 +	bzero(&s, sizeof(s));
 +	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_hb_snap_cb, &s, NULL, NULL);
 +
-+	printf("wuji: hb t=%us cpus=%u frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
-+	    (unsigned)t_sec, (unsigned)processor_avail_count, (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
-+	    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud);
-+	if (t_sec == 15U && processor_avail_count < 8U) {
++	{
++		uint32_t smp_reg = 0, smp_t = 0, smp_i = 0;
++		wuji_smp_health(&smp_reg, &smp_t, &smp_i);
++		printf("wuji: hb t=%us cpus=%u/%u T=%02x I=%02x frames=%u vsync=%u/%u var_free=%uM procs=%d sb=%d bb=%d rb=%d lsd=%d inst=%d icn=%d act=%d sec=%d bud=%d\n",
++		    (unsigned)t_sec, (unsigned)processor_avail_count, (unsigned)smp_reg,
++		    (unsigned)smp_t, (unsigned)smp_i,
++		    (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
++		    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud);
++		if (t_sec == 15U && (processor_avail_count < 8U || smp_t != 0xffU || smp_i != 0xffU)) {
 +		printf("wuji: smp-diag: step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d\n",
 +		    armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
 +		    armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
@@ -4449,6 +4483,7 @@ new file mode 100644
 +		    armcpu_smp_fail[4], armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7],
 +		    armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
 +		    armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
++	}
 +	}
 +
 +	wuji_sample_proc_cpu(s.sb, &sb_ms, &sb_thr);

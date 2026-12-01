@@ -428,3 +428,24 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `49c3dddb1763e36dc387e7b4f59e52124501bd642db1096bddefde5a3dea5835`
   - `payload.img` (verbose `-v vc-text=1`): `6e7f7a0b1e7abf5e9221f1cd2906771943544d45bbeac6861fcd857ab912472a`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `732d1fc922fced90b1943be66abad6b74c4574c01e235f367f4b4a33c780259b`
+
+### r27 (Full 6-part SM8850 8-core SMP audit: fix ml_get_cpu_number AFF2 collision + SMP hygiene + per-CPU T/I telemetry)
+- Root cause of r26 CPU 0 Data Abort (`pc=0xfffffff007424550`, `lr=0xfffffff0074244e4`, `x20=0xfffffff007ad70c0` = `&CpuDataEntries[1]`):
+  - `0xfffffff007424550` = `_cpu_start + 0xd4` (`stp x9, x19, [x8, #0x1c8]` with `first_thread` in `x8 == NULL`).
+  - `osfmk/arm64/machine_routines.c:1254` (`ml_get_cpu_number`) masked `phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK` (`0xFFFF`), stripping `AFF2` (`0x10000`) on SM8850 `cpu6 (0x10000)` and `cpu7 (0x10100)`.
+  - Consequently `cpu6` collided with `cpu0` (re-running boot-CPU `IOCPUInterruptController` registration) and `cpu7` collided with `cpu1`, re-calling `ml_processor_register(log_id=1)` and overwriting `CpuDataEntries[1]` with a fresh zeroed `cpu_data_t` while `cpu1`'s `startThread` was entering `_cpu_start(1)`.
+- Full 6-part offline audit verified:
+  1. Stock TB324ZC `vendor_boot_a.img` DTB (`Canoe v2 SoC`) matches `sm8850.dtsi` 100%: `GICD 0x17000000/0x10000`, `GICR 0x17080000/0x200000`, `redistributor-stride=0x40000`, 8 CPUs `0x0..0x500, 0x10000, 0x10100`, `arm,armv8-timer` 19.2 MHz PPI 27, PSCI `smc`.
+  2. `drivers/ArmCpu/ArmCpu.cpp` full path: `wakeRedistributor`, `enableGic` (`smp-gic=1`), `startCPU` (`PSCI CPU_ON`), and `signalCPU` (`ICC_SGI1R_EL1` with `Aff2` `[39:32]`) all support 8-core `Aff2` cleanly.
+  3. Secondary CPU `start.s` (`#0xFFFFFF`, `VBAR_EL1 = ExceptionVectorsBase`, `TTBR1_EL1 = cpu_ttep`, `SCTLR_EL1_DEFAULT`) + `arm_init_cpu` (`PAN`, `cpu_timebase_init`, `_enable_virtual_timer` with zero remaining `CNTP_*` writes under Gunyah) verified clean.
+  4. Single-cluster `MAX_CPU_CLUSTERS=1` (`pset0`) + `wuji_ufs` mutexes verified; replaced shared static path buffers in `wuji_var.c` with local stack buffers + atomic trylock.
+- Fixes:
+  - `soc/sm8850/patches/xnu/0004-sm8850-mpidr-aff2-cpu-number.patch` (added to `soc/sm8850/patches/xnu/series`): change `ml_get_cpu_number` mask to `MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK` (`#0xffffff`, verified in binary at `_ml_get_cpu_number`).
+  - `scripts/wuji_var.c` (synced to `0002-wuji-ufs-driver.patch`): SMP-safe local buffers + atomic trylock, plus 1-line all-core health telemetry (`wuji: smp: reg=%u online=%u T=0x%02x I=0x%02x ipi=%llu/%llu` and `cpus=%u/%u T=%02x I=%02x` in `wuji: hb`).
+  - `tests/test_wuji_smp_mpidr.c`: new ASan+UBSan host unit test (15/15 PASS) reproducing old `0xFFFF` collision and verifying `0xFFFFFF`, `GICR_TYPER`, `0x40000` stride, `ICC_SGI1R_EL1`, and `T`/`I` masks.
+- Artifacts:
+  - `kernel.macho` (raw): `0b326cd753000ee425d5144be59661df2d74652c2c0550004795c57e0aa72fa5`
+  - `kernel.macho` (AMFI no-PMGR): `f7b498c7c133a898c826e12894978aa940288e8f85ef3e1b9f6b514fd3b536da`
+  - `kernel.macho.adt`: `715be3ecc4e9d514fe2d1ac168cd1f59a5eb25c3da69b2b3daad1310a93d5a8a`
+  - `payload.img` (verbose `-v vc-text=1`): `133ec5ae24c9ba0abfb38b6fb70733b3ebda987117ff43351e39a46eeed656ea`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `7509b83bd560af4b58535cf782692903b8acd718a84e343b5d1c04856b6cddff`
