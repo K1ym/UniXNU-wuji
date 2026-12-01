@@ -87,3 +87,15 @@ Device r6 reached launchd main(); only EROFS(30) blocks remained. Fixes:
   (purplebuddy skip-setup, springboard watchdogs off, migration 21H461, CA framebuffer compat).
 - vendor apfs APFSSYNTH prints reduced to hits; carrier accept printed once; no-lc=1 in args
   (launch constraints skip for the daemon chain).
+
+## M3-r7b fix (2026-12-01 09:57): restore BSD APFS registration in 0004-wuji-bsd-apfs.patch
+Device r7 (b889852) fell back to `fstype=mockfs` and failed `rootauth` because regenerating
+`patches/xnu/0004-wuji-bsd-apfs.patch` in r7 dropped the four XNU integration hunks
+(`bsd/conf/Makefile.arm64`, `bsd/conf/files`, `bsd/vfs/vfs_conf.c`, `config/MASTER`), leaving
+`apfs_mountroot` uncompiled and unregistered in `_vfstbllist`; `scripts/vendor/apfs/apfs_vnops.c`
+also had an unescaped literal newline in the hit-only `APFSSYNTH` `printf`. Fixed the `printf`,
+regenerated `0004-wuji-bsd-apfs.patch` cleanly via `patch-wuji-apfs.py` against the post-0002 tree,
+forced rebuild of `vfs_conf.o` and all 7 `apfs_*.o`, verified `_apfs_mountroot` in `vfs_conf.o`
+and `kernel.macho` with `_vfstbllist` referencing `_apfs_mountroot` strictly before `_mockfs_mountroot`,
+re-applied `patch-wuji-amfi-nopmgr.py`, and rebuilt `payload.img` with trustcache and all r7
+writable `/private/var` tmpfs changes preserved.

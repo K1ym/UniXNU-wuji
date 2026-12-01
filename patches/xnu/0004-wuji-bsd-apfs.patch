@@ -1,10 +1,49 @@
 From: UniXNU-wuji
 Subject: BSD read-only APFS reader (from UniXNU-pudding vendor/apfs, renamed)
 
-Generated against the series tree including 0002. Installs the BSD APFS reader
-registered before mockfs, with mp->mnt_devvp bound on kernel mounts and the
-APFSSYNTH probe output reduced to hits only.
+Generated against the series tree including 0002. The prelinked
+com.apple.filesystems.apfs kext only accepts IOKit IOMedia and refuses the BSD
+bdevsw root device; mockfs then swallows the root and exec fails ENOEXEC.
+Installs the BSD APFS reader, registered unconditionally before mockfs in
+vfstable, with mp->mnt_devvp bound on kernel mounts and APFSSYNTH probe output
+reduced to hits only.
 
+diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+index a4d2504..4180b96 100644
+--- a/bsd/conf/Makefile.arm64
++++ b/bsd/conf/Makefile.arm64
+@@ -5,6 +5,12 @@
+ # Inline assembly doesn't interact well with LTO
+ fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
+ 
++# libdeflate's arm headers (bsd/miscfs/apfs/libdeflate) include the compiler's own
++# <arm_acle.h> and <arm_neon.h>, which the kernel's include paths do not have: they come
++# after those paths, so the kernel's <stdint.h> and the rest are still the ones found.
++apfs_deflate.o_CFLAGS_ADD += -idirafter $(shell $(CC) -print-resource-dir)/include
++
++
+ kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
+ kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
+ 
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7321321..1a4f2f4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -615,3 +615,14 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+ bsd/skywalk/packet/pbufpool.c			optional skywalk
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
++
++#
++# APFS (read-only Apple File System) -- added by patch-wuji-apfs.py
++#
++bsd/miscfs/apfs/apfs_deflate.c		standard
++bsd/miscfs/apfs/apfs_zbitmap.c		standard
++bsd/miscfs/apfs/apfs_lib.c		standard
++bsd/miscfs/apfs/apfs_write.c		standard
++bsd/miscfs/apfs/apfs_store.c		standard
++bsd/miscfs/apfs/apfs_vfsops.c		standard
++bsd/miscfs/apfs/apfs_vnops.c		standard
 diff --git a/bsd/miscfs/apfs/apfs.h b/bsd/miscfs/apfs/apfs.h
 new file mode 100644
 index 0000000..b55871a
@@ -8047,10 +8086,10 @@ index 0000000..24e7bd6
 +};
 diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
 new file mode 100644
-index 0000000..5c674e1
+index 0000000..4b80bd8
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vnops.c
-@@ -0,0 +1,1346 @@
+@@ -0,0 +1,1345 @@
 +/*
 + * apfs vnode operations.  Read only; see apfs.h.
 + *
@@ -8430,8 +8469,7 @@ index 0000000..5c674e1
 +		const struct apfs_synth *sy = apfs_synth_find(am, dn->an_id, cnp->cn_nameptr,
 +		    (size_t)cnp->cn_namelen);
 +
-+		if (sy != NULL) printf("APFSSYNTH: hit parent=%llu name=%.*s
-+",
++		if (sy != NULL) printf("APFSSYNTH: hit parent=%llu name=%.*s\n",
 +		    (unsigned long long)dn->an_id, (int)cnp->cn_namelen, cnp->cn_nameptr);
 +
 +		if (sy != NULL) {
@@ -15848,3 +15886,90 @@ index 0000000..89bed59
 +int zbm_decompress(void *dest, size_t dest_size, const void *src, size_t src_size, size_t *out_len);
 +
 +#endif /* _LIBZBITMAP_H */
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+index 0e23dd7..4e54a0d 100644
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -102,6 +102,9 @@ extern struct vfsops bindfs_vfsops;
+ extern  struct vfsops mockfs_vfsops;
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* MOCKFS */
++extern  struct vfsops apfs_vfsops;
++extern  int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
++
+ 
+ enum fs_type_num {
+ 	FT_DEVFS = 19,
+@@ -109,7 +112,8 @@ enum fs_type_num {
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+-	FT_MOCKFS  = 0x6D6F636B
++	FT_MOCKFS  = 0x6D6F636B,
++	FT_APFS    = 0x61706673
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+@@ -193,6 +197,33 @@ static struct vfstable vfstbllist[] = {
+ 	},
+ #endif /* BINDFS */
+ 
++
++	/*
++	 * Apple File System, read only: the root and every image of this port's (the RAM
++	 * disks are APFS containers).  Before mockfs, which accepts any root device: a device
++	 * that is not APFS comes back EINVAL and vfs_mountroot() goes on to the next.
++	 */
++	{
++		.vfc_vfsops = &apfs_vfsops,
++		.vfc_name = "apfs",
++		.vfc_typenum = FT_APFS,
++		.vfc_refcount = 0,
++		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
++		.vfc_mountroot = apfs_mountroot,
++		.vfc_next = NULL,
++		.vfc_reserved1 = 0,
++		.vfc_reserved2 = 0,
++		/*
++		 * Generic args, not local: a kernel mount of a filesystem marked
++		 * VFC_VFSLOCALARGS is refused outright (mount_common), and this one has to be
++		 * mountable from the kernel.  So apfs_mount() takes the device's path as its
++		 * mount data and opens it itself.
++		 */
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
++		.vfc_descptr = NULL,
++		.vfc_descsize = 0,
++		.vfc_sysctl = NULL
++	},
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+ 	{
+@@ -296,6 +327,8 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
+ #if MOCKFS
+ extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
+ #endif /* MOCKFS */
++extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
++
+ 
+ extern const struct vnodeopv_desc nullfs_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+@@ -326,5 +359,7 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ #if MOCKFS
+ 	&mockfs_vnodeop_opv_desc,
+ #endif /* MOCKFS */
++	&apfs_vnodeop_opv_desc,
++
+ 	NULL
+ };
+diff --git a/config/MASTER b/config/MASTER
+index abf9fe9..9a01581 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -116,6 +116,7 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+ #	4.4 filesystems
+ #
+ options		MOCKFS		# Boot from an executable	# <mockfs>
++options		APFS		# Apple File System, read only	# <apfs>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
