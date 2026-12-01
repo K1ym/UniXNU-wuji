@@ -69,6 +69,8 @@ struct wuji_tmpfs_args {
 #define WUJI_VAR_MAX_DIRS        16384
 #define WUJI_MOBILE_UID          501U
 #define WUJI_MOBILE_GID          501U
+#define WUJI_INSTALLD_UID        33U
+#define WUJI_INSTALLD_GID        33U
 
 /* Single heap-allocated scratch context shared across all helpers so no function
  * places large path buffers, I/O buffers, nameidata, or vnode_attr on the 16 KiB
@@ -112,6 +114,7 @@ wuji_is_ui_proc(const char *name)
 	       !strcmp(name, "keybagd") ||
 	       !strcmp(name, "containermanagerd") ||
 	       !strcmp(name, "installd") ||
+	       !strcmp(name, "usermanagerd") ||
 	       !strcmp(name, "PosterBoard");
 }
 
@@ -178,6 +181,12 @@ static uint32_t wuji_lsd_sc_count = 0;
 static int wuji_lsd_sc_pid = 0;
 static volatile int wuji_lsd_abrt_dumped = 0;
 
+static struct wuji_lsd_sc_entry wuji_cm_sc_ring[16];
+static uint32_t wuji_cm_sc_head = 0;
+static uint32_t wuji_cm_sc_count = 0;
+static uint32_t wuji_cm_enoent_cnt = 0;
+static volatile int wuji_cm_sc_dumped = 0;
+
 volatile uint32_t wuji_var_copy_dirs = 0;
 volatile uint32_t wuji_var_copy_files = 0;
 volatile uint32_t wuji_var_copy_links = 0;
@@ -188,31 +197,74 @@ wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error)
 {
 	int pid;
 
-	if (wuji_lsd_abrt_dumped || p == NULL || error == 0) {
+	if (p == NULL || error == 0) {
 		return;
 	}
-	if (p->p_name[0] != 'l' || p->p_name[1] != 's' || p->p_name[2] != 'd' || p->p_name[3] != '\0') {
+	if (!wuji_lsd_abrt_dumped &&
+	    p->p_name[0] == 'l' && p->p_name[1] == 's' &&
+	    p->p_name[2] == 'd' && p->p_name[3] == '\0') {
+		pid = proc_getpid(p);
+		if (pid != wuji_lsd_sc_pid) {
+			wuji_lsd_sc_pid = pid;
+			wuji_lsd_sc_head = 0;
+			wuji_lsd_sc_count = 0;
+		}
+		if (wuji_lsd_sc_count > 0) {
+			uint32_t prev = (wuji_lsd_sc_head + 15U) & 15U;
+			if (wuji_lsd_sc_ring[prev].code == (uint16_t)code &&
+			    wuji_lsd_sc_ring[prev].err == (uint16_t)error) {
+				return;
+			}
+		}
+		wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].code = (uint16_t)code;
+		wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].err = (uint16_t)error;
+		wuji_lsd_sc_head = (wuji_lsd_sc_head + 1U) & 15U;
+		if (wuji_lsd_sc_count < 16U) {
+			wuji_lsd_sc_count++;
+		}
 		return;
 	}
-	pid = proc_getpid(p);
-	if (pid != wuji_lsd_sc_pid) {
-		wuji_lsd_sc_pid = pid;
-		wuji_lsd_sc_head = 0;
-		wuji_lsd_sc_count = 0;
-	}
-	if (wuji_lsd_sc_count > 0) {
-		uint32_t prev = (wuji_lsd_sc_head + 15U) & 15U;
-		if (wuji_lsd_sc_ring[prev].code == (uint16_t)code &&
-		    wuji_lsd_sc_ring[prev].err == (uint16_t)error) {
+	if (!wuji_cm_sc_dumped &&
+	    p->p_name[0] == 'c' && p->p_name[1] == 'o' &&
+	    !strcmp(p->p_name, "containermanagerd")) {
+		if (error == ENOENT) {
+			wuji_cm_enoent_cnt++;
 			return;
 		}
+		if (wuji_cm_sc_count > 0) {
+			uint32_t prev = (wuji_cm_sc_head + 15U) & 15U;
+			if (wuji_cm_sc_ring[prev].code == (uint16_t)code &&
+			    wuji_cm_sc_ring[prev].err == (uint16_t)error) {
+				return;
+			}
+		}
+		wuji_cm_sc_ring[wuji_cm_sc_head & 15U].code = (uint16_t)code;
+		wuji_cm_sc_ring[wuji_cm_sc_head & 15U].err = (uint16_t)error;
+		wuji_cm_sc_head = (wuji_cm_sc_head + 1U) & 15U;
+		if (wuji_cm_sc_count < 16U) {
+			wuji_cm_sc_count++;
+		}
 	}
-	wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].code = (uint16_t)code;
-	wuji_lsd_sc_ring[wuji_lsd_sc_head & 15U].err = (uint16_t)error;
-	wuji_lsd_sc_head = (wuji_lsd_sc_head + 1U) & 15U;
-	if (wuji_lsd_sc_count < 16U) {
-		wuji_lsd_sc_count++;
+}
+
+void wuji_dump_cm_syscalls(void);
+void
+wuji_dump_cm_syscalls(void)
+{
+	uint32_t count = wuji_cm_sc_count;
+	uint32_t start = (count < 16U) ? 0U : wuji_cm_sc_head;
+
+	printf("wuji: cm-syscalls:");
+	if (count == 0) {
+		printf(" (none)");
+	} else {
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t idx = (start + i) & 15U;
+			printf(" #%u:%u", (unsigned)wuji_cm_sc_ring[idx].code,
+			    (unsigned)wuji_cm_sc_ring[idx].err);
+		}
 	}
+	printf(" enoent=%u\n", (unsigned)wuji_cm_enoent_cnt);
 }
 
 static void
@@ -232,6 +284,7 @@ wuji_dump_lsd_abrt_diag(proc_t p)
 		}
 	}
 	printf("\n");
+	wuji_dump_cm_syscalls();
 
 	if (p != current_proc()) {
 		printf("wuji: lsd-bt: non-current proc\n");
@@ -287,7 +340,7 @@ wuji_dump_lsd_abrt_diag(proc_t p)
 
 struct wuji_proc_snap {
 	uint32_t total;
-	int sb, rb, cm, kb, bb;
+	int sb, rb, cm, kb, bb, lsd, um;
 };
 
 static int
@@ -313,6 +366,10 @@ wuji_proc_snap_cb(proc_t p, void *arg)
 		s->kb = pid;
 	} else if (!strcmp(name, "backboardd")) {
 		s->bb = pid;
+	} else if (!strcmp(name, "lsd")) {
+		s->lsd = pid;
+	} else if (!strcmp(name, "usermanagerd")) {
+		s->um = pid;
 	}
 	return PROC_RETURNED;
 }
@@ -325,8 +382,12 @@ wuji_print_proc_snapshot(void)
 
 	bzero(&s, sizeof(s));
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wuji_proc_snap_cb, &s, NULL, NULL);
-	printf("wuji: procs total=%u sb=%d rb=%d cm=%d kb=%d bb=%d\n",
-	    s.total, s.sb, s.rb, s.cm, s.kb, s.bb);
+	printf("wuji: procs total=%u sb=%d rb=%d cm=%d kb=%d bb=%d lsd=%d um=%d\n",
+	    s.total, s.sb, s.rb, s.cm, s.kb, s.bb, s.lsd, s.um);
+	if (!wuji_cm_sc_dumped && wuji_cm_sc_count > 0) {
+		wuji_cm_sc_dumped = 1;
+		wuji_dump_cm_syscalls();
+	}
 }
 
 void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code, const char *desc);
@@ -968,28 +1029,67 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 
 	static const struct { const char *path; uid_t uid; gid_t gid; int mode; } dirs[] = {
 		{ "keybags", 0, 0, 0755 },
+		{ "Keychains", 0, 0, 0755 },
+		{ "installd", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
 		{ "mobile", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/tmp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0777 },
+		{ "mobile/Applications", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Library", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Application Support", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Library/Preferences", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Library/Caches", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Caches/com.apple.containermanagerd", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/MobileContainerManager", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Logs", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0775 },
+		{ "mobile/Library/Logs/CrashReporter", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0775 },
+		{ "mobile/Library/Logs/CrashReporter/DiagnosticLogs", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Cookies", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0700 },
+		{ "mobile/Library/Keyboard", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0700 },
+		{ "mobile/Library/Inboxes", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/WebClips", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0700 },
+		{ "mobile/Library/Safari", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0700 },
+		{ "mobile/Media", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0750 },
+		{ "mobile/Media/DCIM", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0750 },
+		{ "mobile/Media/PhotoData", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0750 },
+		{ "mobile/Media/Photos", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0750 },
 		{ "mobile/Containers", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Temp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Containers/Data", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Data/Application", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "mobile/Containers/Data/InternalDaemon", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Data/PluginKitPlugin", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Data/VPNPlugin", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Shared", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Containers/Shared/AppGroup", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
 		{ "root", 0, 0, 0755 },
 		{ "root/Library", 0, 0, 0755 },
 		{ "root/Library/Preferences", 0, 0, 0755 },
+		{ "root/Library/Caches", 0, 0, 0755 },
+		{ "root/Library/Caches/com.apple.containermanagerd", 0, 0, 0755 },
+		{ "root/Library/MobileContainerManager", 0, 0, 0755 },
 		{ "tmp", 0, 0, 01777 },
 		{ "run", 0, 0, 0755 },
 		{ "log", 0, 0, 0755 },
 		{ "log/com.apple.xpc.launchd", 0, 0, 0755 },
+		{ "logs", 0, 0, 0770 },
+		{ "logs/WindowServer", 0, 0, 0755 },
 		{ "db", 0, 0, 0755 },
 		{ "db/timezone", 0, 0, 0755 },
 		{ "db/com.apple.xpc.launchd", 0, 0, 0755 },
+		{ "db/com.apple.xpc.launchd/config", 0, 0, 0755 },
 		{ "db/lsd", 0, 0, 0755 },
+		{ "db/Sandbox", 0, 0, 0700 },
+		{ "db/lockdown", 0, 0, 0700 },
+		{ "db/os_eligibility", 0, 0, 0755 },
+		{ "db/eligibilityd", 0, 0, 0755 },
+		{ "db/biome", 0, 0, 0751 },
+		{ "db/diagnostics", 0, 0, 0751 },
+		{ "db/timed", 0, 0, 0750 },
+		{ "db/systemstats", 0, 0, 0755 },
 		{ "dirs_cleaner", 0, 0, 0755 },
 		{ "containers", 0, 0, 0755 },
-		{ "containers/Bundle", 0, 0, 0755 },
+		{ "containers/Bundle", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
+		{ "containers/Bundle/Application", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
 		{ "containers/Data", 0, 0, 0755 },
 		{ "containers/Data/System", 0, 0, 0755 },
 		{ "containers/Data/Application", 0, 0, 0755 },
@@ -997,6 +1097,21 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "containers/Shared", 0, 0, 0755 },
 		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
 		{ "containers/Temp", 0, 0, 01777 },
+		{ "containers/Temp/System", 0, 0, 0755 },
+		{ "containers/Temp/Bundle", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
+		{ "containers/Temp/Data", 0, 0, 0755 },
+		{ "containers/Temp/Data/InternalDaemon", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "Managed Preferences", 0, 0, 0755 },
+		{ "Managed Preferences/mobile", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "OOPJit", 0, 0, 0777 },
+		{ "buddy", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0700 },
+		{ "datamigrator", 0, 0, 0755 },
+		{ "folders", 0, 0, 0755 },
+		{ "protected", 0, 0, 0755 },
+		{ "protected/trustd", 0, 0, 0755 },
+		{ "vm", 0, 0, 0755 },
+		{ "msgs", 0, 0, 0755 },
+		{ "audit", 0, 0, 0700 },
 	};
 	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		snprintf(sc->path_buf, sizeof(sc->path_buf), "/private/var/%s", dirs[i].path);
@@ -1024,6 +1139,12 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 			printf("wuji: var seed write %s rc=%d\n", sc->path_buf, error);
 			goto out;
 		}
+	}
+
+	/* Create /private/var/OOPJit/anchor (matches data.dbr) */
+	{
+		static const uint8_t zero = 0;
+		(void)wuji_var_write_file(sc, "/private/var/OOPJit/anchor", &zero, 0, 0, 0, 0644, ctx);
 	}
 
 	/* Verify final /private/var/mobile ownership on tmpfs */

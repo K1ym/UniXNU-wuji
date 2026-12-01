@@ -249,7 +249,7 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 	if (n == 1 || n == 2 || n == 3 || n == 5 || n == 10 || n == 20 || n == 50) {
 		printf("wuji: fb: frame #%u status=0x%x bytes=%llu\n",
 		    n, (unsigned)status, (unsigned long long)bytes);
-		if (n == 1 || n == 5) {
+		if (n == 1 || n == 5 || n == 10 || n == 20) {
 			printf("wuji: status aks_stage=%u aks_rc=%d aks_opens=%u aks_calls=%u vsync_hz=%u vsync_start=%llu vsync_arm=%llu vsync_sent=%llu\n",
 			    native_keyevents_stage, native_keyevents_status,
 			    native_aks_opens, native_aks_calls, wuji_vsync_hz,
@@ -261,6 +261,8 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 				    wuji_r11_union_rc, wuji_r11_libobjc_rc,
 				    wuji_r11_dyld_rc, wuji_r11_webext_rc,
 				    wuji_var_copy_dirs, wuji_var_copy_files, wuji_var_copy_links);
+			}
+			if (n == 5 || n == 10 || n == 20) {
 				wuji_print_proc_snapshot();
 			}
 		}

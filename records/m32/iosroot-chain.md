@@ -227,3 +227,28 @@ in a `SIGABRT` loop (`sig=6 ns=2 code=0x6 desc=(none)`). r12 adds lightweight X-
   export `r11` union probe results (`union_rc`, `libobjc_rc`, `dyld_rc`, `webext_rc`), `/private/var`
   copy counts (`dirs/files/links`), and an `allproc` snapshot (`total`, `sb`, `rb`, `cm`, `kb`, `bb`),
   printed once alongside `frame #5` (`wuji: r11-summary ...` and `wuji: procs ...`).
+
+## M3-r13 bring-up (2026-12-01 14:21): tmpfs VNOP_RENAMEX fallback + complete /private/var container skeleton + containermanagerd diagnostics
+Device r12 (0fe4536) confirmed `r11-summary union_rc=0 libobjc=0 dyld=0 webext=0 var=165/39/1`,
+154 live processes (`sb=26 rb=27 cm=61 kb=45 bb=55`), and symbolicated `lsd`'s `SIGABRT` backtrace
+to `___31-[_LSDefaults userContainerURL]_block_invoke + 0x2d8` (`CoreServices` `0x187d496c8: bl _abort`
+after `container_query_get_single_result(class=10, flags=0x900000001)` returned `NULL` from
+`containermanagerd` PID 61). r13 fixes the verified `tmpfs` VFS and `/private/var` container gaps
+and adds `containermanagerd` / `usermanagerd` visibility:
+- `bsd/vfs/kpi_vfs.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): in `vn_rename()`, when
+  `VNOP_RENAMEX` returns `ENOTSUP` on a writable mount (such as stock `tmpfs`, which implements
+  `vnop_rename` but not `vnop_renamex`) and `!(flags & VFS_RENAME_SWAP)`, fall back to `VNOP_RENAME`
+  (VFS has already enforced `VFS_RENAME_EXCL` `EEXIST` and `VFS_RENAME_NOFOLLOW_ANY` in
+  `renameatx_internal`/`namei`, while preserving `ENOTSUP` for `VFS_RENAME_SWAP` so
+  `MCMFileManager replaceItemAtDestinationURL:` takes its built-in fallback).
+- `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): complete the `/private/var`
+  directory skeleton and POSIX ownership (`mobile 501:501`, `_installd 33:33`, `root 0:0`) matching
+  `data.dbr` and `MCMManagedPathRegistry`/`MCMManagedUserPathRegistry` (`mobile/Containers/{Temp,Data/*,Shared/AppGroup}`,
+  `mobile/Library/{MobileContainerManager,Caches/com.apple.containermanagerd,Application Support,Logs/CrashReporter,...}`,
+  `root/Library/{MobileContainerManager,Caches/com.apple.containermanagerd}`, `containers/{Bundle/Application,Temp/*}`,
+  `db/{Sandbox,lockdown,os_eligibility,eligibilityd,biome,diagnostics,...}`, `Keychains`, `installd`,
+  `Managed Preferences/mobile`, `OOPJit/anchor`, `protected/trustd`, `buddy`, `datamigrator`, `folders`).
+- `scripts/wuji_var.c` & `scripts/wuji_legacy_display_probe.cpp`: trace `usermanagerd` in UI exec/exit,
+  record a 16-entry non-`ENOENT` failing-syscall ring for `containermanagerd` (`wuji: cm-syscalls:`),
+  and print extended `wuji: procs total=... sb=... rb=... cm=... kb=... bb=... lsd=... um=...` +
+  `wuji: status` at `frame #5`, `#10`, and `#20`.
