@@ -407,7 +407,8 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	 * there and is to be made is refused here.
 	 */
 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
-	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
+	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME) &&
+	    !(vfs_flags(am->am_mp) & MNT_UNION)) {
 		return EROFS;
 	}
 	/*

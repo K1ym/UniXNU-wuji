@@ -86,10 +86,10 @@ index 0000000..44759e5
 +}
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..f267053
+index 0000000..1661b50
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2761 @@
+@@ -0,0 +1,2880 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -1472,6 +1472,7 @@ index 0000000..f267053
 +vnode_t wuji_cryptex_alias_vp = NULLVP;
 +vnode_t wuji_cache_parent = NULLVP;
 +vnode_t wuji_cache_dir_vp = NULLVP;
++volatile int wuji_union_mounted = 0;
 +
 +extern int vn_getpath(vnode_t vp, char *path, int *len);
 +
@@ -1509,7 +1510,7 @@ index 0000000..f267053
 +			printf("wuji: alias miss OS: alias_vp NULL (cryptex not mounted)\n");
 +			return ENOENT;
 +		}
-+		if (!wuji_path_is(dvp, "/System/Cryptexes")) {
++		if (dvp != wuji_cryptex_alias_parent && !wuji_path_is(dvp, "/System/Cryptexes")) {
 +			return ENOENT;
 +		}
 +		target = wuji_cryptex_alias_vp;
@@ -1518,6 +1519,10 @@ index 0000000..f267053
 +			wuji_fbcon_mark("apfs: OS alias hit\n");
 +		}
 +	} else if (namelen == 14 && memcmp(name, "com.apple.dyld", 14) == 0) {
++		if (wuji_union_mounted) {
++			/* Native /System/Library/Caches/com.apple.dyld lives on the upper MNT_UNION '/' mount. */
++			return ENOENT;
++		}
 +		if (!wuji_dyld_seen_logged) {
 +			char dbuf[MAXPATHLEN];
 +			int dlen = (int)sizeof(dbuf);
@@ -2582,11 +2587,26 @@ index 0000000..f267053
 +int
 +wuji_ufs_mount_cryptex(void)
 +{
++#if !CONFIG_UNION_MOUNTS
++#error wuji SystemOS composition requires CONFIG_UNION_MOUNTS
++#endif
 +	vfs_context_t ctx = vfs_context_kernel();
 +	vnode_t vp = NULLVP;
++	extern vnode_t rootvnode;
++	vnode_t orig_root = rootvnode;
++	mount_t orig_root_mp = orig_root != NULLVP ? vnode_mount(orig_root) : NULL;
++	dev_t base_root_dev = NODEV;
 +	char devpath[] = "/dev/wujiufs1";
 +	int error = ENOENT;
 +	int mounted = 0;
++
++	if (orig_root_mp != NULL) {
++		vnode_t rdevvp = vfs_devvp(orig_root_mp);
++		if (rdevvp != NULLVP) {
++			base_root_dev = vnode_specrdev(rdevvp);
++			vnode_put(rdevvp);
++		}
++	}
 +
 +	wuji_make_cryptex_dirs();
 +
@@ -2767,31 +2787,6 @@ index 0000000..f267053
 +		cache_purge_negatives(wuji_cryptex_alias_parent);
 +		wuji_fbcon_mark("alias purged\n");
 +	}
-+	if (wuji_cache_dir_vp == NULLVP) {
-+		vnode_t dvp = NULLVP, cpvp = NULLVP;
-+		int drc;
-+
-+		drc = vnode_lookup("/private/preboot/System/Library/Caches/com.apple.dyld",
-+		    0, &dvp, ctx);
-+		printf("wuji: cryptex cache dir lookup rc=%d vp=%d\n", drc, dvp != NULLVP);
-+		drc = vnode_lookup("/System/Library/Caches", 0, &cpvp, ctx);
-+		printf("wuji: cache parent lookup rc=%d vp=%d\n", drc, cpvp != NULLVP);
-+		if (dvp != NULLVP && cpvp != NULLVP) {
-+			wuji_cache_dir_vp = dvp;
-+			wuji_cache_parent = cpvp;
-+			cache_purge(cpvp);
-+			cache_purge_negatives(cpvp);
-+			wuji_fbcon_mark("cache alias armed\n");
-+		} else {
-+			if (dvp != NULLVP) {
-+				vnode_put(dvp);
-+			}
-+			if (cpvp != NULLVP) {
-+				vnode_put(cpvp);
-+			}
-+		}
-+	}
-+
 +		} else {
 +			if (avp != NULLVP) {
 +				vnode_put(avp);
@@ -2801,7 +2796,131 @@ index 0000000..f267053
 +			}
 +		}
 +	}
-+	/* Probes after the alias is armed: these are the lookups dyld will do. */
++
++	/*
++	 * Union-mount SystemOS (/dev/wujiufs1) read-only over '/' so /usr/lib/libobjc-trampolines.dylib,
++	 * /System/Library/Caches/com.apple.dyld, and all SystemOS frameworks are visible natively at '/'.
++	 * Runs after /private/preboot + boot-manifest-hash publication and before wuji_var_prepare().
++	 */
++	if (mounted) {
++		char root_mnt[] = "/";
++		int union_rc = kernel_mount("apfs", NULLVP, NULLVP, root_mnt, devpath,
++		    strlen(devpath) + 1, MNT_RDONLY | MNT_UNION, KERNEL_MOUNT_NOAUTH, ctx);
++		vnode_t new_root = rootvnode;
++		mount_t new_root_mp = new_root != NULLVP ? vnode_mount(new_root) : NULL;
++		uint64_t new_root_flags = new_root_mp != NULL ? vfs_flags(new_root_mp) : 0;
++		dev_t union_dev = NODEV;
++		int union_ok;
++
++		if (new_root_mp != NULL) {
++			vnode_t udevvp = vfs_devvp(new_root_mp);
++			if (udevvp != NULLVP) {
++				union_dev = vnode_specrdev(udevvp);
++				vnode_put(udevvp);
++			}
++		}
++		union_ok = (union_rc == 0 && new_root != NULLVP && new_root != orig_root &&
++		    (new_root_flags & (MNT_RDONLY | MNT_UNION)) == (MNT_RDONLY | MNT_UNION));
++		printf("wuji: union / mount rc=%d flags=0x%llx root_changed=%d dev=0x%x\n",
++		    union_rc, (unsigned long long)new_root_flags,
++		    new_root != orig_root ? 1 : 0, (unsigned)union_dev);
++
++		if (union_ok) {
++			dev_t expected_sysos = NODEV;
++			char tmp_devpath[64];
++			int root_auth;
++			int sysos_auth;
++
++			wuji_union_mounted = 1;
++			/*
++			 * Verify both base OS root (wujiufs0) and SystemOS union root (wujiufs1) via
++			 * VerifiedRoot before setting dyld_flags bit 3 (skip libignition preboot probe).
++			 */
++			root_auth = (base_root_dev != NODEV &&
++			    native_verified_block_root_authorized(base_root_dev));
++			sysos_auth = (union_dev != NODEV &&
++			    native_verified_block_volume_device("8846FE78-2910-4297-AF97-D59BB6F8FC16",
++			        &expected_sysos, tmp_devpath, sizeof(tmp_devpath)) &&
++			    expected_sysos == union_dev);
++			if (root_auth && sysos_auth) {
++				extern uint64_t dyld_flags;
++				extern void commpage_update_dyld_flags(uint64_t);
++
++				dyld_flags |= UINT64_C(8);
++				commpage_update_dyld_flags(dyld_flags);
++				printf("wuji: dyld_flags=0x%llx\n", (unsigned long long)dyld_flags);
++			} else {
++				printf("wuji: dyld_flags skipped root_auth=%d sysos_auth=%d\n",
++				    root_auth, sysos_auth);
++			}
++		} else if (wuji_cache_dir_vp == NULLVP) {
++			/* Fallback only if union mount failed: arm legacy com.apple.dyld alias. */
++			vnode_t dvp = NULLVP, cpvp = NULLVP;
++			int drc;
++
++			drc = vnode_lookup("/private/preboot/System/Library/Caches/com.apple.dyld",
++			    0, &dvp, ctx);
++			printf("wuji: cryptex cache dir lookup rc=%d vp=%d\n", drc, dvp != NULLVP);
++			drc = vnode_lookup("/System/Library/Caches", 0, &cpvp, ctx);
++			printf("wuji: cache parent lookup rc=%d vp=%d\n", drc, cpvp != NULLVP);
++			if (dvp != NULLVP && cpvp != NULLVP) {
++				wuji_cache_dir_vp = dvp;
++				wuji_cache_parent = cpvp;
++				cache_purge(cpvp);
++				cache_purge_negatives(cpvp);
++				wuji_fbcon_mark("cache alias armed\n");
++			} else {
++				if (dvp != NULLVP) {
++					vnode_put(dvp);
++				}
++				if (cpvp != NULLVP) {
++					vnode_put(cpvp);
++				}
++			}
++		}
++	}
++
++	/* Live verification probes right after MNT_UNION mount (before wuji_var_prepare). */
++	{
++		vnode_t pvp_probe = NULLVP;
++		int prc;
++
++		prc = vnode_lookup("/usr/lib/libobjc-trampolines.dylib", 0, &pvp_probe, ctx);
++		printf("wuji: union libobjc-trampolines rc=%d\n", prc);
++		if (prc == 0 && pvp_probe != NULLVP) {
++			vnode_put(pvp_probe);
++		}
++
++		pvp_probe = NULLVP;
++		prc = vnode_lookup("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++		    0, &pvp_probe, ctx);
++		printf("wuji: union dyld_shared_cache rc=%d\n", prc);
++		if (prc == 0 && pvp_probe != NULLVP) {
++			vnode_put(pvp_probe);
++		}
++
++		pvp_probe = NULLVP;
++		prc = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist",
++		    0, &pvp_probe, ctx);
++		printf("wuji: union WebContentExtension rc=%d\n", prc);
++		if (prc == 0 && pvp_probe != NULLVP) {
++			vnode_put(pvp_probe);
++		}
++
++		pvp_probe = NULLVP;
++		prc = vnode_lookup("/private/var", 0, &pvp_probe, ctx);
++		if (prc == 0 && pvp_probe != NULLVP) {
++			mount_t vmp = vnode_mount(pvp_probe);
++			printf("wuji: union /private/var rc=0 fstype=%s lower=%d\n",
++			    vmp != NULL ? vfs_statfs(vmp)->f_fstypename : "?",
++			    vmp == orig_root_mp ? 1 : 0);
++			vnode_put(pvp_probe);
++		} else {
++			printf("wuji: union /private/var rc=%d\n", prc);
++		}
++	}
++
++	/* Probes after mount/alias setup: verify dyld cache header readability. */
 +	{
 +		static const char * const after[] = {
 +			"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
@@ -5095,10 +5214,10 @@ index 10ac956..6b3b8c7 100644
  #if CONFIG_APPLEDOUBLE
  	if (_err == 0 && !NATIVE_XATTR(dvp)) {
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index dcebcb8..a3669ea 100644
+index dcebcb8..b3bff9d 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -2284,6 +2284,91 @@ out:
+@@ -2284,6 +2284,132 @@ out:
  }
  #endif
  
@@ -5124,11 +5243,15 @@ index dcebcb8..a3669ea 100644
 +{
 +	const char *root_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2";
 +	const char *cache_uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
-+	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
-+	vnode_t expected_parent = NULLVP, device_vnode;
++	static const char * const directories[] = {
++		"/System/Library/Caches/com.apple.dyld",
++		"/private/preboot/System/Library/Caches/com.apple.dyld",
++	};
++	vnode_t expected_parent = NULLVP, covered_vp = NULLVP, device_vnode;
 +	dev_t root_device = NODEV, cache_device = NODEV, expected = NODEV;
 +	char device_path[64];
 +	boolean_t authorized = FALSE;
++	boolean_t parent_matched = FALSE;
 +	int stage = 1;
 +
 +	if (process_root != rootvnode || !file || vnode_vtype(file) != VREG) goto out;
@@ -5140,6 +5263,30 @@ index dcebcb8..a3669ea 100644
 +	stage = 4;
 +	if (strcmp(vfs_statfs(root_mount)->f_fstypename, "apfs") ||
 +	    strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs")) goto out;
++	/*
++	 * When '/' is a MNT_UNION mount (SystemOS over base OS), checkdirs() moves rootvnode to the
++	 * upper SystemOS mount. Verify the upper union mount is authenticated SystemOS (cache_uuid),
++	 * then resolve root_mount down to the covered base OS mount (root_uuid) via vfs_vnodecovered().
++	 */
++	if (vfs_flags(root_mount) & MNT_UNION) {
++		dev_t upper_device = NODEV;
++		mount_t base_mount = NULL;
++		device_vnode = vfs_devvp(root_mount);
++		if (device_vnode) {
++			upper_device = vnode_specrdev(device_vnode);
++			vnode_put(device_vnode);
++		}
++		covered_vp = vfs_vnodecovered(root_mount);
++		if (covered_vp != NULLVP) {
++			base_mount = vnode_mount(covered_vp);
++		}
++		if (upper_device == NODEV ||
++		    !native_verified_block_volume_device(cache_uuid, &expected, device_path, sizeof(device_path)) ||
++		    expected != upper_device ||
++		    !base_mount || !(vfs_flags(base_mount) & MNT_RDONLY) ||
++		    strcmp(vfs_statfs(base_mount)->f_fstypename, "apfs")) goto out;
++		root_mount = base_mount;
++	}
 +	device_vnode = vfs_devvp(root_mount);
 +	if (device_vnode) {
 +		root_device = vnode_specrdev(device_vnode);
@@ -5159,13 +5306,26 @@ index dcebcb8..a3669ea 100644
 +	if (!native_verified_block_volume_device(cache_uuid, &expected, device_path, sizeof(device_path)) ||
 +	    expected != cache_device) goto out;
 +	stage = 8;
-+	if (vnode_lookup(directory, 0, &expected_parent, vfs_context_current())) goto out;
-+	stage = 9;
-+	if (vnode_vtype(expected_parent) != VDIR || vnode_mount(expected_parent) != cache_mount ||
-+	    vnode_parent(file) != expected_parent) goto out;
++	for (size_t di = 0; di < sizeof(directories) / sizeof(directories[0]); di++) {
++		vnode_t cand = NULLVP;
++		if (vnode_lookup(directories[di], 0, &cand, vfs_context_current()) == 0) {
++			if (vnode_vtype(cand) == VDIR && vnode_mount(cand) == cache_mount &&
++			    vnode_parent(file) == cand) {
++				expected_parent = cand;
++				parent_matched = TRUE;
++				break;
++			}
++			vnode_put(cand);
++		}
++	}
++	if (!parent_matched) {
++		stage = 9;
++		goto out;
++	}
 +	stage = 10;
 +	authorized = native_verified_block_root_authorized(root_device) ? TRUE : FALSE;
 +out:
++	if (covered_vp) vnode_put(covered_vp);
 +	if (expected_parent) vnode_put(expected_parent);
 +	wuji_cache_carrier_root_device = root_device;
 +	wuji_cache_carrier_file_device = cache_device;
@@ -5190,7 +5350,7 @@ index dcebcb8..a3669ea 100644
  /*
   * Setup part of _shared_region_map_and_slide().
   * It had to be broken out of _shared_region_map_and_slide() to
-@@ -2616,10 +2701,12 @@ after_root_check:
+@@ -2616,10 +2742,12 @@ after_root_check:
  		 * is either on the root volume or in the preboot cryptex volume.
  		 */
  		assert(rdir_vp != NULL);
@@ -5203,7 +5363,7 @@ index dcebcb8..a3669ea 100644
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
  #endif
-@@ -2634,6 +2721,7 @@ after_root_check:
+@@ -2634,6 +2762,7 @@ after_root_check:
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  			    && !owner_carrier
  #endif
@@ -5211,7 +5371,7 @@ index dcebcb8..a3669ea 100644
  			    ) {
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
-@@ -2657,6 +2745,7 @@ after_root_check:
+@@ -2657,6 +2786,7 @@ after_root_check:
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
  		    && !owner_carrier
  #endif

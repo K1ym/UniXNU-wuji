@@ -6362,10 +6362,10 @@ index 0000000..d59ebb7
 +#endif /* _MISCFS_APFS_APFS_STORE_H_ */
 diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
 new file mode 100644
-index 0000000..24e7bd6
+index 0000000..00c0b43
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vfsops.c
-@@ -0,0 +1,1717 @@
+@@ -0,0 +1,1722 @@
 +/*
 + * apfs mount-level operations.  See apfs.h; the format is in apfs_lib.c.
 + */
@@ -7840,6 +7840,11 @@ index 0000000..24e7bd6
 +			if (error == 0) {
 +				APFS_MP(mp)->am_owns_devvp = true;
 +				APFS_MP(mp)->am_shares_devvp = shared;
++				if (shared) {
++					/* Give each shared mount (e.g. MNT_UNION '/' vs /private/preboot)
++					 * its own fsid so vfs_getvfs / /.vol / LaunchServices do not collide. */
++					vfs_getnewfsid(mp);
++				}
 +				/*
 +				 * vfs_devvp() reads mp->mnt_devvp, and the cache carrier binds the
 +				 * SystemOS mount through it; the root mount gets it from vfs_mountroot
@@ -8085,10 +8090,10 @@ index 0000000..24e7bd6
 +};
 diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
 new file mode 100644
-index 0000000..21bb99d
+index 0000000..557efa6
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vnops.c
-@@ -0,0 +1,1354 @@
+@@ -0,0 +1,1355 @@
 +/*
 + * apfs vnode operations.  Read only; see apfs.h.
 + *
@@ -8498,7 +8503,8 @@ index 0000000..21bb99d
 +	 * there and is to be made is refused here.
 +	 */
 +	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
-+	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
++	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME) &&
++	    !(vfs_flags(am->am_mp) & MNT_UNION)) {
 +		return EROFS;
 +	}
 +	/*

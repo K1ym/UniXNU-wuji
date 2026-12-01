@@ -1472,6 +1472,11 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 			if (error == 0) {
 				APFS_MP(mp)->am_owns_devvp = true;
 				APFS_MP(mp)->am_shares_devvp = shared;
+				if (shared) {
+					/* Give each shared mount (e.g. MNT_UNION '/' vs /private/preboot)
+					 * its own fsid so vfs_getvfs / /.vol / LaunchServices do not collide. */
+					vfs_getnewfsid(mp);
+				}
 				/*
 				 * vfs_devvp() reads mp->mnt_devvp, and the cache carrier binds the
 				 * SystemOS mount through it; the root mount gets it from vfs_mountroot

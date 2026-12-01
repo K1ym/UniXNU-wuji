@@ -186,3 +186,28 @@ and `remindd` crashing repeatedly. r10 changes:
 - `scripts/wuji_legacy_display_probe.cpp`: emit one-line AKS + VSYNC runtime summary
   (`wuji: status aks_stage=... aks_opens=... aks_calls=... vsync_hz=... vsync_start=... vsync_arm=... vsync_sent=...`)
   on frames `#1` and `#5`.
+
+## M3-r11 bring-up (2026-12-01 12:47): SystemOS MNT_UNION on '/', dyld_flags=8, -no_slto_panic
+Device r10 (7f7b142) proved `AppleKeyStoreState` (`aks_stage=3 aks_opens=62 aks_calls=336`) and
+60 Hz display presentation (`vsync_hz=60 vsync_start=1`, frames `#1..#5`), while the `ui-exit`
+description probe identified the exact root cause of `remindd`/`lsd`/`cloudd` `SIGABRT` loops:
+`dlopen(/usr/lib/libobjc-trampolines.dylib, 0x0106): no such file, not in dyld cache` because
+`SystemOS` (`wujiufs1`) was not yet union-mounted over `/`. r11 completes the final 3 prerequisites:
+- `scripts/wuji_ufs.c.txt` (`patches/xnu/0002-wuji-ufs-driver.patch`): after `/private/preboot`
+  mount, `/chosen/boot-manifest-hash` publication, and `/System/Cryptexes/OS` alias setup (and
+  before `wuji_var_prepare()`), union-mount `/dev/wujiufs1` onto `/` with `MNT_RDONLY | MNT_UNION`
+  via `kernel_mount("apfs", NULLVP, NULLVP, "/", "/dev/wujiufs1", ...)`, disable the legacy
+  `com.apple.dyld` alias once union is active, set `dyld_flags |= 8` +
+  `commpage_update_dyld_flags(dyld_flags)` after verifying both base OS (`wujiufs0`) and SystemOS
+  (`wujiufs1`) via `VerifiedRoot`, and run 4 live probes (`libobjc-trampolines.dylib`,
+  `dyld_shared_cache_arm64`, `WebContentExtension.appex/Info.plist`, and `/private/var` lower
+  penetration).
+- `bsd/vm/vm_unix.c` (`patches/xnu/0002-wuji-ufs-driver.patch`): update `wuji_shared_cache_carrier()`
+  to verify both the upper `MNT_UNION` `SystemOS` root and covered base OS root (`vfs_vnodecovered()`)
+  and accept `expected_parent` at either `/System/Library/Caches/com.apple.dyld` or
+  `/private/preboot/System/Library/Caches/com.apple.dyld` on authenticated read-only `wujiufs1` APFS.
+- `scripts/vendor/apfs/apfs_vfsops.c` & `apfs_vnops.c` (`patches/xnu/0004-wuji-bsd-apfs.patch`):
+  assign a unique `f_fsid` (`vfs_getnewfsid(mp)`) on shared APFS mounts (`/` union vs
+  `/private/preboot`), and return `ENOENT` rather than `EROFS` on upper `MNT_UNION` `CREATE`/`RENAME`
+  misses so VFS traverses to the lower OS layer first.
+- `board.toml`: add `-no_slto_panic` to default iPadOS `payload.kernel_args`.
