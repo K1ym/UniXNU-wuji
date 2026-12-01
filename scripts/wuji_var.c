@@ -422,6 +422,9 @@ static char wuji_cm_enoent_seen[8][128];
 static uint32_t wuji_cm_fsctl_logged = 0;
 static uint32_t wuji_cm_unlink_logged = 0;
 static uint32_t wuji_cm_enoent_logged = 0;
+static char wuji_act_enoent_seen[8][96];
+static uint32_t wuji_act_enoent_head = 0;
+static uint32_t wuji_act_enoent_count = 0;
 
 void wuji_cm_log_fsctl(proc_t p, unsigned long cmd, int error, user_addr_t upath);
 void
@@ -460,7 +463,31 @@ void
 wuji_cm_log_enoent(proc_t p, user_addr_t upath)
 {
 	size_t got = 0;
-	if (wuji_cm_enoent_logged >= 8U || upath == 0 || !wuji_is_cm_proc(p)) {
+	if (p == NULL || upath == 0) {
+		return;
+	}
+	if (p->p_name[0] == 'm' && p->p_name[1] == 'o' &&
+	    !strcmp(p->p_name, "mobileactivationd")) {
+		static char act_tmp[96];
+		if (copyinstr(upath, act_tmp, sizeof(act_tmp), &got) == 0 && act_tmp[0] != '\0') {
+			int dup = 0;
+			for (uint32_t i = 0; i < wuji_act_enoent_count && i < 8U; i++) {
+				if (!strcmp(wuji_act_enoent_seen[i], act_tmp)) {
+					dup = 1;
+					break;
+				}
+			}
+			if (!dup) {
+				strlcpy(wuji_act_enoent_seen[wuji_act_enoent_head & 7U], act_tmp, sizeof(wuji_act_enoent_seen[0]));
+				wuji_act_enoent_head = (wuji_act_enoent_head + 1U) & 7U;
+				if (wuji_act_enoent_count < 8U) {
+					wuji_act_enoent_count++;
+				}
+			}
+		}
+		return;
+	}
+	if (wuji_cm_enoent_logged >= 8U || !wuji_is_cm_proc(p)) {
 		return;
 	}
 	if (copyinstr(upath, wuji_cm_path_buf, sizeof(wuji_cm_path_buf), &got) != 0) {
@@ -1155,6 +1182,11 @@ wuji_dump_cur_proc_bt(proc_t p, const char *name)
 	if (!strcmp(name, "mobileactivationd")) {
 		wuji_dump_proc_sc_ring("act-syscalls", wuji_act_sc_ring,
 		    wuji_act_sc_head, wuji_act_sc_count, wuji_act_enoent_cnt, 0, 0, 0);
+		uint32_t n = wuji_act_enoent_count;
+		uint32_t st = (n < 8U) ? 0U : wuji_act_enoent_head;
+		for (uint32_t i = 0; i < n; i++) {
+			printf("wuji: act-enoent[%u]: %s\n", (unsigned)i, wuji_act_enoent_seen[(st + i) & 7U]);
+		}
 	}
 }
 
@@ -2012,11 +2044,6 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 		{ "containers/Shared", 0, 0, 0755 },
 		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
-		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd", 0, 0, 0755 },
-		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library", 0, 0, 0755 },
-		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/ucrt", 0, 0, 0755 },
-		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/dcrt", 0, 0, 0755 },
-		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/internal", 0, 0, 0755 },
 		{ "hardware", 0, 0, 0755 },
 		{ "hardware/MobileActivation", 0, 0, 0755 },
 		{ "hardware/dcrt", 0, 0, 0755 },

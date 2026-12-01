@@ -93,8 +93,18 @@ chip_id = "207"
 owned_memory_size = "0x100000000"
 unique_chip_id = "required"
 
+[adt.root.string]
+serial-number = "DLXWUJI00001"
+mlb-serial-number = "DLX00000000WUJI01"
+model-number = "MP6G2"
+region-info = "LL/A"
+regulatory-model-number = "A1670"
+
 [adt.chosen.u32]
 display-scale = 2
+board-id = 12
+security-domain = 1
+effective-security-mode-ap = 1
 
 [adt.product.string]
 model = "lenovo,wuji"

@@ -367,3 +367,13 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload.img` SHA-256: `d1afa65952ad3e2eeb2b6c2e1b80bfcfa0bc98cf78ff3e7c9378fb1e75e9df3a`
 - `kernel.macho` (AMFI-patched) SHA-256: `a3f870558584c08b521a323718b0fac5c88ad6361d88804c7ab46d93991213ef`
 - `kernel.macho.adt` SHA-256: `ad2eed32303522262aa0a41404de43bd19f879b2c48bdba18de06f27e3b333b6`
+
+### r22: Complete ADT identity/security props (8 new) + SpringBoard no-auto-dim + clean container dirs & act-enoent
+- Disassembled `mobileactivationd` `_performMigration` / `_perform_sydro_data_migration_tasks` / `_dealwith_activation` / `_use_hactivation` (`-[DeviceType should_hactivate]`): confirmed zero filesystem errors in `r21` `act-syscalls`, while `/chosen` lacked `board-id`, `security-domain`, and `effective-security-mode-ap`, and root `/` lacked `serial-number` / `mlb-serial-number` / `model-number` / `region-info` / `regulatory-model-number`.
+- `board.toml`: added 5 root strings (`serial-number`, `mlb-serial-number`, `model-number`, `region-info`, `regulatory-model-number`) and 3 `/chosen` u32s (`board-id = 0xC`, `security-domain = 1`, `effective-security-mode-ap = 1`), preserving `chip-id = 0x207`.
+- `scripts/wuji_var_seed_plists.h`: added `SBDisableAutoDim`, `SBDontDimOrLockOnAC`, `SBDisableIdleSleep` (`true`) to `com.apple.springboard.plist`.
+- `scripts/wuji_var.c` & `patches/xnu/0002-wuji-ufs-driver.patch`: removed pre-created `containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd*` dirs (which `containermanagerd` moved to `System/Dead/`), kept `hardware/\*`, `mobile/Library/mad`, `root/Library/Lockdown`, and added zero-spam `wuji: act-enoent[0..7]` fallback printed only if `mobileactivationd` crashes.
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o`=64 B / `kpi_vfs.o`=448 B, AMFI `0xb40001e0` + `payload.img` readback + all 8 new ADT props & `chip-id=0x207` PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `75dd9315eacaf629974b2d57d83049d169ed5dace3b1ea322384f2abf44a7120`
+- `kernel.macho` (AMFI-patched) SHA-256: `490745882e005081465417267378b183af72416ece712a3d7272a70283cbdcc1`
+- `kernel.macho.adt` SHA-256: `a20a4153b4133bf810b188b70d2d1e812639e9a249d755b6c0b4d0fb5fdbac92`
