@@ -1,14 +1,14 @@
 {
-  "kernel_sha256": "ddb7951270f14044b0920003ca0d5505128c18fbcc76b2a3109217ee3cda5bc2",
-  "payload_kernel_sha256": "ddb7951270f14044b0920003ca0d5505128c18fbcc76b2a3109217ee3cda5bc2",
-  "adt_sha256": "a4cda09bc608bf320969f9dae4a55b1c50e082144a28210bed181d510066c936",
+  "kernel_sha256": "cb15e8edfe1c32dd7eda15b6d7202a49c0a707b3d27414c43c8f7fbafcaa3634",
+  "payload_kernel_sha256": "cb15e8edfe1c32dd7eda15b6d7202a49c0a707b3d27414c43c8f7fbafcaa3634",
+  "adt_sha256": "2aa593072582c4d7fc7a8467cd1c24a39a224af72761020430915f874e747173",
   "kernel_args": "-v vc-text=1 debug=0x14e rd=wujiufs0 wuji_ufs_dma=1 no-lc=1 -apfs_shared_datavolume",
   "trust_cache_sha256": "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
   "gpu_addon_sha256": null,
   "data_ramdisk_sha256": null,
   "skip_setup": false,
   "panic_screen": false,
-  "payload_sha256": "fae11ad7e79115cf0c30e7be13e4800693aa3b0ede4289baa9825817fea8bc2f",
+  "payload_sha256": "8177d72f0af8b1e811c812516c90916663d0e25cfae396b4ff56152d6e78be34",
   "payload_bytes": 67108864,
   "hardware_tested": false
 }

@@ -99,3 +99,17 @@ forced rebuild of `vfs_conf.o` and all 7 `apfs_*.o`, verified `_apfs_mountroot` 
 and `kernel.macho` with `_vfstbllist` referencing `_apfs_mountroot` strictly before `_mockfs_mountroot`,
 re-applied `patch-wuji-amfi-nopmgr.py`, and rebuilt `payload.img` with trustcache and all r7
 writable `/private/var` tmpfs changes preserved.
+
+## M3-r7c fix (2026-12-01 10:13): fix wuji_var dirent ABI, >8 KiB copy offset, mkdir_p, and /private/tmp tmpfs
+Device r7b (780a137) restored BSD APFS + SystemOS and loaded/mounted original com.apple.filesystems.tmpfs
+writable on /private/var on the first try, but `wuji_var_copy_children` read `entries=0` due to hardcoded
+dirent offsets (+8/+11/+12) mismatching kernel 32-bit `ino_t` `struct dirent` (+4/+6/+7/+8 from
+`apfs_vnop_readdir_one`), and nested `mkdir` failed ENOENT(2) without intermediate parents. Fixes:
+- Parse `VNOP_READDIR` output via `<sys/dirent.h>` `struct dirent` + `offsetof(struct dirent, d_name)` with
+  explicit error/empty/bad-record diagnostics.
+- Fix `wuji_var_copy_file` to pass `write_off` (accumulating `got`) to `vn_rdwr(UIO_WRITE, ...)` instead of
+  literal `0`, and heap-allocate the 8 KiB copy buffer with `kalloc_data`.
+- Add `wuji_mkdir_p` for all 14 required dirs, copied subdirs, and 9 seed plist parent chains, and fix
+  `nameidone(&nd)` / `vnode_put(nd.ni_vp)` cleanup in `wuji_var_mkdir` / `wuji_var_symlink`.
+- Mount a 64 MiB writable `tmpfs` (mode `01777`) on `/private/tmp` when present on a read-only mount so
+  `/tmp -> private/tmp` is writable too.
