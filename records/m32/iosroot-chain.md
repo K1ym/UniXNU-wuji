@@ -355,3 +355,15 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
 - `payload.img` SHA-256: `e88f5c4d7181131df8ed1949bb5cd130bf45a1e0f0b808cd1ceca93d09b52c4e`
 - `kernel.macho` (AMFI-patched) SHA-256: `f344aec044f156d38c0eae4eef02e17afe1bbb58ad5d4b1d5e6eddae164c6175`
 - `kernel.macho.adt` SHA-256: `9d4d859963054bba81d251e3d9c6e8f9c1b22bf98960a43c8774252d6376a96c`
+
+### r21: Seed mobileactivationd systemgroup/hardware/mad directory skeleton to unblock SpringBoard
+- Symbolized `r20` (`6dccfae`) `SpringBoard` 16-frame main-thread stack (`f0..f15`):
+  - `SpringBoard` (`+0x1308a8 -> +0x1e0a5c -> +0x1e0a8c -> +0x1e0928`) -> `MobileActivation.framework` `_MAEGetActivationStateWithError` (`f11..f9`) -> `Foundation` `NSXPCConnection` (`f8..f5`) -> `libxpc` `_xpc_connection_send_message_with_reply_sync` (`f4`) -> `libdispatch` -> `_mach_msg2_trap`.
+  - `SpringBoard` was waiting indefinitely for `mobileactivationd`, which trapped in `_main.cold.5` (`"Migration failed."`) during `_performMigration` because `wuji_var.c` did not seed the `mobileactivationd` system group container or `/private/var/hardware` / `/private/var/mobile/Library/mad` directories (matching upstream `opi5plus` device-verified 21H461 fix).
+- `scripts/wuji_var.c` & `patches/xnu/0002-wuji-ufs-driver.patch`:
+  - Added ordered 0755 root-owned directories: `containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/{ucrt,dcrt,internal}`, `hardware/{MobileActivation,dcrt,sdcrt,factory/mfi}`, `mobile/Library/mad{/activation_records}`, `mobile/Library/Logs/mobileactivationd`, `logs/mobileactivationd_restore/{logs,splunk}`, and `root/Library/Lockdown`.
+  - Added zero-spam `act-syscalls` ring (printed only if `mobileactivationd` ever still crashes).
+- Gates: `__mod_init_func` total=99 (0 leaks), `_vfstbllist` `apfs@200 < mockfs@296`, stack peaks `wuji_var.o`=416 B / `bsd_kern.o`=64 B / `kpi_vfs.o`=448 B, AMFI `0xb40001e0` + `payload.img` readback + ADT checks PASS, 6 parallel ASan+UBSan suites PASS (81+ checks).
+- `payload.img` SHA-256: `d1afa65952ad3e2eeb2b6c2e1b80bfcfa0bc98cf78ff3e7c9378fb1e75e9df3a`
+- `kernel.macho` (AMFI-patched) SHA-256: `a3f870558584c08b521a323718b0fac5c88ad6361d88804c7ab46d93991213ef`
+- `kernel.macho.adt` SHA-256: `ad2eed32303522262aa0a41404de43bd19f879b2c48bdba18de06f27e3b333b6`

@@ -215,6 +215,11 @@ static uint32_t wuji_bb_sc_head = 0;
 static uint32_t wuji_bb_sc_count = 0;
 static uint32_t wuji_bb_enoent_cnt = 0;
 
+static struct wuji_lsd_sc_entry wuji_act_sc_ring[16];
+static uint32_t wuji_act_sc_head = 0;
+static uint32_t wuji_act_sc_count = 0;
+static uint32_t wuji_act_enoent_cnt = 0;
+
 volatile uint32_t wuji_var_copy_dirs = 0;
 volatile uint32_t wuji_var_copy_files = 0;
 volatile uint32_t wuji_var_copy_links = 0;
@@ -335,6 +340,27 @@ wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error)
 		wuji_bb_sc_head = (wuji_bb_sc_head + 1U) & 15U;
 		if (wuji_bb_sc_count < 16U) {
 			wuji_bb_sc_count++;
+		}
+		return;
+	}
+	if (p->p_name[0] == 'm' && p->p_name[1] == 'o' &&
+	    !strcmp(p->p_name, "mobileactivationd")) {
+		if (error == ENOENT) {
+			wuji_act_enoent_cnt++;
+			return;
+		}
+		if (wuji_act_sc_count > 0) {
+			uint32_t prev = (wuji_act_sc_head + 15U) & 15U;
+			if (wuji_act_sc_ring[prev].code == (uint16_t)code &&
+			    wuji_act_sc_ring[prev].err == (uint16_t)error) {
+				return;
+			}
+		}
+		wuji_act_sc_ring[wuji_act_sc_head & 15U].code = (uint16_t)code;
+		wuji_act_sc_ring[wuji_act_sc_head & 15U].err = (uint16_t)error;
+		wuji_act_sc_head = (wuji_act_sc_head + 1U) & 15U;
+		if (wuji_act_sc_count < 16U) {
+			wuji_act_sc_count++;
 		}
 	}
 }
@@ -1126,6 +1152,10 @@ wuji_dump_cur_proc_bt(proc_t p, const char *name)
 	    (unsigned long long)frames[2], (unsigned long long)frames[3],
 		(unsigned long long)frames[4], (unsigned long long)frames[5],
 	    (unsigned long long)frames[6], (unsigned long long)frames[7]);
+	if (!strcmp(name, "mobileactivationd")) {
+		wuji_dump_proc_sc_ring("act-syscalls", wuji_act_sc_ring,
+		    wuji_act_sc_head, wuji_act_sc_count, wuji_act_enoent_cnt, 0, 0, 0);
+	}
 }
 
 static void
@@ -1982,6 +2012,24 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 		{ "containers/Data/InternalDaemon", 0, 0, 0755 },
 		{ "containers/Shared", 0, 0, 0755 },
 		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/ucrt", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/dcrt", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup/systemgroup.com.apple.mobileactivationd/Library/internal", 0, 0, 0755 },
+		{ "hardware", 0, 0, 0755 },
+		{ "hardware/MobileActivation", 0, 0, 0755 },
+		{ "hardware/dcrt", 0, 0, 0755 },
+		{ "hardware/sdcrt", 0, 0, 0755 },
+		{ "hardware/factory", 0, 0, 0755 },
+		{ "hardware/factory/mfi", 0, 0, 0755 },
+		{ "mobile/Library/mad", 0, 0, 0755 },
+		{ "mobile/Library/mad/activation_records", 0, 0, 0755 },
+		{ "mobile/Library/Logs/mobileactivationd", 0, 0, 0755 },
+		{ "logs/mobileactivationd_restore", 0, 0, 0755 },
+		{ "logs/mobileactivationd_restore/logs", 0, 0, 0755 },
+		{ "logs/mobileactivationd_restore/splunk", 0, 0, 0755 },
+		{ "root/Library/Lockdown", 0, 0, 0755 },
 		{ "containers/Temp", 0, 0, 0755 },
 		{ "containers/Temp/System", 0, 0, 0755 },
 		{ "containers/Temp/Bundle", WUJI_INSTALLD_UID, WUJI_INSTALLD_GID, 0755 },
