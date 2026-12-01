@@ -147,3 +147,19 @@ ENOSPC on `/private/var/cores`. r8 changes:
   `libNativeLegacyDisplay.late.a`.
 - Updated `board.toml` default `kernel_args` with full `offline-mobile-graphics-*` / `offline-legacy-*`
   (phase=4, unit-scale=2, cpu-present=1) and `aks=1 aks-sls=3` (retaining `vc-text=1`).
+
+## M3-r9 bring-up (2026-12-01 11:32): /private/var UID/GID preservation + UI/fb/AKS probes + vsync=60
+Device r8 (129ff67) & r8-vsync reached `Early boot complete` and painted the Apple Logo on the
+1600x2560 OLED (`IOMobileFramebufferUserClient` + 16,384,000 B frame copy), then stayed on the
+Apple Logo. r9 fixes the primary SpringBoard blocker and adds lightweight live diagnostics:
+- `scripts/wuji_var.c`: preserve `va_uid`/`va_gid`/`va_mode` via `vnode_getattr` + `vnode_setattr`
+  across every copied dir, file, and symlink in `wuji_var_copy_tree()`; explicitly set `501:501`
+  (`mobile:mobile`) on `/private/var/mobile`, `mobile/tmp` (`0777`), `mobile/Library`,
+  `mobile/Library/Preferences`, and all `mobile/*` seed plists; ensure `containers/Data/Application`,
+  `containers/Temp` (`01777`), `/private/var/tmp` (`01777`), `/private/tmp` (`01777`), and print
+  lower/final `mobile_uid`/`mobile_gid`.
+- Added 8-process `ui-exec` / `ui-exit` hooks (`SpringBoard`, `backboardd`, `runningboardd`, `lsd`,
+  `keybagd`, `containermanagerd`, `installd`, `PosterBoard`) in `kern_exec.c` / `kern_exit.c` (with
+  exit reason `ns`/`code`), plus one-shot VSYNC active (`wuji: fb: vsync active`), milestone frame
+  counts (`#1,2,3,5,10,20,50`), and `wuji: aks: first client open`.
+- Added `vsync=60 vsync-fixed=1` to `board.toml` default `kernel_args` while retaining `vc-text=1`.

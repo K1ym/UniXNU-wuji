@@ -179,10 +179,15 @@ native_legacy_frame_colors_observed(uint32_t color0, uint32_t color1, uint32_t c
 void
 native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
+	static int vsync_logged = 0;
 	if (event < 6) {
 		wuji_vsync_events[event] = wuji_vsync_events[event] + 1;
 	}
 	wuji_vsync_hz = hz;
+	if (!vsync_logged && (event == 1 || event == 4)) {
+		vsync_logged = 1;
+		printf("wuji: fb: vsync active hz=%u event=%u\n", hz, event);
+	}
 }
 
 void
@@ -224,13 +229,17 @@ native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes)
 __attribute__((noinline)) void
 native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
 {
-	native_legacy_transfer_calls = native_legacy_transfer_calls + 1;
+	uint32_t n = native_legacy_transfer_calls + 1;
+	native_legacy_transfer_calls = n;
 	native_legacy_transfer_status = status;
 	native_legacy_transfer_request = (uintptr_t)request;
 	native_legacy_transfer_bytes = bytes;
-	if (status != kIOReturnSuccess && native_legacy_transfer_calls <= 8) {
-		IOLog("wuji-fb: transfer status=%#x bytes=%llu\n",
-		    (unsigned)status, (unsigned long long)bytes);
+	if (n == 1 || n == 2 || n == 3 || n == 5 || n == 10 || n == 20 || n == 50) {
+		printf("wuji: fb: frame #%u status=0x%x bytes=%llu\n",
+		    n, (unsigned)status, (unsigned long long)bytes);
+	} else if (status != kIOReturnSuccess && n <= 8) {
+		printf("wuji: fb: transfer #%u status=0x%x bytes=%llu\n",
+		    n, (unsigned)status, (unsigned long long)bytes);
 	}
 }
 

@@ -1,17 +1,17 @@
 /*
- * WUJI writable /private/var (and /private/tmp) bootstrap.
+ * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
  *
  * Sequence (inside load_init_program, before the executable loads):
  *   1. hold the lower readonly APFS /private/var root vnode
  *   2. load com.apple.filesystems.tmpfs (prelinked original kext)
  *   3. mount writable 512 MiB tmpfs over /private/var (user-memory mount ABI)
  *   4. copy the lower skeleton across via a non-recursive heap-allocated BFS
- *      worklist using the exact kernel struct dirent ABI and heap scratch
- *      buffers (keeping peak kernel stack well under 1-2 KiB on 16 KiB stack)
- *   5. recursively create required parent+leaf dirs (wuji_mkdir_p) and write
- *      the 9 bring-up binary preference plists
- *   6. if /private/tmp exists on a read-only mount, mount a 64 MiB writable
- *      tmpfs over /private/tmp (mode 01777) so /tmp -> /private/tmp is writable
+ *      worklist using the exact kernel struct dirent ABI, preserving va_uid,
+ *      va_gid, and va_mode on every copied directory, file, and symlink
+ *   5. recursively create required parent+leaf dirs with explicit POSIX ownership
+ *      (mobile subtree 501:501, containers, sticky tmp dirs 01777, no cores) and
+ *      write all seed plists (mobile plists owned by 501:501)
+ *   6. mount a 64 MiB writable tmpfs (mode 01777) over /private/tmp if read-only
  */
 #include <stddef.h>
 #include <sys/param.h>
@@ -22,8 +22,11 @@
 #include <sys/dirent.h>
 #include <sys/uio.h>
 #include <sys/proc.h>
+#include <sys/proc_internal.h>
+#include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <kern/locks.h>
@@ -59,6 +62,8 @@ struct wuji_tmpfs_args {
 #define WUJI_COPY_BUF            8192
 #define WUJI_VAR_MAX_DEPTH       16
 #define WUJI_VAR_MAX_DIRS        16384
+#define WUJI_MOBILE_UID          501U
+#define WUJI_MOBILE_GID          501U
 
 /* Single heap-allocated scratch context shared across all helpers so no function
  * places large path buffers, I/O buffers, nameidata, or vnode_attr on the 16 KiB
@@ -85,6 +90,71 @@ struct wuji_dir_item {
 	int                   own_vp;
 };
 
+/* --- Lightweight 8-process UI lifecycle tracer (called from kern_exec / kern_exit) --- */
+static int
+wuji_is_ui_proc(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return 0;
+	}
+	return !strcmp(name, "SpringBoard") ||
+	       !strcmp(name, "backboardd") ||
+	       !strcmp(name, "runningboardd") ||
+	       !strcmp(name, "lsd") ||
+	       !strcmp(name, "keybagd") ||
+	       !strcmp(name, "containermanagerd") ||
+	       !strcmp(name, "installd") ||
+	       !strcmp(name, "PosterBoard");
+}
+
+void wuji_trace_ui_exec(proc_t p);
+void
+wuji_trace_ui_exec(proc_t p)
+{
+	const char *name;
+	kauth_cred_t cred;
+	uid_t uid = (uid_t)-1;
+
+	if (p == NULL) {
+		return;
+	}
+	name = p->p_name[0] ? p->p_name : p->p_comm;
+	if (!wuji_is_ui_proc(name)) {
+		return;
+	}
+	cred = kauth_cred_proc_ref(p);
+	if (cred != NOCRED) {
+		uid = kauth_cred_getuid(cred);
+		kauth_cred_unref(&cred);
+	}
+	printf("wuji: ui-exec pid=%d uid=%u %s\n", proc_getpid(p), (unsigned)uid, name);
+}
+
+void wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code);
+void
+wuji_trace_ui_exit(proc_t p, int rv, uint32_t ns, uint64_t code)
+{
+	const char *name;
+	int sig;
+
+	if (p == NULL) {
+		return;
+	}
+	name = p->p_name[0] ? p->p_name : p->p_comm;
+	if (!wuji_is_ui_proc(name)) {
+		return;
+	}
+	sig = WTERMSIG(rv);
+	if (ns != 0 || code != 0) {
+		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d ns=%u code=0x%llx\n",
+		    proc_getpid(p), name, (unsigned)rv, sig, ns, (unsigned long long)code);
+	} else {
+		printf("wuji: ui-exit pid=%d %s status=0x%x sig=%d\n",
+		    proc_getpid(p), name, (unsigned)rv, sig);
+	}
+}
+
+/* --- Non-recursive worklist helpers --- */
 static void
 wuji_dir_item_free(struct wuji_dir_item *item)
 {
@@ -152,6 +222,35 @@ wuji_dir_queue_pop(struct wuji_dir_item **head, struct wuji_dir_item **tail)
 	return item;
 }
 
+/* Apply uid, gid, and mode to an open vnode using only sc->va. */
+static int
+wuji_var_setattr_vp(struct wuji_var_scratch *sc, vnode_t vp,
+    uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
+{
+	VATTR_INIT(&sc->va);
+	VATTR_SET(&sc->va, va_uid, uid);
+	VATTR_SET(&sc->va, va_gid, gid);
+	VATTR_SET(&sc->va, va_mode, mode & ALLPERMS);
+	return vnode_setattr(vp, &sc->va, ctx);
+}
+
+/* Apply uid, gid, and mode to a path (without following symlinks) using only sc->va. */
+static int
+wuji_var_apply_attr(struct wuji_var_scratch *sc, const char *path,
+    uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	int error;
+
+	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+	if (error != 0) {
+		return error;
+	}
+	error = wuji_var_setattr_vp(sc, vp, uid, gid, mode, ctx);
+	vnode_put(vp);
+	return error;
+}
+
 /* Uses only sc->nd and sc->va. */
 static int
 wuji_var_mkdir(struct wuji_var_scratch *sc, const char *path, int mode, vfs_context_t ctx)
@@ -212,8 +311,6 @@ wuji_mkdir_p(struct wuji_var_scratch *sc, const char *path, int mode, vfs_contex
 			*p = '\0';
 			int rc = wuji_var_mkdir(sc, sc->mkdir_buf, 0755, ctx);
 			if (rc != 0 && rc != EEXIST) {
-				/* Existing read-only ancestors (e.g. /private) may return EROFS;
-				 * verify whether the component already exists as a directory. */
 				vnode_t check = NULLVP;
 				int lerr = vnode_lookup(sc->mkdir_buf, 0, &check, ctx);
 				*p = '/';
@@ -236,7 +333,7 @@ wuji_mkdir_p(struct wuji_var_scratch *sc, const char *path, int mode, vfs_contex
 /* Uses sc->parent_buf (and wuji_mkdir_p -> sc->mkdir_buf, sc->nd, sc->va). */
 static int
 wuji_var_write_file(struct wuji_var_scratch *sc, const char *path, const uint8_t *bytes,
-    uint32_t length, int mode, vfs_context_t ctx)
+    uint32_t length, uid_t uid, gid_t gid, int mode, vfs_context_t ctx)
 {
 	vnode_t vp = NULLVP;
 	int error, remaining = -1;
@@ -262,27 +359,28 @@ wuji_var_write_file(struct wuji_var_scratch *sc, const char *path, const uint8_t
 			error = EIO;
 		}
 	}
+	if (error == 0) {
+		(void)wuji_var_setattr_vp(sc, vp, uid, gid, (mode_t)mode, ctx);
+	}
 	(void)vnode_close(vp, FWRITE, ctx);
 	return error;
 }
 
-/* Copy one regular file child -> dst_path using sc->copy_buf and sc->va. */
+/* Copy one regular file child -> dst_path preserving uid/gid/mode using sc->copy_buf and sc->va. */
 static int
 wuji_var_copy_file(struct wuji_var_scratch *sc, vnode_t src, const char *dst_path,
-    vfs_context_t ctx)
+    uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
 {
 	vnode_t out = NULLVP;
 	int error;
-	mode_t mode = 0644;
 	off_t read_off = 0;
 	off_t write_off = 0;
 
-	VATTR_INIT(&sc->va);
-	VATTR_WANTED(&sc->va, va_mode);
-	if (vnode_getattr(src, &sc->va, ctx) == 0 && (sc->va.va_mode & ACCESSPERMS)) {
-		mode = sc->va.va_mode & ACCESSPERMS;
+	if ((mode & ALLPERMS) == 0) {
+		mode = 0644;
 	}
-	error = vnode_open(dst_path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW, mode, 0, &out, ctx);
+	error = vnode_open(dst_path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
+	    (int)(mode & ALLPERMS), 0, &out, ctx);
 	if (error) {
 		return error;
 	}
@@ -314,6 +412,9 @@ wuji_var_copy_file(struct wuji_var_scratch *sc, vnode_t src, const char *dst_pat
 		}
 		write_off += (off_t)got;
 	}
+	if (error == 0) {
+		(void)wuji_var_setattr_vp(sc, out, uid, gid, mode, ctx);
+	}
 	(void)vnode_close(out, FWRITE, ctx);
 	return error;
 }
@@ -321,13 +422,13 @@ wuji_var_copy_file(struct wuji_var_scratch *sc, vnode_t src, const char *dst_pat
 /* Symlink creation using only sc->nd and sc->va. */
 static int
 wuji_var_symlink(struct wuji_var_scratch *sc, const char *target, const char *path,
-    vfs_context_t ctx)
+    uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
 {
 	vnode_t dvp;
 	int error;
 
 	VATTR_INIT(&sc->va);
-	VATTR_SET(&sc->va, va_mode, 0777);
+	VATTR_SET(&sc->va, va_mode, (mode & ALLPERMS) ? (mode & ALLPERMS) : 0777);
 	VATTR_SET(&sc->va, va_type, VLNK);
 	NDINIT(&sc->nd, CREATE, OP_SYMLINK, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
 	error = namei(&sc->nd);
@@ -342,6 +443,10 @@ wuji_var_symlink(struct wuji_var_scratch *sc, const char *target, const char *pa
 		return 0;
 	}
 	error = VNOP_SYMLINK(dvp, &sc->nd.ni_vp, &sc->nd.ni_cnd, &sc->va, (char *)target, ctx);
+	if (error == 0 && sc->nd.ni_vp != NULLVP) {
+		(void)wuji_var_setattr_vp(sc, sc->nd.ni_vp, uid, gid,
+		    (mode & ALLPERMS) ? mode : 0777, ctx);
+	}
 	if (sc->nd.ni_vp != NULLVP) {
 		vnode_put(sc->nd.ni_vp);
 	}
@@ -366,8 +471,7 @@ wuji_var_lookup_child(vnode_t parent, const char *name, vnode_t *out, vfs_contex
 
 /*
  * Non-recursive BFS copy of the lower readonly /private/var tree into the writable
- * tmpfs mount.  All source directory access is vnode-relative so the covering mount
- * cannot obscure the lower volume, and all queue entries + buffers live on the heap.
+ * tmpfs mount, preserving va_uid, va_gid, and va_mode for every entry.
  */
 static int
 wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
@@ -451,17 +555,42 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 					continue;
 				}
 				enum vtype vt = vnode_vtype(child);
+				uid_t src_uid = 0;
+				gid_t src_gid = 0;
+				mode_t src_mode = (vt == VDIR) ? 0755 : (vt == VLNK ? 0777 : 0644);
+				VATTR_INIT(&sc->va);
+				VATTR_WANTED(&sc->va, va_uid);
+				VATTR_WANTED(&sc->va, va_gid);
+				VATTR_WANTED(&sc->va, va_mode);
+				if (vnode_getattr(child, &sc->va, ctx) == 0) {
+					if (VATTR_IS_SUPPORTED(&sc->va, va_uid)) {
+						src_uid = sc->va.va_uid;
+					}
+					if (VATTR_IS_SUPPORTED(&sc->va, va_gid)) {
+						src_gid = sc->va.va_gid;
+					}
+					if (VATTR_IS_SUPPORTED(&sc->va, va_mode) &&
+					    (sc->va.va_mode & ALLPERMS)) {
+						src_mode = sc->va.va_mode & ALLPERMS;
+					}
+				}
+				if (cur->depth == 0 && !strcmp(sc->name_buf, "mobile")) {
+					printf("wuji: lower /private/var/mobile uid=%u gid=%u mode=0%o\n",
+					    (unsigned)src_uid, (unsigned)src_gid, (unsigned)src_mode);
+				}
+
 				int cerr = 0;
 				if (vt == VDIR) {
-					cerr = wuji_mkdir_p(sc, sc->child_dst, 0755, ctx);
+					cerr = wuji_mkdir_p(sc, sc->child_dst, (int)src_mode, ctx);
 					if (cerr == 0) {
+						(void)wuji_var_apply_attr(sc, sc->child_dst,
+						    src_uid, src_gid, src_mode, ctx);
 						n_dirs++;
 						if (cur->depth + 1 < WUJI_VAR_MAX_DEPTH &&
 						    n_dirs < WUJI_VAR_MAX_DIRS) {
 							int qerr = wuji_dir_queue_push(&q_head, &q_tail,
 							    child, sc->child_dst, cur->depth + 1, 1);
 							if (qerr == 0) {
-								/* Queue item now owns child's iocount. */
 								child = NULLVP;
 							} else {
 								cerr = qerr;
@@ -469,7 +598,8 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 						}
 					}
 				} else if (vt == VREG) {
-					cerr = wuji_var_copy_file(sc, child, sc->child_dst, ctx);
+					cerr = wuji_var_copy_file(sc, child, sc->child_dst,
+					    src_uid, src_gid, src_mode, ctx);
 					if (cerr == 0) {
 						n_files++;
 					}
@@ -485,7 +615,7 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 						if (!rerr && tl < sizeof(sc->link_target)) {
 							sc->link_target[tl] = '\0';
 							cerr = wuji_var_symlink(sc, sc->link_target,
-							    sc->child_dst, ctx);
+							    sc->child_dst, src_uid, src_gid, src_mode, ctx);
 							if (cerr == 0) {
 								n_links++;
 							}
@@ -511,7 +641,6 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 		wuji_dir_item_free(cur);
 	}
 
-	/* Defensive drain in case future changes break out early. */
 	while (q_head != NULL) {
 		wuji_dir_item_free(wuji_dir_queue_pop(&q_head, &q_tail));
 	}
@@ -615,31 +744,78 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 	vnode_put(lower);
 	lower = NULLVP;
 
-	static const struct { const char *path; int mode; } dirs[] = {
-		{ "keybags", 0755 }, { "mobile/tmp", 0755 }, { "tmp", 01777 }, { "run", 0755 },
-		{ "log/com.apple.xpc.launchd", 0755 }, { "db/timezone", 0755 },
-		{ "dirs_cleaner", 0755 }, { "containers/Bundle", 0755 }, { "containers/Data/System", 0755 },
-		{ "containers/Shared/SystemGroup", 0755 }, { "containers/Temp", 0755 },
-		{ "mobile/Library/Preferences", 0755 }, { "root/Library/Preferences", 0755 },
+	static const struct { const char *path; uid_t uid; gid_t gid; int mode; } dirs[] = {
+		{ "keybags", 0, 0, 0755 },
+		{ "mobile", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/tmp", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0777 },
+		{ "mobile/Library", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "mobile/Library/Preferences", WUJI_MOBILE_UID, WUJI_MOBILE_GID, 0755 },
+		{ "root", 0, 0, 0755 },
+		{ "root/Library", 0, 0, 0755 },
+		{ "root/Library/Preferences", 0, 0, 0755 },
+		{ "tmp", 0, 0, 01777 },
+		{ "run", 0, 0, 0755 },
+		{ "log", 0, 0, 0755 },
+		{ "log/com.apple.xpc.launchd", 0, 0, 0755 },
+		{ "db", 0, 0, 0755 },
+		{ "db/timezone", 0, 0, 0755 },
+		{ "db/com.apple.xpc.launchd", 0, 0, 0755 },
+		{ "dirs_cleaner", 0, 0, 0755 },
+		{ "containers", 0, 0, 0755 },
+		{ "containers/Bundle", 0, 0, 0755 },
+		{ "containers/Data", 0, 0, 0755 },
+		{ "containers/Data/System", 0, 0, 0755 },
+		{ "containers/Data/Application", 0, 0, 0755 },
+		{ "containers/Shared", 0, 0, 0755 },
+		{ "containers/Shared/SystemGroup", 0, 0, 0755 },
+		{ "containers/Temp", 0, 0, 01777 },
 	};
 	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		snprintf(sc->path_buf, sizeof(sc->path_buf), "/private/var/%s", dirs[i].path);
 		int rc = wuji_mkdir_p(sc, sc->path_buf, dirs[i].mode, ctx);
 		if (rc != 0) {
 			printf("wuji: var mkdir_p %s rc=%d\n", sc->path_buf, rc);
+		} else {
+			int arc = wuji_var_apply_attr(sc, sc->path_buf,
+			    dirs[i].uid, dirs[i].gid, (mode_t)dirs[i].mode, ctx);
+			if (arc != 0) {
+				printf("wuji: var setattr %s rc=%d\n", sc->path_buf, arc);
+			}
 		}
 	}
 
 	for (unsigned i = 0; i < sizeof(wuji_seed_files) / sizeof(wuji_seed_files[0]); i++) {
+		int is_mobile = (strncmp(wuji_seed_files[i].path, "mobile/", 7) == 0);
+		uid_t fuid = is_mobile ? WUJI_MOBILE_UID : 0;
+		gid_t fgid = is_mobile ? WUJI_MOBILE_GID : 0;
+
 		snprintf(sc->path_buf, sizeof(sc->path_buf), "/private/var/%s", wuji_seed_files[i].path);
 		error = wuji_var_write_file(sc, sc->path_buf, wuji_seed_files[i].bytes,
-		    wuji_seed_files[i].length, (int)wuji_seed_files[i].mode, ctx);
+		    wuji_seed_files[i].length, fuid, fgid, (int)wuji_seed_files[i].mode, ctx);
 		if (error) {
 			printf("wuji: var seed write %s rc=%d\n", sc->path_buf, error);
 			goto out;
 		}
 	}
-	printf("wuji: /private/var seed done (watchdogd+lite disabled, no cores)\n");
+
+	/* Verify final /private/var/mobile ownership on tmpfs */
+	{
+		vnode_t mvp = NULLVP;
+		uid_t muid = (uid_t)-1;
+		gid_t mgid = (gid_t)-1;
+		if (vnode_lookup("/private/var/mobile", 0, &mvp, ctx) == 0) {
+			VATTR_INIT(&sc->va);
+			VATTR_WANTED(&sc->va, va_uid);
+			VATTR_WANTED(&sc->va, va_gid);
+			if (vnode_getattr(mvp, &sc->va, ctx) == 0) {
+				if (VATTR_IS_SUPPORTED(&sc->va, va_uid)) muid = sc->va.va_uid;
+				if (VATTR_IS_SUPPORTED(&sc->va, va_gid)) mgid = sc->va.va_gid;
+			}
+			vnode_put(mvp);
+		}
+		printf("wuji: /private/var seed done (mobile_uid=%u mobile_gid=%u, watchdogd+lite disabled, no cores)\n",
+		    (unsigned)muid, (unsigned)mgid);
+	}
 
 	/* Also mount a small writable tmpfs on /private/tmp if it exists on a read-only
 	 * mount (iOS /tmp -> private/tmp lives outside /private/var). Non-fatal if absent. */
@@ -654,13 +830,7 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 				int trc = wuji_mount_tmpfs(p, scratch, "/private/tmp",
 				    WUJI_TMP_TMPFS_MAX_PAGES, WUJI_TMP_TMPFS_MAX_NODES);
 				if (trc == 0) {
-					vnode_t new_tmp = NULLVP;
-					if (vnode_lookup("/private/tmp", 0, &new_tmp, ctx) == 0) {
-						VATTR_INIT(&sc->va);
-						VATTR_SET(&sc->va, va_mode, 01777);
-						(void)vnode_setattr(new_tmp, &sc->va, ctx);
-						vnode_put(new_tmp);
-					}
+					(void)wuji_var_apply_attr(sc, "/private/tmp", 0, 0, 01777, ctx);
 					printf("wuji: /private/tmp writable\n");
 				}
 			}

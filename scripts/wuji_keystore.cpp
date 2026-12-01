@@ -94,7 +94,7 @@ native_aks_opened(void)
 	uint32_t n = native_aks_opens + 1;
 	native_aks_opens = n;
 	if (n == 1) {
-		IOLog("wuji: AppleKeyStore client opened (sls=%u)\n", native_aks_lock_state());
+		printf("wuji: aks: first client open (sls=%u)\n", native_aks_lock_state());
 	}
 }
 
