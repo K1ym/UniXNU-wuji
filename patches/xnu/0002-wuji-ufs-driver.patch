@@ -3161,7 +3161,7 @@ diff --git a/bsd/dev/wuji_var.c b/bsd/dev/wuji_var.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/wuji_var.c
-@@ -0,0 +1,2275 @@
+@@ -0,0 +1,2279 @@
 +/*
 + * WUJI writable /private/var (and /private/tmp) bootstrap + lightweight UI proc tracer.
 + *
@@ -4027,6 +4027,7 @@ new file mode 100644
 +/* --- r18: /private/var free-space probe, 8-tick heartbeat, and any-exit monitor --- */
 +extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
 +extern void wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_events);
++extern void wuji_input_dump_summary(void);
 +
 +static uint32_t
 +wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
@@ -4479,6 +4480,9 @@ new file mode 100644
 +		    (unsigned)frames, (unsigned)vsync_arm, (unsigned)vsync_sent,
 +		    (unsigned)var_free_mb, s.total, s.sb, s.bb, s.rb, s.lsd, s.inst, s.icn, s.act, s.sec, s.bud,
 +		    (unsigned)tch_f, (unsigned)tch_a, (unsigned)btn_e);
++		if (t_sec == 15U) {
++			wuji_input_dump_summary();
++		}
 +		if (t_sec == 15U && (processor_avail_count < 8U || smp_t != 0xffU || smp_i != 0xffU)) {
 +		printf("wuji: smp-diag: step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d\n",
 +		    armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
@@ -4507,7 +4511,7 @@ new file mode 100644
 +	wuji_hb_prev_bb_pid = s.bb;
 +	wuji_hb_prev_bb_ms = bb_ms;
 +
-+	if ((t_sec == 30U || t_sec == 90U) && frames <= 10U) {
++	if ((t_sec == 30U || t_sec == 90U) && frames <= 5U) {
 +		wuji_dump_proc_sc_ring("sb-syscalls", wuji_sb_sc_ring,
 +		    wuji_sb_sc_head, wuji_sb_sc_count, wuji_sb_enoent_cnt,
 +		    sb_ms, sb_delta, sb_thr);

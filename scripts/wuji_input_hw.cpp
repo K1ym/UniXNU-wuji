@@ -109,7 +109,20 @@ struct WujiInputState {
 	volatile uint32_t tchFrames;
 	volatile uint32_t tchActive;
 	volatile uint32_t btnEvents;
+	volatile uint32_t tchPolls;
 	volatile uint32_t started;
+
+	/* Cached S2..S6 summary fields (re-printed at hb t=15s so never scrolled off) */
+	uint8_t  s2Link, s2Rb;
+	uint32_t s3Addr;
+	uint8_t  s3Ok;
+	int32_t  s4Apid;
+	uint8_t  s4Own, s4Ok;
+	uint8_t  s5Link, s5Rb;
+	int32_t  s6Apid;
+	uint8_t  s6Rt, s6Ok;
+	uint32_t pollTicks;
+	volatile uint8_t summaryReady;
 };
 
 static WujiInputState gIn;
@@ -274,10 +287,10 @@ rpmh_vote_vrm(uint32_t vrm_addr, uint32_t mv, uint32_t enable, uint32_t mode)
 	IOMemoryMap *map = map_phys_nc(kAppsRscDrv2Base, kAppsRscDrv2Size, &rsc);
 	if (!map) return false;
 
-	/* Stock qcom_rpmh.ko checks RSC_DRV_ID (+0x04) major version bits [23:16] */
-	uint32_t rsc_ver = mmio_rd32(rsc, 0x04U);
+	/* Stock qcom_rpmh.ko reads RSC_DRV_ID (+0x00) major version bits [23:16]; SM8850 is RSC v3 */
+	uint32_t rsc_ver = mmio_rd32(rsc, 0x00U);
 	uint32_t ver_major = (rsc_ver >> 16) & 0xFFU;
-	bool is_v3 = (ver_major >= 3U);
+	bool is_v3 = (ver_major == 0U || ver_major >= 3U);
 
 	const uint32_t tcs        = kAppsRscTcsOff;
 	const uint32_t off_irqclr = 0x08U;
@@ -618,7 +631,10 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	}
 
 	bool irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
-	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && (irq_low || gIn.hadTouch)) {
+	gIn.pollTicks++;
+	bool poll_now = irq_low || gIn.hadTouch || ((gIn.pollTicks & 1U) == 0U);
+	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && poll_now) {
+		__atomic_fetch_add(&gIn.tchPolls, 1U, __ATOMIC_RELAXED);
 		struct wuji_touch_frame frame;
 		int rc = -1;
 		if (!gIn.thpMode) {
@@ -751,6 +767,8 @@ stage_s3_cmddb_rsc(void)
 		printf("\n");
 	}
 	bool iovdd_ok = l4b_addr ? rpmh_vote_vrm(l4b_addr, 1800U, 1U, 3U) : false;
+	gIn.s3Addr = l4b_addr;
+	gIn.s3Ok   = iovdd_ok ? 1U : 0U;
 	printf("wuji: in: S3 done l4b=0x%x ok=%d\n", l4b_addr, iovdd_ok ? 1 : 0);
 	return iovdd_ok;
 }
@@ -762,6 +780,9 @@ stage_s4_spmi_avdd(void)
 	int32_t apid = -1;
 	uint8_t owner = 0xFFU;
 	bool avdd_ok = pmic_enable_touch_avdd(&apid, &owner);
+	gIn.s4Apid = apid;
+	gIn.s4Own  = owner;
+	gIn.s4Ok   = avdd_ok ? 1U : 0U;
 	printf("wuji: in: S4 ver=0x%08x apid=%d owner=%u ok=%d\n",
 	    gIn.spmiVer, (int)apid, (unsigned)owner, avdd_ok ? 1 : 0);
 	return avdd_ok;
@@ -842,6 +863,10 @@ stage_s6_spmi_pon(void)
 			}
 		}
 	}
+	gIn.s6Apid = apid;
+	gIn.s6Rt   = rt;
+	gIn.s6Ok   = pon_ok ? 1U : 0U;
+	__atomic_store_n(&gIn.summaryReady, 1U, __ATOMIC_RELEASE);
 	printf("wuji: in: S6 apid=%d rt=0x%02x ok=%d\n", (int)apid, (unsigned)rt, pon_ok ? 1 : 0);
 }
 
@@ -853,6 +878,34 @@ wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_e
 	if (tch_frames) *tch_frames = __atomic_load_n(&gIn.tchFrames, __ATOMIC_RELAXED);
 	if (tch_active) *tch_active = __atomic_load_n(&gIn.tchActive, __ATOMIC_RELAXED);
 	if (btn_events) *btn_events = __atomic_load_n(&gIn.btnEvents, __ATOMIC_RELAXED);
+}
+
+void
+wuji_input_dump_summary(void)
+{
+	int irq_lvl = gIn.tlmm ? (tlmm_get_in(kGpioTouchIrq) ? 1 : 0) : -1;
+	uint32_t polls = __atomic_load_n(&gIn.tchPolls, __ATOMIC_RELAXED);
+	printf("wuji: in-summary: ready=%u S2(%u,0x%02x) S3(0x%08x,%u,0x%x,%u) S4(0x%08x,%d,%u,%u) S5(%u,0x%02x) touch(%s,%s/%s,ic=%u,d=0x%x,irq=%d,p=%u) S6(%d,0x%02x,%u)\n",
+	    (unsigned)__atomic_load_n(&gIn.summaryReady, __ATOMIC_ACQUIRE),
+	    (unsigned)gIn.s2Link, (unsigned)gIn.s2Rb,
+	    gIn.cmdDbInfo.magic, gIn.cmdDbInfo.vrm_count, gIn.s3Addr, (unsigned)gIn.s3Ok,
+	    gIn.spmiVer, (int)gIn.s4Apid, (unsigned)gIn.s4Own, (unsigned)gIn.s4Ok,
+	    (unsigned)gIn.s5Link, (unsigned)gIn.s5Rb,
+	    gIn.thpMode ? "thp" : "coord",
+	    gIn.ver.valid ? gIn.ver.rom_pid : "?",
+	    gIn.ver.valid ? gIn.ver.patch_pid : "?",
+	    (unsigned)gIn.ic.length,
+	    gIn.thpMode ? gIn.ic.frame_addr : gIn.ic.touch_data_addr,
+	    irq_lvl, (unsigned)polls,
+	    (int)gIn.s6Apid, (unsigned)gIn.s6Rt, (unsigned)gIn.s6Ok);
+	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
+		printf("wuji: in-summary-vrm:");
+		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
+		for (uint8_t i = 0; i < lim; i++) {
+			printf(" %s", gIn.cmdDbInfo.l_samples[i]);
+		}
+		printf("\n");
+	}
 }
 
 void
@@ -874,6 +927,7 @@ wuji_input_probe(void)
 	(void)PE_parse_boot_argn("wuji-touch-geni", &use_geni, sizeof(use_geni));
 
 	wuji_btn_debouncer_init(&gIn.btnDeb, 2U);
+	gIn.s4Apid = -1; gIn.s4Own = 0xFFU; gIn.s6Apid = -1; gIn.s6Rt = 0xFFU;
 
 	/* S1: Zero-risk TLMM (0x0F100000) + Vol+ (GPIO 101) + WujiHidInput + poll start */
 	stage_s1_tlmm_hid();
@@ -888,6 +942,7 @@ wuji_input_probe(void)
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
+		gIn.s2Link = gIn.linkOk ? 1U : 0U; gIn.s2Rb = rb0;
 		printf("wuji: in: S2 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
 
@@ -904,6 +959,7 @@ wuji_input_probe(void)
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
+		gIn.s5Link = gIn.linkOk ? 1U : 0U; gIn.s5Rb = rb0;
 		printf("wuji: in: S5 done link=%d rb=0x%02x\n", gIn.linkOk ? 1 : 0, (unsigned)rb0);
 	}
 

@@ -13,3 +13,5 @@ __attribute__((weak)) long native_ufs_dpu_map(void) { return 0; }
 __attribute__((weak)) long native_ufs_dpu_state(void) { return 0; }
 
 __attribute__((weak)) void wuji_input_get_stats(unsigned *a, unsigned *b, unsigned *c) { if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; }
+
+__attribute__((weak)) void wuji_input_dump_summary(void) {}

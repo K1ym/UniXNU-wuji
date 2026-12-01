@@ -43,6 +43,8 @@ WujiHidInput::init(OSDictionary *properties)
 	}
 	setProperty("Built-In", kOSBooleanTrue);
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+	setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+	setProperty("HIDDefaultBehavior", "");
 	setProperty("PrimaryUsagePage", 13ULL, 32);
 	setProperty("PrimaryUsage", 4ULL, 32);
 	setProperty("VendorID", 0x27C6ULL, 32);   /* Goodix */

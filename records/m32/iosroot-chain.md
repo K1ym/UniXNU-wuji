@@ -533,3 +533,28 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `1c182b2342b145c4ada8316d783f8f7dcfac4d6e6c154477c4819c6877e51134`
   - `payload.img` (verbose `-v vc-text=1`): `7380d2e817509c523716e70991d1be988303958e2fa00fc9edee971e9742b198`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `944d9e12026b395f0d60c69e2f1de6c4497ca0543ec5a6820102b61e3a7c404c`
+
+### r31 (Disable DriverKit hijack via dk=0 for in-kernel IOHIDEventDriver + persistent hb t=15s S2-S6 summary + RSC_DRV_ID +0x00 + relaxed touch IRQ poll)
+- Root cause of r30 `DK: AppleUserHIDEventDriver-0x1000001ae waiting for server` (which hijacked `WujiHidInput` and stalled live physical button events `btn=2 -> btn=14`):
+  - XNU `iokit/Kernel/IOUserServer.cpp:88` defaults `TUNABLE(SInt64, gIODKDebug, "dk", kIODKEnable)` so `AppleUserHIDDrivers.dext` outscored prelinked in-kernel `com.apple.iokit.IOHIDEventDriver` (`Peppy Touch Display`, `Transport="FIFO"`, `DeviceUsagePairs=[{12,1}]`), then hung waiting for `driverkitd` (jetsam-killed).
+  - XNU `iokit/Kernel/IOService.cpp:3909-3912` cleanly skips all `isDext` personalities when `!(kIODKEnable & gIODKDebug)` — i.e., boot-arg **`dk=0`**!
+- Fixes:
+  1. **`board.toml`**: added `"dk=0"` to `kernel_args` (present in both `payload.img` and `payload-clean.img`), ensuring `WujiHidInput -> IOHIDInterface` binds directly to prelinked in-kernel `IOHIDEventDriver` (`Peppy Touch Display`) with zero DriverKit server wait.
+  2. **`scripts/wuji_hid_input.cpp`**: added `DigitizerCollectionDispatch=true` (`IOHIDEventDriver.cpp:1123`) and `HIDDefaultBehavior=""` on `WujiHidInput`.
+  3. **`scripts/wuji_input_hw.cpp`**:
+     - Fixed `RSC_DRV_ID` read offset from `+0x04` to **`+0x00`** (defaulting `is_v3 = true` for SM8850 when `ver_major == 0 || ver_major >= 3`).
+     - Relaxed `wuji_input_poll_cb` IRQ gate: poll whenever `irq_low || hadTouch || ((pollTicks & 1) == 0)` (every 32 ms even if `GPIO 158` is a short edge pulse or inverted polarity), counting `tchPolls`.
+     - Cached full `S2..S6` results and exposed `wuji_input_dump_summary()` (`wuji: in-summary: ...` + optional `wuji: in-summary-vrm:` up to 6 L-prefix VRM names if `L4B_E0` misses), called at `hb t=15s` so it never scrolls off before lock screen.
+  4. **`scripts/wuji_var.c` + `patches/xnu/0002-wuji-ufs-driver.patch` + `scripts/wuji_display_stubs.c`**: invoke `wuji_input_dump_summary()` at `hb t=15s` and lower heavy `sb-th`/`bb-th` dump threshold from `frames <= 10` to **`frames <= 5`**.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99, 0 late-init leaks.
+  - Gate 2: `wuji: in-summary:`, `DigitizerCollectionDispatch`, `_wuji_input_dump_summary`, `_vfstbllist` `apfs@200 < mockfs@296`, `_apfs_mountroot`, AMFI `0xb40001e0`, `start.o` & `_ml_get_cpu_number` `#0xffffff`.
+  - Gate 3: all stack frames `< 1024 B` (`wuji_input_hw.o` 496 B, `wuji_var.o` 416 B, `kpi_vfs.o` 448 B, `wuji_hid_input.late.o` 48 B, `wuji_goodix_proto.o` 192 B, `GeniSpi.o` 160 B).
+  - Gate 4: `mcopy` readback verified `dk=0` + 8-core SMP + 8-CPU ADT + trustcache on both `payload.img` (`-v vc-text=1`) and `payload-clean.img` (no `-v vc-text=1`).
+  - Gate 5: 8/8 parallel ASan+UBSan host suites PASS (`test_wuji_goodix_hid` 25/25).
+- Artifacts:
+  - `kernel.macho` (raw): `23465654e7169a18fcc2521b2131e659a199b8646c833dc79ed8ef09d8cd01d9`
+  - `kernel.macho` (AMFI no-PMGR): `ee264eddcebd001f309b43112092b3201f091d4063dba9ecbb5c4ca67c3cc0ed`
+  - `kernel.macho.adt`: `1306613d1972ff817292c036efb4a1bc397f496765b64fafe66b503ef04ff9ec`
+  - `payload.img` (verbose `-v vc-text=1`): `1f71c367ea8faf788ab94298deb5638d2def36ef4c2c1394aa440be8887e6718`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `d1291ef85680f3d57eadc41a272319fe8ee3f2b4611f21f053c7c08a220416cb`
