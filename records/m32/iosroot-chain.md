@@ -113,3 +113,17 @@ dirent offsets (+8/+11/+12) mismatching kernel 32-bit `ino_t` `struct dirent` (+
   `nameidone(&nd)` / `vnode_put(nd.ni_vp)` cleanup in `wuji_var_mkdir` / `wuji_var_symlink`.
 - Mount a 64 MiB writable `tmpfs` (mode `01777`) on `/private/tmp` when present on a read-only mount so
   `/tmp -> private/tmp` is writable too.
+
+## M3-r7d fix (2026-12-01 10:23): non-recursive BFS worklist + heap scratch in wuji_var.c
+Device r7c (3071653) fixed dirent parsing and descended into `/private/var/preferences/Logging/...`,
+then hit `Invalid kernel stack pointer (probable overflow)` on the 16 KiB kernel stack at depth 3-4
+due to recursive `wuji_var_copy_children` stack frames (`child_dst`, `target`, `mkdir_buf`, `nameidata`).
+Fixes:
+- Replaced recursion with a heap-allocated BFS FIFO worklist (`struct wuji_dir_item`) with explicit
+  vnode/memory ownership (`own_vp`) and drain cleanup on all paths.
+- Moved all buffers >= 128 B (`readdir_buf[4096]`, `copy_buf[8192]`, `name_buf`, `child_dst`,
+  `link_target`, `mkdir_buf`, `parent_buf`, `path_buf`, `struct nameidata`, `struct vnode_attr`) into
+  one heap-allocated `struct wuji_var_scratch` context; disassembly confirms peak `wuji_var.o` stack
+  is <= 544 B (sum of all 4 functions in `wuji_var.o` is 704 B).
+- Removed noisy per-empty-dir logs; emit one summary line `wuji: var copy done dirs=%u files=%u links=%u`
+  (while keeping error logs on non-zero `VNOP_READDIR` / bad dirent records).
