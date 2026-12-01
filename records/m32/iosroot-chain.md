@@ -449,3 +449,30 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `715be3ecc4e9d514fe2d1ac168cd1f59a5eb25c3da69b2b3daad1310a93d5a8a`
   - `payload.img` (verbose `-v vc-text=1`): `133ec5ae24c9ba0abfb38b6fb70733b3ebda987117ff43351e39a46eeed656ea`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `7509b83bd560af4b58535cf782692903b8acd718a84e343b5d1c04856b6cddff`
+
+### r28 (Phase 2: Goodix GT9976N SPI Touch + Physical Buttons + Native 21H461 IOHIDFamily/IOHIDEventDriver)
+- Hardware & ABI truth audited directly from stock TB324ZC `vendor_boot_a.img` (`Canoe v2 SoC` DTB + `gt9976n_thp_core.ko`), `dtbo_a.img[35]`, and 21H461 prelinked `kernel.macho`:
+  1. **Goodix GT9976N Touch (`gt9976n_thp`, `chip-type=3`)**: QUPv3 SE19 (`0x01A80000`, Mode 0, 8 bpw), SPI19 TLMM GPIOs `48=MISO / 49=MOSI / 50=CLK / 51=CS`, Reset `GPIO 7`, IRQ `GPIO 158` (falling-edge), TLMM base `0x0F100000` (size `0x102000`, stride `0x1000`), panel coordinates `16000 x 25600` (exact 10:1 of `1600 x 2560`).
+  2. **Touch Power Rails**: `iovdd` = RPMh VRM `L4B_E0` (`pmh0101_l4`, 1.8V NPM mode 3, `cmd-db @ 0x81C60000`, `apps_rsc drv@2 @ 0x18920000` TCS `0xD00`); `avdd` = SPMI0 `pmh0110@8` `pinctrl@8800` `gpio8` (`PID 0x8F`, output-high).
+  3. **Physical Buttons**: `Vol+` = TLMM `GPIO 101` (active-low); `Power` (`KPDPWR_N` bit 7) & `Vol-` (`RESIN_N` bit 6) = SPMI0 `pmk8850@0` `pon_hlos@1300` (`PID 0x13`, `INT_RT_STS +0x10`); `Vol+ & Vol-` chord mapped to `AC Home` (`0x0C/0x0223`) as fallback lock-screen unlock / home trigger.
+  4. **GT9976N SPI Protocol (from `gt9976n_thp_core.ko`)**: 8-byte read prefix `[0xF1, addr3..0, 0xFF, 0xFF, 0xFF]`, 5-byte write prefix `[0xF0, addr3..0]`, link test 5x`0xAA` @ `0x10000`, `version @ 0x10014` (28B `sum16`), `ic_info @ 0x10070` (TLV + Berlin-D fields), supporting both Berlin-D coordinate mode and THP 2D mutual-cap adaptive-baseline 3x3 centroid tracker.
+  5. **21H461 Native Apple HID Matching**: Prelinked `com.apple.iokit.IOHIDEventDriver`'s sole non-deferred personality is `Peppy Touch Display` (`IOProviderClass=IOHIDInterface`, `Transport="FIFO"`, `DeviceUsagePairs=[{0x0C, 0x01}]`). `WujiHidInput : public IOHIDDevice` (207-slot vtable audited, 10 owned overrides, late-inited with 0 `__mod_init_func` leaks) publishes `Transport="FIFO"`, `Built-In=true`, `DisplayIntegrated=true`, and dual collections (Report 1: `0x0D/0x04` 10-finger TouchScreen with `Untouch 0x34` + `TransducerIndex 0x38`; Report 2: `0x0C/0x01` Consumer Control).
+- Implementation:
+  - `board.toml`: added `QcomGeniSpi` to `[components] include` (all r27 8-core SMP args & patches preserved untouched).
+  - `scripts/wuji_goodix_proto.{h,c}`: freestanding GT9976N SPI framing, `version`/`ic_info` parsers, Berlin-D + THP dual-mode touch parser, button debouncer + `Vol+&Vol- -> AC Home` chord, and Apple 21H461 HID descriptor + report encoders.
+  - `scripts/wuji_hid_input.cpp`: 21H461-qualified `WujiHidInput` (`IOHIDDevice` -> `IOHIDEventDriver`), built & vtable-audited via `scripts/build-gop-legacy-display.py`.
+  - `scripts/wuji_input_hw.cpp`: TLMM (`0x0F100000`), RPMh `L4B_E0`, SPMI0 `pmh0110@8 GPIO8` + `pmk8850@0 pon_hlos`, `GPIO 7` reset, dual-insurance `QcomGeniSpi` FIFO + automatic TLMM 4-wire GPIO-SPI (`GPIO 48..51`) fallback, GT9976N handshake, deferred `thread_call` poll, and `wuji_input_get_stats()`.
+  - `scripts/wuji_legacy_display_probe.cpp`, `scripts/wuji_display_stubs.c`, `scripts/wuji_var.c` (synced to `0002-wuji-ufs-driver.patch`): invoke `wuji_input_schedule_probe()` and append `tch=%u/%u btn=%u` to `wuji: hb`.
+  - `tests/test_wuji_goodix_hid.c`: 24/24 PASS under clang ASan+UBSan (`-Wall -Wextra -Werror`); all 8 host suites PASS in parallel.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99, 0 late-init leaks (`WujiHidInput` cleanly deferred).
+  - Gate 2: `_vfstbllist` `apfs@200 < mockfs@296`, `_apfs_mountroot`, AMFI `0xb40001e0`, `start.o` & `_ml_get_cpu_number` `#0xffffff`, all input/HID symbols & strings present.
+  - Gate 3: all stack frames `< 1024 B` (`wuji_var.o` 416 B, `bsd_kern.o` 64 B, `kpi_vfs.o` 448 B, `wuji_input_hw.o` 448 B, `wuji_hid_input.late.o` 48 B, `wuji_goodix_proto.o` 192 B, `GeniSpi.o` 160 B).
+  - Gate 4: `mcopy` readback verified on both `payload.img` (`-v vc-text=1`) and `payload-clean.img` (no `-v vc-text=1`), 8-CPU ADT + trustcache exact match.
+  - Gate 5: 8/8 parallel ASan+UBSan host suites PASS.
+- Artifacts:
+  - `kernel.macho` (raw): `f4638f2868d017be3fcffdf865142ecb3c3c859037526f0e7a0889c52eb50c89`
+  - `kernel.macho` (AMFI no-PMGR): `2ae857f29cbdcdc6c08b9bc07d69075bff86f229c0d7be48e8ce85e3f5f594b5`
+  - `kernel.macho.adt`: `4090ad7928d8bb62dd67d65d0d50b9b6c8155ae9b8f69fa5a4c3aeba8d5e66de`
+  - `payload.img` (verbose `-v vc-text=1`): `ae5bbafd676ffa7bb7ebb4216f03cbee82e1f19fcb96419209c4562774f05245`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `430b199871db9d4b3db12dd925ac09d7dd73f289bb135d663a1930396fee13e5`

@@ -93,7 +93,7 @@ evidence = []
 [[area]]
 id = "input"
 status = "planned"
-components = []
+components = ["QcomGeniSpi"]
 paths = ["dts/**"]
 inputs = ["Touch: Goodix GT9976N with gt9976n_stylus_input on QUP SE19 SPI 0x1A80000, 30 MHz, reset TLMM GPIO7, IRQ TLMM GPIO158, range 16000x25600.", "Keys: vol+ TLMM GPIO101; power and vol- on PMK8850 PON pon_hlos@1300 (SPMI 0xC426000)."]
 configuration = ["sm8850.dtsi describes spi19 and spmi0 disabled; board.toml [adt.buttons] lists hold, voldown, volup."]

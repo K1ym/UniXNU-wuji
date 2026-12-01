@@ -271,11 +271,184 @@ compile_kernel_cpp(keystore_src, keystore_obj)
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', stub_src, '-o', stub_obj,
                 '-g0', '-O2', '-fno-builtin', '-w'], check=True)
 
+# 4. Wuji r28: 21H461-qualified IOHIDDevice bridge (WujiHidInput.late.o) + Goodix GT9976N + QcomGeniSpi + Buttons
+hid_ref = None
+for cand in [
+    ROOT / 'build/xnu-prelink/native-owner-ufs-cpu-desktop-v9-hid-init-candidate.macho',
+    *sorted((ROOT / 'build/xnu-prelink').glob('*.macho'), key=lambda f: f.stat().st_mtime, reverse=True),
+    ROOT.parent / 'kernel/kernel.macho',
+]:
+    if not cand.exists():
+        continue
+    cb = cand.read_bytes()
+    cm = macho(cb)
+    try:
+        backed_offset(cm['segments'], 0xfffffff005d045c0, 207 * 8, len(cb))
+        hid_ref = cand
+        break
+    except Exception:
+        continue
+require(hid_ref is not None, 'No 21H461 prelinked reference candidate containing IOHIDDevice ABI')
+hb = hid_ref.read_bytes()
+hm = macho(hb)
+def hread(a, n):
+    at = backed_offset(hm['segments'], a, n, len(hb))
+    return hb[at:at + n]
+hnames = {n: a for a, ns in exports(hb, hm).items() for n in ns}
+hid_vptr = 0xfffffff005d045c0
+hid_methods = struct.unpack('<207Q', hread(hid_vptr, 207 * 8))
+hid_base = struct.unpack('<168Q', hread(hnames['__ZTV9IOService'] + 16, 168 * 8))
+hid_changed = [i for i in range(168) if hid_methods[i] != hid_base[i]]
+require(hid_changed == [0, 1, 7, 12, 14, 21, 23, 76, 81, 82, 86, 87, 91, 92, 93, 101, 132, 140],
+        'Exact 21H461 IOHIDDevice base overrides')
+require([i for i, a in enumerate(hid_methods) if a == hnames['___cxa_pure_virtual']] == [180],
+        'Exact 21H461 IOHIDDevice 207-slot abstract vtable')
+require(hread(0xfffffff004ad94f8, 0x20) == bytes.fromhex('fd7bbfa9fd0300912bd90094489100f008011791080000f9fd7bc1a8c0035fd6'),
+        'Exact 21H461 IOHIDDevice C2')
+require(hid_methods[181] == 0xfffffff004add0c4 and
+        hread(0xfffffff004add110, 28) == bytes.fromhex('680240f9081543f9e00313aae20316aae30315aae40314aa00013fd6'),
+        'Exact 21H461 IOHIDDevice handleReport')
+
+hid_hdr = '''// Generated from qualified 21H461 IOHIDFamily prelinked image; opaque private storage only.
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+class IOHIDDevice : public IOService {
+ OSDeclareAbstractStructors(IOHIDDevice)
+ unsigned char originalPrivate[0xd0-sizeof(IOService)];
+public:
+ using IOService::setProperty;
+ IOReturn Dispatch(IORPC) override;
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ bool setProperty(const OSSymbol *,OSObject *) override;
+ bool willTerminate(IOService *,IOOptionBits) override;
+ IOReturn configureReport(IOReportChannelList *,IOReportConfigureAction,void *,void *) override;
+ IOReturn updateReport(IOReportChannelList *,IOReportUpdateAction,void *,void *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool handleOpen(IOService *,IOOptionBits,void *) override;
+ void handleClose(IOService *,IOOptionBits) override;
+ bool handleIsOpen(const IOService *) const override;
+ bool matchPropertyTable(OSDictionary *,SInt32 *) override;
+ IOReturn message(UInt32,IOService *,void *) override;
+ IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) override;
+'''
+for i in range(168, 207):
+    if i == 171: hid_hdr += ' virtual OSString *newTransportString() const;\n'
+    elif i == 173: hid_hdr += ' virtual OSString *newProductString() const;\n'
+    elif i == 180: hid_hdr += ' virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const=0;\n'
+    elif i == 181: hid_hdr += ' virtual IOReturn handleReport(IOMemoryDescriptor *,unsigned,IOOptionBits);\n'
+    else: hid_hdr += f' virtual __attribute__((deprecated("Unqualified prototype"))) void opaque{i}();\n'
+hid_hdr += '};\nstatic_assert(sizeof(IOHIDDevice)==0xd0,"Original IOHIDDevice size");\n'
+(OUT / 'OriginalHidDeviceABI.h').write_text(hid_hdr)
+
+def compile_kernel_cpp_extra(src, dst, extra_inc):
+    recipe_path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    record = json.loads(recipe_path.read_text().strip().rstrip(','))
+    args = record['arguments']
+    cmd = []
+    i = 0
+    while i < len(args):
+        v = args[i]
+        if v == record['file']:
+            cmd.append(str(src))
+        elif v == '-o':
+            cmd.extend(['-o', str(dst)])
+            i += 1
+        elif v in ('-MF', '-MJ'):
+            i += 1
+        elif v in ('-MD', '-MP') or v.startswith(('-g', '-W')):
+            pass
+        elif v == '-Xclang' and i + 1 < len(args) and args[i + 1].startswith('-W'):
+            i += 1
+        else:
+            cmd.append(v)
+        i += 1
+    cmd += [
+        '-g0', '-O2', '-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only',
+        '-Wno-unused-parameter', '-Wno-missing-designated-field-initializers',
+        '-Wno-c99-designator', '-Wno-reorder-init-list',
+        '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
+        '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+        '-I', str(OUT),
+        '-I', str(scripts_dir),
+    ] + extra_inc
+    res = subprocess.run(cmd, cwd=record['directory'], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f'compile failed for {src}:\n{res.stdout}\n{res.stderr}')
+
+hid_src = scripts_dir / 'wuji_hid_input.cpp'
+hid_obj = OUT / 'wuji_hid_input.o'
+hid_late = OUT / 'wuji_hid_input.late.o'
+compile_kernel_cpp_extra(hid_src, hid_obj, [])
+
+hraw = hid_obj.read_bytes()
+hom = macho(hraw)
+hst = next(p for c, p, _ in hom['commands'] if c == 2)
+hsy, hcnt, hstr, _ = struct.unpack_from('<4I', hraw, hst + 8)
+hsyms = []
+for i in range(hcnt):
+    ix, kind, sec, _, va = struct.unpack_from('<IBBHQ', hraw, hsy + i * 16)
+    hsyms.append((hraw[hstr + ix:hraw.index(b'\0', hstr + ix)].decode(), va, kind))
+hvt = next(va for name, va, _ in hsyms if name == '__ZTV12WujiHidInput')
+hrel = {}
+for seg in hom['segments']:
+    for sec in seg['sections']:
+        if sec['va'] <= hvt < sec['va'] + sec['size']:
+            ro, rc = struct.unpack_from('<2I', hraw, sec['command_offset'] + 56)
+            for i in range(rc):
+                off2, bits = struct.unpack_from('<2I', hraw, ro + i * 8)
+                if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
+                    hrel[sec['va'] + off2] = hsyms[bits & 0xffffff][0]
+hcompiled = [hrel.get(hvt + 16 + i * 8) for i in range(207)]
+require(all(hcompiled) and hvt + 16 + 207 * 8 not in hrel, 'Compiled exact 207-slot WujiHidInput vtable')
+hbindings = {
+    '__ZN11IOHIDDeviceC2EPK11OSMetaClass': 0xfffffff004ad94f8,
+    '__ZN11IOHIDDeviceD2Ev': 0xfffffff004ad9518,
+    '__ZN11IOHIDDevice10gMetaClassE': 0xfffffff006ae6fa0,
+    '__ZTV11IOHIDDevice': hid_vptr - 16,
+}
+howned = []
+for i, name in enumerate(hcompiled):
+    if name.startswith(('__ZN12WujiHidInput', '__ZNK12WujiHidInput')):
+        howned.append(i)
+    elif '11IOHIDDevice' in name:
+        hbindings[name] = hid_methods[i]
+    else:
+        require(i < 168 and hnames.get(name) == hid_methods[i], f'Inherited IOService method mismatch slot {i}')
+print('WujiHidInput owned slots:', [(i, hcompiled[i]) for i in howned])
+require(howned == [0, 1, 7, 14, 21, 86, 87, 171, 173, 180], f'Unexpected WujiHidInput owned slots: {howned}')
+hundef = {n for n, _, k in hsyms if k == 1 and '11IOHIDDevice' in n}
+require(hundef == set(hbindings), f'IOHIDDevice bindings mismatch: {hundef ^ set(hbindings)}')
+hasm = OUT / 'hid-original-bindings.S'
+hasm.write_text(''.join(f'.globl {n}\n.set {n}, {a:#x}\n' for n, a in sorted(hbindings.items())))
+hid_bind_obj = OUT / 'hid-original-bindings.o'
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', hasm, '-o', hid_bind_obj])
+late_init_object(hid_obj, hid_late, '__GLOBAL__sub_I_wuji_hid_input.cpp')
+
+proto_src = scripts_dir / 'wuji_goodix_proto.c'
+proto_obj = OUT / 'wuji_goodix_proto.o'
+subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', proto_src, '-o', proto_obj,
+                '-g0', '-O2', '-fno-builtin', '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror'], check=True)
+
+geni_dir = ROOT / 'drivers/QcomGeniSpi'
+geni_src = geni_dir / 'GeniSpi.c'
+geni_obj = OUT / 'GeniSpi.o'
+subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', geni_src, '-o', geni_obj,
+                '-g0', '-O2', '-fno-builtin', '-mgeneral-regs-only', '-I', str(geni_dir)], check=True)
+
+input_hw_src = scripts_dir / 'wuji_input_hw.cpp'
+input_hw_obj = OUT / 'wuji_input_hw.o'
+compile_kernel_cpp_extra(input_hw_src, input_hw_obj, ['-I', str(geni_dir)])
+print('PASS: WujiHidInput 21H461 207-slot ABI + GT9976N + QcomGeniSpi compiled cleanly')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 subprocess.run([
     'xcrun', 'libtool', '-static', '-o', archive,
     late, OUT / 'original-bindings.o', gop_late, probe_obj, aks_late, keystore_obj, stub_obj,
+    hid_late, hid_bind_obj, proto_obj, geni_obj, input_hw_obj,
 ], check=True)
 early = OUT / 'libNativeLegacyDisplay.a'
 early.unlink(missing_ok=True)

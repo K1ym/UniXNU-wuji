@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Goodix GT9976N (BRL-D) SPI framing, dual-mode touch parser (Berlin-D coords + THP centroid),
+ * button debouncer, and Apple 21H461 IOHIDEventDriver report encoder.
+ * Pure freestanding C: shared identically between XNU kernel and ASan+UBSan host tests. */
+#ifndef WUJI_GOODIX_PROTO_H
+#define WUJI_GOODIX_PROTO_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WUJI_TOUCH_MAX_CONTACTS  10U
+#define WUJI_DISP_WIDTH          1600U
+#define WUJI_DISP_HEIGHT         2560U
+#define WUJI_RAW_MAX_X_DEFAULT   16000U
+#define WUJI_RAW_MAX_Y_DEFAULT   25600U
+
+/* Exact GT9976N SPI framing (verified from TB324ZC gt9976n_thp_core.ko). */
+#define GT9976_SPI_FLAG_WR       0xF0U
+#define GT9976_SPI_FLAG_RD       0xF1U
+#define GT9976_SPI_WR_PREFIX     5U   /* [0xF0, addr3, addr2, addr1, addr0] */
+#define GT9976_SPI_RD_PREFIX     8U   /* [0xF1, addr3, addr2, addr1, addr0, 0xFF, 0xFF, 0xFF] */
+
+#define GT9976_ADDR_LINK_TEST    0x00010000U
+#define GT9976_ADDR_VERSION      0x00010014U
+#define GT9976_ADDR_IC_INFO      0x00010070U
+#define GT9976_ADDR_COORD_DEF    0x00010308U
+#define GT9976_ADDR_CMD_DEF      0x00010174U
+
+#define GT9976_VERSION_LEN       28U
+#define GT9976_IC_INFO_MAX_LEN   256U
+#define GT9976_THP_HDR_LEN       16U
+#define GT9976_COORD_HDR_LEN     8U
+#define GT9976_COORD_PT_LEN      8U
+
+/* HID Report IDs & lengths */
+#define WUJI_HID_REPORT_TOUCH    1U
+#define WUJI_HID_REPORT_BUTTONS  2U
+#define WUJI_HID_TOUCH_RPT_LEN   64U  /* 1B ID + 10*(1B flags + 1B id + 2B x + 2B y) + 1B count + 2B scan_time */
+#define WUJI_HID_BUTTON_RPT_LEN  2U   /* 1B ID + 1B bitmask (Power, Vol+, Vol-, AC Home) */
+
+#define WUJI_BTN_POWER           (1U << 0)
+#define WUJI_BTN_VOL_UP          (1U << 1)
+#define WUJI_BTN_VOL_DOWN        (1U << 2)
+#define WUJI_BTN_HOME            (1U << 3)
+
+struct wuji_touch_point {
+	uint8_t  valid;
+	uint8_t  id;
+	uint16_t x;       /* display coords 0..WUJI_DISP_WIDTH */
+	uint16_t y;       /* display coords 0..WUJI_DISP_HEIGHT */
+	uint16_t w;       /* width/pressure */
+};
+
+struct wuji_touch_frame {
+	uint8_t count;
+	struct wuji_touch_point pts[WUJI_TOUCH_MAX_CONTACTS];
+};
+
+struct wuji_goodix_version {
+	char    rom_pid[7];
+	uint8_t rom_vid[3];
+	char    patch_pid[9];
+	uint8_t patch_vid[4];
+	bool    valid;
+};
+
+struct wuji_goodix_ic_info {
+	uint16_t length;
+	uint32_t touch_data_addr;
+	uint32_t cmd_addr;
+	uint32_t frame_addr;
+	uint16_t max_x;
+	uint16_t max_y;
+	uint8_t  drv_num;
+	uint8_t  sen_num;
+	bool     valid;
+};
+
+struct wuji_thp_tracker {
+	uint8_t  rows;
+	uint8_t  cols;
+	uint8_t  base_ready;
+	uint8_t  base_frames;
+	int16_t  baseline[48 * 32];
+	struct wuji_touch_frame prev;
+};
+
+struct wuji_btn_debouncer {
+	uint8_t raw_prev;
+	uint8_t stable;
+	uint8_t same_cnt;
+	uint8_t threshold;
+	uint8_t emitted;
+};
+
+uint16_t wuji_goodix_sum16(const uint8_t *buf, size_t len);
+size_t   wuji_goodix_build_read_tx(uint32_t addr, size_t read_len, uint8_t *tx_buf, size_t tx_cap);
+size_t   wuji_goodix_build_write_tx(uint32_t addr, const uint8_t *data, size_t len, uint8_t *tx_buf, size_t tx_cap);
+
+bool     wuji_goodix_parse_version(const uint8_t buf[GT9976_VERSION_LEN], struct wuji_goodix_version *out);
+bool     wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix_ic_info *out);
+
+void     wuji_touch_map_coords(uint32_t raw_x, uint32_t raw_y,
+                               uint32_t raw_max_x, uint32_t raw_max_y,
+                               bool swap_xy, bool invert_x, bool invert_y,
+                               uint16_t *disp_x, uint16_t *disp_y);
+
+/* Mode A: Goodix Berlin-D standard coordinate packet parser. Returns >=0 on valid frame, -1 on invalid. */
+int      wuji_goodix_parse_coord_packet(const uint8_t *pkt, size_t pkt_len,
+                                        uint32_t raw_max_x, uint32_t raw_max_y,
+                                        bool swap_xy, bool invert_x, bool invert_y,
+                                        struct wuji_touch_frame *out);
+
+/* Mode B: THP raw-frame header check + 2D mutual-capacitance centroid tracker. */
+bool     wuji_goodix_check_thp_hdr(const uint8_t hdr[GT9976_THP_HDR_LEN], uint16_t *frame_len_out);
+void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);
+int      wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
+                                  int16_t thresh, struct wuji_touch_frame *out);
+
+/* Button debouncer: returns true if emitted mask changed (including Vol+ & Vol- -> Home chord). */
+void     wuji_btn_debouncer_init(struct wuji_btn_debouncer *d, uint8_t threshold);
+bool     wuji_btn_debouncer_update(struct wuji_btn_debouncer *d, uint8_t raw_mask, uint8_t *out_mask);
+
+/* Apple 21H461 IOHIDEventDriver report descriptor & report encoders. */
+const uint8_t *wuji_hid_get_report_descriptor(size_t *len_out);
+void     wuji_hid_encode_touch_report(const struct wuji_touch_frame *frame,
+                                      uint16_t scan_time,
+                                      uint8_t out[WUJI_HID_TOUCH_RPT_LEN]);
+void     wuji_hid_encode_button_report(uint8_t btn_mask,
+                                       uint8_t out[WUJI_HID_BUTTON_RPT_LEN]);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* WUJI_GOODIX_PROTO_H */
