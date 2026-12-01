@@ -559,7 +559,7 @@ static const uint8_t kWujiHidReportDescriptor[] = {
 	0x09, 0x30,        /* Usage (Power) */
 	0x09, 0xE9,        /* Usage (Volume Increment) */
 	0x09, 0xEA,        /* Usage (Volume Decrement) */
-	0x0A, 0x23, 0x02,  /* Usage (AC Home) */
+	0x09, 0x40,        /* Usage (Menu = iOS/iPadOS Hardware Home Button) */
 	0x95, 0x04,        /* Report Count (4) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
 	0x75, 0x04,        /* Report Size (4) */

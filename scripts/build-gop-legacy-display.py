@@ -418,7 +418,7 @@ for i, name in enumerate(hcompiled):
     else:
         require(i < 168 and hnames.get(name) == hid_methods[i], f'Inherited IOService method mismatch slot {i}')
 print('WujiHidInput owned slots:', [(i, hcompiled[i]) for i in howned])
-require(howned == [0, 1, 7, 14, 21, 86, 87, 171, 173, 180], f'Unexpected WujiHidInput owned slots: {howned}')
+require(howned == [0, 1, 7, 14, 21, 86, 87, 91, 171, 173, 180], f'Unexpected WujiHidInput owned slots: {howned}')
 hundef = {n for n, _, k in hsyms if k == 1 and '11IOHIDDevice' in n}
 require(hundef == set(hbindings), f'IOHIDDevice bindings mismatch: {hundef ^ set(hbindings)}')
 hasm = OUT / 'hid-original-bindings.S'

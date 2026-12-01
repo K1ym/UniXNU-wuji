@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// WUJI 21H461-qualified IOHIDDevice bridge for Goodix GT9976N 10-finger touch + physical buttons.
-// Overrides ONLY the 10 qualified IOHIDDevice vtable slots ([0,1,7,14,86,87,111,171,173,180])
+// WUJI 21H461-qualified IOHIDDevice bridge for Goodix GT9976N 10-finger touch + physical buttons (r32).
+// Overrides ONLY the 11 qualified IOHIDDevice vtable slots ([0,1,7,14,21,86,87,91,171,173,180])
 // and dispatches input reports through qualified slot 181 (IOHIDDevice::handleReport).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -17,16 +17,25 @@ public:
 	void free() override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
 	OSString *newTransportString() const override;
 	OSString *newProductString() const override;
 	IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
 
 	IOReturn publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
 	IOReturn publishButtonReport(const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
+	void getDiagnostics(uint32_t *desc_cnt, uint32_t *open_cnt,
+	                    uint32_t *rep_ok, int32_t *rep_err,
+	                    char *drv_buf, size_t drv_len);
 
 private:
 	IOBufferMemoryDescriptor *touchBuf;
 	IOBufferMemoryDescriptor *btnBuf;
+	mutable volatile uint32_t descCount;
+	volatile uint32_t openCount;
+	volatile uint32_t repOkCount;
+	volatile int32_t  lastRepErr;
+	char openedBy[48];
 };
 
 #undef super
@@ -38,6 +47,11 @@ WujiHidInput::init(OSDictionary *properties)
 {
 	touchBuf = nullptr;
 	btnBuf = nullptr;
+	descCount = 0;
+	openCount = 0;
+	repOkCount = 0;
+	lastRepErr = 0;
+	openedBy[0] = '\0';
 	if (!super::init(properties)) {
 		return false;
 	}
@@ -86,6 +100,25 @@ WujiHidInput::stop(IOService *provider)
 	super::stop(provider);
 }
 
+bool
+WujiHidInput::handleOpen(IOService *forClient, IOOptionBits options, void *arg)
+{
+	bool ok = super::handleOpen(forClient, options, arg);
+	if (ok) {
+		__atomic_fetch_add(&openCount, 1U, __ATOMIC_RELAXED);
+		const char *cname = (forClient && forClient->getMetaClass())
+		    ? forClient->getMetaClass()->getClassName() : "?";
+		size_t i = 0;
+		for (; i + 1 < sizeof(openedBy) && cname[i] != '\0'; i++) {
+			openedBy[i] = cname[i];
+		}
+		openedBy[i] = '\0';
+		printf("wuji: hid: opened by %s (open=%u)\n", openedBy,
+		    (unsigned)__atomic_load_n(&openCount, __ATOMIC_RELAXED));
+	}
+	return ok;
+}
+
 OSString *
 WujiHidInput::newTransportString() const
 {
@@ -105,6 +138,7 @@ WujiHidInput::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 	if (!descriptor) {
 		return kIOReturnBadArgument;
 	}
+	__atomic_fetch_add(&descCount, 1U, __ATOMIC_RELAXED);
 	size_t len = 0;
 	const uint8_t *bytes = wuji_hid_get_report_descriptor(&len);
 	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionNone);
@@ -127,7 +161,13 @@ WujiHidInput::publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
 	}
 	memcpy(dst, report, WUJI_HID_TOUCH_RPT_LEN);
 	touchBuf->setLength(WUJI_HID_TOUCH_RPT_LEN);
-	return handleReport(touchBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	IOReturn rc = handleReport(touchBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	if (rc == kIOReturnSuccess) {
+		__atomic_fetch_add(&repOkCount, 1U, __ATOMIC_RELAXED);
+	} else {
+		__atomic_store_n(&lastRepErr, (int32_t)rc, __ATOMIC_RELAXED);
+	}
+	return rc;
 }
 
 IOReturn
@@ -142,7 +182,46 @@ WujiHidInput::publishButtonReport(const uint8_t report[WUJI_HID_BUTTON_RPT_LEN])
 	}
 	memcpy(dst, report, WUJI_HID_BUTTON_RPT_LEN);
 	btnBuf->setLength(WUJI_HID_BUTTON_RPT_LEN);
-	return handleReport(btnBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	IOReturn rc = handleReport(btnBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	if (rc == kIOReturnSuccess) {
+		__atomic_fetch_add(&repOkCount, 1U, __ATOMIC_RELAXED);
+	} else {
+		__atomic_store_n(&lastRepErr, (int32_t)rc, __ATOMIC_RELAXED);
+	}
+	return rc;
+}
+
+void
+WujiHidInput::getDiagnostics(uint32_t *desc_cnt, uint32_t *open_cnt,
+                             uint32_t *rep_ok, int32_t *rep_err,
+                             char *drv_buf, size_t drv_len)
+{
+	if (desc_cnt) *desc_cnt = __atomic_load_n(&descCount, __ATOMIC_RELAXED);
+	if (open_cnt) *open_cnt = __atomic_load_n(&openCount, __ATOMIC_RELAXED);
+	if (rep_ok)   *rep_ok   = __atomic_load_n(&repOkCount, __ATOMIC_RELAXED);
+	if (rep_err)  *rep_err  = __atomic_load_n(&lastRepErr, __ATOMIC_RELAXED);
+	if (!drv_buf || drv_len == 0) return;
+
+	/* Inspect live IORegistry subtree: WujiHidInput -> child (IOHIDInterface) -> grandchild (IOHIDEventDriver) */
+	const char *c1 = "none";
+	const char *c2 = "none";
+	OSIterator *it1 = getChildIterator(gIOServicePlane);
+	if (it1) {
+		IOService *ch1 = OSDynamicCast(IOService, it1->getNextObject());
+		if (ch1) {
+			c1 = ch1->getMetaClass() ? ch1->getMetaClass()->getClassName() : "?";
+			OSIterator *it2 = ch1->getChildIterator(gIOServicePlane);
+			if (it2) {
+				IOService *ch2 = OSDynamicCast(IOService, it2->getNextObject());
+				if (ch2) {
+					c2 = ch2->getMetaClass() ? ch2->getMetaClass()->getClassName() : "?";
+				}
+				it2->release();
+			}
+		}
+		it1->release();
+	}
+	snprintf(drv_buf, drv_len, "%s/%s/%s", c1, c2, openedBy[0] ? openedBy : "-");
 }
 
 extern "C" {
@@ -165,6 +244,23 @@ wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON
 {
 	WujiHidInput *hid = OSDynamicCast(WujiHidInput, svc);
 	return hid ? hid->publishButtonReport(report) : kIOReturnNotReady;
+}
+
+void
+wuji_hid_input_get_diag(IOService *svc, uint32_t *desc_cnt, uint32_t *open_cnt,
+                        uint32_t *rep_ok, int32_t *rep_err,
+                        char *drv_buf, size_t drv_len)
+{
+	WujiHidInput *hid = OSDynamicCast(WujiHidInput, svc);
+	if (hid) {
+		hid->getDiagnostics(desc_cnt, open_cnt, rep_ok, rep_err, drv_buf, drv_len);
+	} else {
+		if (desc_cnt) *desc_cnt = 0;
+		if (open_cnt) *open_cnt = 0;
+		if (rep_ok)   *rep_ok   = 0;
+		if (rep_err)  *rep_err  = 0;
+		if (drv_buf && drv_len) snprintf(drv_buf, drv_len, "no-svc");
+	}
 }
 
 }

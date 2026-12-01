@@ -558,3 +558,26 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - `kernel.macho.adt`: `1306613d1972ff817292c036efb4a1bc397f496765b64fafe66b503ef04ff9ec`
   - `payload.img` (verbose `-v vc-text=1`): `1f71c367ea8faf788ab94298deb5638d2def36ef4c2c1394aa440be8887e6718`
   - `payload-clean.img` (clean, no `-v vc-text=1`): `d1291ef85680f3d57eadc41a272319fe8ee3f2b4611f21f053c7c08a220416cb`
+
+### r32 (Line A + Line B root fixes & full X-ray readback: PMIC7 LDO HPM mode=7, reset-low power-on, Consumer Menu 0x40 Home, WujiHidInput slot 91 handleOpen + IORegistry/HW readback)
+- Offline audit against stock TB324ZC `rpmh-regulator.ko`, `gt9976n_thp_core.ko`, `canoe_v2.dts`, and 21H461 `IOHIDFamily`:
+  1. **Line B (`S3` `L4B_E0` VRM mode bug — root cause of `S5(0, 0x00)`)**: Stock `rpmh-regulator.ko` `rpmh_regulator_mode_map_pmic7_ldo` proves `pmic_mode=3` is **`REGULATOR_MODE_STANDBY (0x8)`** (retention/sleep), while **`pmic_mode=7`** is **`REGULATOR_MODE_FAST (0x1)` = full active HPM 1.8V**.
+  2. **Line B (Power-on sequencing & drive strength)**: Stock `gt9976n_thp_core.ko` (`goodix_thp_power_on`) holds `GPIO 7` (Reset) LOW before enabling `iovdd` (`L4B_E0` 1.8V HPM `mode=7`) -> `1 ms` -> `avdd` (`pmh0110@8 GPIO8`) -> `20 ms` -> release `GPIO 7` HIGH -> `100 ms` (`goodix,power-on-delay-us = 100000`). Confirmed GT9976N boots from internal flash (`<CustomInfoInFlash>`), SPI read/write prefix matches stock `goodix_thp_spi_read/write` byte-for-byte, and `qupv3_se19_spi_pins` (`GPIO 48..51`) uses 12 mA drive strength (`drv_str = 5`).
+  3. **Line A (`WujiHidInput` -> `IOHIDInterface` -> `IOHIDEventDriver` -> `backboardd`)**:
+     - Changed Consumer Control bit 3 (`Vol+ & Vol-` chord) from browser `AC Home (0x223)` to native iOS/iPadOS Hardware Home Button **`kHIDUsage_Csmr_Menu (0x40)`**.
+     - Overrode `slot 91` (`WujiHidInput::handleOpen`, qualified 11-slot vtable `[0,1,7,14,21,86,87,91,171,173,180]`) to print `wuji: hid: opened by %s`, track `descCount`, `openCount`, `repOk`, `repErr`, and inspect the live IORegistry subtree (`WujiHidInput -> child -> grandchild`).
+- Hardware readback diagnostics (printed at `hb t=15s`, zero scroll-off):
+  - Appended `hid(desc=%u,open=%u,rep=%u/0x%x,drv=%s)` to `wuji: in-summary:`.
+  - Added 1 compact line `wuji: in-hw: avdd(st=%02x 40=...) cfg(7=... 48=... 49=... 50=... 51=... miso=...) r14=...` reading back `pmh0110@8 GPIO8` `+0x05/+0x40..+0x46` via read-only `obsrvr`, TLMM `CFG` of `GPIO 7/48..51`, `MISO` level, and raw 4B @ `0x10014`.
+- Gate verification:
+  - Gate 1: `__mod_init_func` total=99, 0 late-init leaks.
+  - Gate 2: `wuji: hid: opened by `, `wuji: in-hw: avdd(`, `hid(desc=...)`, `__ZN12WujiHidInput10handleOpenEP9IOServicejPv`, `_vfstbllist` `apfs@200 < mockfs@296`, `_apfs_mountroot`, AMFI `0xb40001e0`, `start.o` & `_ml_get_cpu_number` `#0xffffff`.
+  - Gate 3: all stack frames `< 1024 B` (`wuji_input_hw.o` 496 B, `wuji_hid_input.late.o` 112 B, `wuji_var.o` 416 B, `kpi_vfs.o` 448 B, `wuji_goodix_proto.o` 192 B, `GeniSpi.o` 160 B).
+  - Gate 4: `mcopy` readback verified `dk=0` + 8-core SMP + 8-CPU ADT + trustcache on both `payload.img` (`-v vc-text=1`) and `payload-clean.img` (no `-v vc-text=1`).
+  - Gate 5: 8/8 parallel ASan+UBSan host suites PASS (`test_wuji_goodix_hid` 25/25).
+- Artifacts:
+  - `kernel.macho` (raw): `7b1a7553934ed436ce86bc66c8398dec112c79ccc20a0136d5c2cc1d3c9497db`
+  - `kernel.macho` (AMFI no-PMGR): `131385e8724ae2bbf342673c3341c4f2fccbbc13185f404ce5bdf18eff724be4`
+  - `kernel.macho.adt`: `9cfb0f84c23a4c9b010ccfee7f37a4e3f3c8634fd8c6d0ccedb79c9e5cd6642a`
+  - `payload.img` (verbose `-v vc-text=1`): `6500455adfa0aec91d595ac0b30d04cb012e1340c5523d983d43fd52500915ed`
+  - `payload-clean.img` (clean, no `-v vc-text=1`): `63e92591f6cb2a772eed733b151b93297ef9f93c7e0ac81a33093b9476083ccd`
