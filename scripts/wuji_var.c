@@ -188,6 +188,11 @@ static uint32_t wuji_cm_sc_count = 0;
 static uint32_t wuji_cm_enoent_cnt = 0;
 static volatile int wuji_cm_sc_dumped = 0;
 
+static struct wuji_lsd_sc_entry wuji_cms_sc_ring[16];
+static uint32_t wuji_cms_sc_head = 0;
+static uint32_t wuji_cms_sc_count = 0;
+static uint32_t wuji_cms_enoent_cnt = 0;
+
 volatile uint32_t wuji_var_copy_dirs = 0;
 volatile uint32_t wuji_var_copy_files = 0;
 volatile uint32_t wuji_var_copy_links = 0;
@@ -245,8 +250,32 @@ wuji_trace_lsd_syscall_err(proc_t p, unsigned short code, int error)
 		if (wuji_cm_sc_count < 16U) {
 			wuji_cm_sc_count++;
 		}
+		return;
+	}
+	if (!wuji_cm_sc_dumped &&
+	    p->p_name[0] == 'c' && p->p_name[1] == 'o' &&
+	    !strcmp(p->p_name, "containermanagerd_system")) {
+		if (error == ENOENT) {
+			wuji_cms_enoent_cnt++;
+			return;
+		}
+		if (wuji_cms_sc_count > 0) {
+			uint32_t prev = (wuji_cms_sc_head + 15U) & 15U;
+			if (wuji_cms_sc_ring[prev].code == (uint16_t)code &&
+			    wuji_cms_sc_ring[prev].err == (uint16_t)error) {
+				return;
+			}
+		}
+		wuji_cms_sc_ring[wuji_cms_sc_head & 15U].code = (uint16_t)code;
+		wuji_cms_sc_ring[wuji_cms_sc_head & 15U].err = (uint16_t)error;
+		wuji_cms_sc_head = (wuji_cms_sc_head + 1U) & 15U;
+		if (wuji_cms_sc_count < 16U) {
+			wuji_cms_sc_count++;
+		}
 	}
 }
+
+static void wuji_dump_cm_enoents(void);
 
 void wuji_dump_cm_syscalls(void);
 void
@@ -266,6 +295,21 @@ wuji_dump_cm_syscalls(void)
 		}
 	}
 	printf(" enoent=%u\n", (unsigned)wuji_cm_enoent_cnt);
+
+	count = wuji_cms_sc_count;
+	start = (count < 16U) ? 0U : wuji_cms_sc_head;
+	printf("wuji: cms-syscalls:");
+	if (count == 0) {
+		printf(" (none)");
+	} else {
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t idx = (start + i) & 15U;
+			printf(" #%u:%u", (unsigned)wuji_cms_sc_ring[idx].code,
+			    (unsigned)wuji_cms_sc_ring[idx].err);
+		}
+	}
+	printf(" enoent=%u\n", (unsigned)wuji_cms_enoent_cnt);
+	wuji_dump_cm_enoents();
 }
 
 static int
@@ -345,7 +389,18 @@ wuji_cm_log_enoent(proc_t p, user_addr_t upath)
 	strlcpy(wuji_cm_enoent_seen[wuji_cm_enoent_logged], wuji_cm_path_buf,
 	    sizeof(wuji_cm_enoent_seen[0]));
 	wuji_cm_enoent_logged++;
-	printf("wuji: cm-enoent: %s\n", wuji_cm_path_buf);
+}
+
+static void
+wuji_dump_cm_enoents(void)
+{
+	uint32_t n = wuji_cm_enoent_logged;
+	if (n > 8U) {
+		n = 8U;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		printf("wuji: cm-enoent[%u]: %s\n", (unsigned)i, wuji_cm_enoent_seen[i]);
+	}
 }
 
 static void
@@ -416,6 +471,58 @@ wuji_dump_lsd_abrt_diag(proc_t p)
 		    (unsigned long long)frames[0], (unsigned long long)frames[1],
 		    (unsigned long long)frames[2], (unsigned long long)frames[3],
 		    (unsigned long long)frames[4], (unsigned long long)frames[5]);
+
+		/*
+		 * CoreServices ___31-[_LSDefaults userContainerURL]_block_invoke saves
+		 * x20 = container_error_copy_unlocalized_description(err) before calling
+		 * _abort(); _abort() spills stp x20, x19 at [fp_abort - 16].
+		 * Read [fp_abort - 16] and inspect up to 160 bytes at *x20 (replacing
+		 * non-ASCII/NUL in bytes 0..15 with '.' in case free() wrote a freelist
+		 * pointer into the first 8-16 bytes) so the exact MCMError text, path,
+		 * and posix errno are printed cleanly.
+		 */
+		{
+			static uint8_t err_raw[160];
+			static char err_san[161];
+			uint64_t fp0_pair[2] = { 0, 0 };
+			uint64_t saved_x20_x19[2] = { 0, 0 };
+			uint64_t fp_abort = 0;
+
+			if (fp >= 0x10000ULL && fp < 0x0000800000000000ULL && (fp & 7ULL) == 0 &&
+			    copyin((user_addr_t)fp, fp0_pair, sizeof(fp0_pair)) == 0) {
+				fp_abort = fp0_pair[0];
+			}
+			if (fp_abort >= 0x10020ULL && fp_abort < 0x0000800000000000ULL &&
+			    (fp_abort & 7ULL) == 0 &&
+			    copyin((user_addr_t)(fp_abort - 16ULL), saved_x20_x19, sizeof(saved_x20_x19)) == 0) {
+				uint64_t x20_ptr = saved_x20_x19[0];
+				uint64_t x19_ptr = saved_x20_x19[1];
+				err_san[0] = '\0';
+				if (x20_ptr >= 0x10000ULL && x20_ptr < 0x0000800000000000ULL) {
+					bzero(err_raw, sizeof(err_raw));
+					if (copyin((user_addr_t)x20_ptr, err_raw, sizeof(err_raw)) == 0) {
+						size_t out_i = 0;
+						for (size_t bi = 0; bi < sizeof(err_raw); bi++) {
+							uint8_t ch = err_raw[bi];
+							if (bi >= 16U && ch == 0) {
+								break;
+							}
+							err_san[out_i++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '.';
+						}
+						err_san[out_i] = '\0';
+					} else {
+						strlcpy(err_san, "(copyin-fail)", sizeof(err_san));
+					}
+				} else {
+					strlcpy(err_san, "(bad-ptr)", sizeof(err_san));
+				}
+				printf("wuji: lsd-mcm-err: x20=0x%llx x19=0x%llx str=\"%s\"\n",
+				    (unsigned long long)x20_ptr, (unsigned long long)x19_ptr, err_san);
+			} else {
+				printf("wuji: lsd-mcm-err: fp_abort=0x%llx (unreadable)\n",
+				    (unsigned long long)fp_abort);
+			}
+		}
 	}
 }
 

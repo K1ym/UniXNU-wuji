@@ -271,3 +271,21 @@ r14 applies:
   mode to `0755` (matching `data.dbr`), trace `containermanagerd_system` in UI exec/exit and
   `wuji: procs` (`cms=<pid>`), and implement static-buffered `wuji_cm_log_{fsctl,unlink,enoent}`
   (keeping `wuji_var.o` peak stack frame at 416 bytes).
+
+## M3-r15 bring-up (2026-12-01 15:00): exact lsd container_error_t frame readout, cms-syscalls ring & deferred cm-enoent
+Device r14 (ebcb096) confirmed `APFSIOC_MAINTAIN_DIR_STATS` compat eliminated `#242:25` (zero
+`cm-fsctl` errors) and both `containermanagerd` (pid 61) and `containermanagerd_system` (pid 86)
+are alive (`total=151 sb=26 rb=27 cm=61 cms=86 kb=45 bb=55 lsd=184 um=81`). Offline disassembly of
+`CoreServices` `___31-[_LSDefaults userContainerURL]_block_invoke` (`0x187d49640..0x187d496c8`) and
+`libsystem_c` `_abort` (`0x18f6486a0..0x18f6486ac`) verified that `_abort` spills `stp x20, x19` at
+`[fp_abort - 16]` where `x20` holds `container_error_copy_unlocalized_description(err)` (`%llu→(%llu)
+%s [at path [%s] with errno (%d) %s]`), and `MCMGlobalConfiguration::dispositionForContainerClass:forUser:`
+confirmed `class=10` (`INTERNAL_DAEMON`) is served locally by `containermanagerd(61)`. r15 adds three
+non-scrolling probes in `scripts/wuji_var.c` (`patches/xnu/0002-wuji-ufs-driver.patch`):
+- `wuji: lsd-mcm-err:` on `lsd`'s first `SIGABRT`: reads `[fp_abort - 16]` (`x20`/`x19`) and safely
+  `copyin`s 160 bytes from `*x20` (sanitizing bytes `0..15` so `free()` freelist NULs cannot truncate
+  the remaining description/path/errno text).
+- `wuji: cms-syscalls:` 16-slot non-`ENOENT` failing-syscall ring + `enoent` counter for
+  `containermanagerd_system` (`cms`), printed on `lsd` first `SIGABRT` and `frame #5`.
+- Deferred `wuji: cm-enoent[0..7]:` dump at `lsd` first `SIGABRT` and `frame #5` instead of early-boot
+  live printing so cached `/private/var/` / `/var/` `ENOENT` paths never scroll off-screen.
