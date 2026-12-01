@@ -127,3 +127,23 @@ Fixes:
   is <= 544 B (sum of all 4 functions in `wuji_var.o` is 704 B).
 - Removed noisy per-empty-dir logs; emit one summary line `wuji: var copy done dirs=%u files=%u links=%u`
   (while keeping error logs on non-zero `VNOP_READDIR` / bad dirent records).
+
+## M3-r8 bring-up (2026-12-01 10:57): watchdogd+lite policy, real NativeLegacyDisplay + AppleKeyStoreState
+Device r7d (29d4ba2) passed UMD_INIT/dirs_cleaner/mount-phase-1/data-protection/tzinit and launched
+100+ iPadOS 17.7.11 daemons up to PID 107 before hitting `watchdogd[107] exited` + 518 MiB coredump
+ENOSPC on `/private/var/cores`. r8 changes:
+- Added `/private/var/db/com.apple.xpc.launchd/disabled.plist` (`com.apple.watchdogd` + 29 `lite_jobs`)
+  and 0-byte `disabled.migrated` marker to `wuji_var_seed_plists.h`; removed `cores` dir creation and
+  skipped copying `cores` in `wuji_var.c`; reduced noisy alias/OS lookup prints in `wuji_ufs.c.txt` and
+  `apfs_vnops.c` to once-only.
+- Fixed `scripts/macho_late_init.py` (`n_type` offset +4, `LC_DYSYMTAB` local/extdef swap & relocation
+  remap, full `__mod_init_func` neutralization) so zero late-init constructors leak into
+  `__DATA_CONST,__mod_init_func`.
+- Added real board probes `scripts/wuji_legacy_display_probe.cpp` and `scripts/wuji_keystore.cpp`,
+  trimmed `scripts/wuji_display_stubs.c` to Adreno/DPU weak stubs only, and updated
+  `scripts/build-gop-legacy-display.py` + `board.toml` to bundle `NativeLegacyDisplay.late.o`,
+  `original-bindings.o`, `NativeGOPPresenter.late.o`, `wuji_legacy_display_probe.o`,
+  `NativeKeyStoreEvents.late.o`, `wuji_keystore.o`, and `wuji_display_stubs.o` into
+  `libNativeLegacyDisplay.late.a`.
+- Updated `board.toml` default `kernel_args` with full `offline-mobile-graphics-*` / `offline-legacy-*`
+  (phase=4, unit-scale=2, cpu-present=1) and `aks=1 aks-sls=3` (retaining `vc-text=1`).

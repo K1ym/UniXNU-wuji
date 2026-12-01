@@ -327,7 +327,12 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 		return apfs_node_vnode(am, dn->an_parent, NULLVP, NULL, ap->a_vpp);
 	}
 
-	if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S') {
+	static int apfs_os_enter_logged = 0;
+	static int apfs_os_neg_logged = 0;
+	static int apfs_os_hex_logged = 0;
+	if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S' &&
+	    !apfs_os_enter_logged) {
+		apfs_os_enter_logged = 1;
 		wuji_fbcon_mark("apfs: OS lookup enter\n");
 	}
 	/*
@@ -353,7 +358,9 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	}
 	if (error == ENOENT) {
 		os_atomic_inc(&am->am_lookup_negative_hits, relaxed);
-		if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S') {
+		if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S' &&
+		    !apfs_os_neg_logged) {
+			apfs_os_neg_logged = 1;
 			wuji_fbcon_mark("apfs: OS negative cache\n");
 		}
 		return ENOENT;
@@ -366,7 +373,9 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 		error = apfs_lookup(&am->am_vol, dn->an_id, cnp->cn_nameptr,
 		    (size_t)cnp->cn_namelen, &id, &dt);
 	}
-	if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S') {
+	if (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == 'O' && cnp->cn_nameptr[1] == 'S' &&
+	    !apfs_os_hex_logged) {
+		apfs_os_hex_logged = 1;
 		wuji_ufs_hex("apfs OS parent", dn->an_id);
 		wuji_ufs_hex("apfs OS lk err", (uint64_t)(int64_t)error);
 		wuji_ufs_hex("apfs OS lk id", id);

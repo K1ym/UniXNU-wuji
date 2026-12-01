@@ -211,24 +211,81 @@ def code(data, info):
     sec = next(s for g in info['segments'] for s in g['sections'] if s['name'] == '__text')
     return data[sec['fileoff']:sec['fileoff'] + sec['size']]
 require(code(raw, image) == code(late.read_bytes(), macho(late.read_bytes())), 'Only owned initializer section registration changes')
-# Display-only archive for wuji M3.1: the driver object, its late-init variant and the original bindings.
-# board-hook offline stubs (scripts/wuji_display_stubs.c): the probe-implemented surface
-# complement of original-bindings.o, compiled with the same kernel target.
-stub_src = Path('/home/lev/unixnu-work/UniXNU-wuji/scripts/wuji_display_stubs.c')
-if not stub_src.exists():
-    stub_src = Path(__file__).resolve().parents[2] / 'UniXNU-wuji/scripts/wuji_display_stubs.c'
+# Build and bundle real NativeLegacyDisplay + NativeGOPPresenter + AppleKeyStoreState probes for wuji r8.
+def compile_kernel_cpp(src, dst):
+    recipe_path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    record = json.loads(recipe_path.read_text().strip().rstrip(','))
+    args = record['arguments']
+    cmd = []
+    i = 0
+    while i < len(args):
+        v = args[i]
+        if v == record['file']:
+            cmd.append(str(src))
+        elif v == '-o':
+            cmd.extend(['-o', str(dst)])
+            i += 1
+        elif v in ('-MF', '-MJ'):
+            i += 1
+        elif v in ('-MD', '-MP') or v.startswith(('-g', '-W')):
+            pass
+        elif v == '-Xclang' and i + 1 < len(args) and args[i + 1].startswith('-W'):
+            i += 1
+        else:
+            cmd.append(v)
+        i += 1
+    cmd += [
+        '-g0', '-O2', '-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only',
+        '-Wno-unused-parameter', '-Wno-missing-designated-field-initializers',
+        '-Wno-c99-designator', '-Wno-reorder-init-list',
+        '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
+        '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+        '-I', str(ROOT / 'drivers/GopFramebuffer'),
+    ]
+    res = subprocess.run(cmd, cwd=record['directory'], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f'compile failed for {src}:\n{res.stdout}\n{res.stderr}')
+
+# 1. NativeGOPPresenter (late-inited)
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
+gop_obj = ROOT / 'build/native-gop-presenter/NativeGOPPresenter.o'
+gop_late = ROOT / 'build/native-gop-presenter/NativeGOPPresenter.late.o'
+late_init_object(gop_obj, gop_late, '__GLOBAL__sub_I_NativeGOPPresenter.cpp')
+
+# 2. AppleKeyStoreState / NativeKeyStoreEvents (late-inited)
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'AppleKeyStoreState'], text=True), end='')
+aks_obj = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
+aks_late = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.late.o'
+late_init_object(aks_obj, aks_late, '__GLOBAL__sub_I_NativeKeyStoreEvents.cpp')
+
+# 3. Board probe C++ objects (real LegacyDisplayProbe & KeyStoreProbe)
+scripts_dir = Path(__file__).resolve().parent
+probe_src = scripts_dir / 'wuji_legacy_display_probe.cpp'
+keystore_src = scripts_dir / 'wuji_keystore.cpp'
+stub_src = scripts_dir / 'wuji_display_stubs.c'
+probe_obj = OUT / 'wuji_legacy_display_probe.o'
+keystore_obj = OUT / 'wuji_keystore.o'
 stub_obj = OUT / 'wuji_display_stubs.o'
+compile_kernel_cpp(probe_src, probe_obj)
+compile_kernel_cpp(keystore_src, keystore_obj)
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', stub_src, '-o', stub_obj,
-                '-O2', '-fno-builtin', '-w'], check=True)
+                '-g0', '-O2', '-fno-builtin', '-w'], check=True)
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'libtool', '-static', '-o', archive, late, OUT / 'original-bindings.o', stub_obj], check=True)
+subprocess.run([
+    'xcrun', 'libtool', '-static', '-o', archive,
+    late, OUT / 'original-bindings.o', gop_late, probe_obj, aks_late, keystore_obj, stub_obj,
+], check=True)
 early = OUT / 'libNativeLegacyDisplay.a'
 early.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'libtool', '-static', '-o', early, obj, OUT / 'original-bindings.o'], check=True)
+
 report = {
     'source_sha256': {
         'drivers/GopFramebuffer/NativeLegacyDisplay.cpp': sha(ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'),
+        'drivers/GopFramebuffer/NativeGOPPresenter.cpp': sha(ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp'),
+        'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp': sha(ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'),
     },
     'candidate_sha256': audit['candidate_sha256'],
     'compiled_object_sha256': sha(obj),
@@ -237,7 +294,7 @@ report = {
     'early_archive_sha256': sha(early),
     'vtable_slots': 358,
     'abstract_slots': pure,
-    'scope': 'display only: sheng probe objects (touch/wifi/adsp/audio/backlight/battery/buttons) intentionally excluded for wuji M3.1',
+    'scope': 'wuji r8: NativeLegacyDisplay + NativeGOPPresenter + AppleKeyStoreState with real board probes',
 }
 (OUT / 'build-report.json').write_text(json.dumps(report, indent=1) + '\n')
-print('wuji legacy display archive:', archive, '+', early)
+print('wuji r8 legacy display + keystore archive:', archive)

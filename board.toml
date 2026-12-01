@@ -32,6 +32,7 @@ archives = [
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
+  "build-gop-legacy-display.py",
 ]
 
 [device_tree]
@@ -78,7 +79,7 @@ loader = "firmware"
 title = "UniXNU"
 timeout = 3
 tools = true
-kernel_args = ["-v", "vc-text=1", "debug=0x14e", "rd=wujiufs0", "wuji_ufs_dma=1", "no-lc=1", "-apfs_shared_datavolume"]
+kernel_args = ["-v", "vc-text=1", "debug=0x14e", "rd=wujiufs0", "wuji_ufs_dma=1", "no-lc=1", "-apfs_shared_datavolume", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "aks=1", "aks-sls=3"]
 
 [package]
 unixnu = "../UniXNU"

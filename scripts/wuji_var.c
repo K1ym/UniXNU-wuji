@@ -255,10 +255,12 @@ wuji_var_write_file(struct wuji_var_scratch *sc, const char *path, const uint8_t
 	if (error) {
 		return error;
 	}
-	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)bytes, (int)length, 0,
-	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &remaining, vfs_context_proc(ctx));
-	if (!error && remaining != 0) {
-		error = EIO;
+	if (length > 0) {
+		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)bytes, (int)length, 0,
+		    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &remaining, vfs_context_proc(ctx));
+		if (!error && remaining != 0) {
+			error = EIO;
+		}
 	}
 	(void)vnode_close(vp, FWRITE, ctx);
 	return error;
@@ -430,7 +432,8 @@ wuji_var_copy_tree(struct wuji_var_scratch *sc, vnode_t lower_root,
 				sc->name_buf[namelen] = '\0';
 				off += reclen;
 				if (!strcmp(sc->name_buf, ".") || !strcmp(sc->name_buf, "..") ||
-				    !strcmp(sc->name_buf, "staged_system_apps")) {
+				    !strcmp(sc->name_buf, "staged_system_apps") ||
+				    (cur->depth == 0 && !strcmp(sc->name_buf, "cores"))) {
 					continue;
 				}
 
@@ -614,7 +617,7 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 
 	static const struct { const char *path; int mode; } dirs[] = {
 		{ "keybags", 0755 }, { "mobile/tmp", 0755 }, { "tmp", 01777 }, { "run", 0755 },
-		{ "log/com.apple.xpc.launchd", 0755 }, { "db/timezone", 0755 }, { "cores", 0755 },
+		{ "log/com.apple.xpc.launchd", 0755 }, { "db/timezone", 0755 },
 		{ "dirs_cleaner", 0755 }, { "containers/Bundle", 0755 }, { "containers/Data/System", 0755 },
 		{ "containers/Shared/SystemGroup", 0755 }, { "containers/Temp", 0755 },
 		{ "mobile/Library/Preferences", 0755 }, { "root/Library/Preferences", 0755 },
@@ -636,7 +639,7 @@ wuji_var_prepare(proc_t p, user_addr_t scratch)
 			goto out;
 		}
 	}
-	printf("wuji: /private/var seed done\n");
+	printf("wuji: /private/var seed done (watchdogd+lite disabled, no cores)\n");
 
 	/* Also mount a small writable tmpfs on /private/tmp if it exists on a read-only
 	 * mount (iOS /tmp -> private/tmp lives outside /private/var). Non-fatal if absent. */
