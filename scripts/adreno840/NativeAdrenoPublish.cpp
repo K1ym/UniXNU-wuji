@@ -1421,6 +1421,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;
     __atomic_store_n(&g.published,true,__ATOMIC_RELEASE);
     service->setName("NativeAdrenoGpu");
+    service->setProperty("NativeSandboxGrantProcess",NativeAdrenoSandboxGrantList);
+    if(NativeAdrenoSandboxGrantAll)service->setProperty("NativeSandboxGrantAll",kOSBooleanTrue);
     service->setProperty("NativeAdrenoCoherentImports",(unsigned long long)native_adreno_coherent_imports(),32);
     service->setProperty(NativeAdrenoImportCleanKey,1ULL,32);
     service->registerService();

@@ -15,6 +15,13 @@
 
 #include <kern/thread.h>
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoPublish.h"
+extern "C" {
+struct NativeAdrenoOpenRecord {char name[20]; uint32_t type, macf, res, attach, foreign;};
+extern struct NativeAdrenoOpenRecord native_adreno_open_log[8];
+extern volatile uint32_t native_adreno_open_log_count;
+extern struct NativeAdrenoClientRecord native_adreno_client_log[64];
+}
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
@@ -207,7 +214,7 @@ void initBoardOnce()
     Adreno830ParseKnobs(&gBoard, bootArgGetter, nullptr);
     gBoard.knobs.profile = gProfileOverride;
     gBoard.knobs.trace   = 1u; /* Capture compact stage+register+SMC trace into COM4 ring */
-    gBoard.knobs.status  = 2u;
+    gBoard.knobs.status  = 3u;
     gBoardInit = true;
 }
 
@@ -333,6 +340,38 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
             r = snprintf(out + n, max_len - n, "  | %s\r\n", st.rows[i]);
             if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
         }
+    }
+    /* Include live Metal plugin report rows + client/open telemetry */
+    char mrows[3][68] = {};
+    if (native_adreno_report_rows(mrows) > 0u) {
+        for (unsigned i = 0; i < 3u && n + 80u < max_len; ++i) {
+            if (mrows[i][0]) {
+                r = snprintf(out + n, max_len - n, "  M%u: %s\r\n", i, mrows[i]);
+                if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+            }
+        }
+    }
+    const uint32_t ocnt = native_adreno_open_log_count;
+    if (ocnt > 0u && n + 80u < max_len) {
+        const uint32_t show = ocnt < 8u ? ocnt : 8u;
+        const uint32_t start = ocnt - show;
+        for (uint32_t k = 0; k < show && n + 80u < max_len; ++k) {
+            const NativeAdrenoOpenRecord &rec = native_adreno_open_log[(start + k) & 7u];
+            r = snprintf(out + n, max_len - n,
+                "  OPEN[%u] %s t=0x%x macf=%u res=0x%x att=%u fgn=%u\r\n",
+                (unsigned)(start + k), rec.name, (unsigned)rec.type,
+                (unsigned)rec.macf, (unsigned)rec.res, (unsigned)rec.attach, (unsigned)rec.foreign);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+    }
+    for (unsigned i = 0; i < 64u && n + 80u < max_len; ++i) {
+        const NativeAdrenoClientRecord &c = native_adreno_client_log[i];
+        if (!c.name[0]) continue;
+        r = snprintf(out + n, max_len - n,
+            "  CL %s o=%u ref=%u cl=%u sl=%u pk=%uM lref=0x%x h=%u\r\n",
+            c.name, (unsigned)c.opens, (unsigned)c.refused, (unsigned)c.closes,
+            (unsigned)c.slot, (unsigned)c.peak_mib, (unsigned)c.last_refusal, (unsigned)c.hangs);
+        if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
     }
     return n;
 }
