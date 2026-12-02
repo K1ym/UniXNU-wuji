@@ -66,6 +66,9 @@ volatile uint64_t native_adreno_submit_outer[6];
  * no window), [2] global losses, [3] recoveries begun, [4] recoveries ended well, [5] the last unattributed FAR (low 32 bits),
  * [6] the last attributed slot, [7] the A830Reason of the loss. */
 volatile uint32_t native_adreno_fault_stats[8];
+struct NativeAdrenoProbRecord { char name[20]; uint32_t part; char text[89]; };
+struct NativeAdrenoProbRecord native_adreno_prob_log[16];
+volatile uint32_t native_adreno_prob_log_count;
 }
 
 /* The display hand-off (boot-arg sheng-fb-gpu=1, PD NativeGOPPresenter) reaches the plugin through this already admitted connection:
@@ -941,6 +944,24 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         Adreno830StatusFrontend frontend;
         memcpy(&frontend,input,sizeof frontend);
         adreno830_status_frontend(&frontend);
+        return kIOReturnSuccess;
+    }
+    if(method==0x7102u) {
+        if(input && input_size>=120u) {
+            uint32_t ev=0;
+            memcpy(&ev,static_cast<const uint8_t *>(input)+16u,sizeof(ev));
+            if(ev==65u) {
+                uint64_t part=0;
+                memcpy(&part,static_cast<const uint8_t *>(input)+24u,sizeof(part));
+                uint32_t idx=__atomic_fetch_add(&native_adreno_prob_log_count,1u,__ATOMIC_RELAXED)&15u;
+                NativeAdrenoProbRecord &pr=native_adreno_prob_log[idx];
+                proc_selfname(pr.name,sizeof(pr.name));
+                pr.part=uint32_t(part);
+                memcpy(pr.text,static_cast<const uint8_t *>(input)+32u,88u);
+                pr.text[88]=0;
+                IOLog("wuji-gpu-prob %s[%u]: %s\n",pr.name,(unsigned)pr.part,pr.text);
+            }
+        }
         return kIOReturnSuccess;
     }
     if(handoffOnly_)return kIOReturnUnsupported;   /* a hand-off connection mounts no GPU core */

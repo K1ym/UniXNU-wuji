@@ -33,6 +33,9 @@ extern volatile uint32_t native_adreno_view_diag[6];
 extern volatile uint32_t native_adreno_ngp_stats[5];
 struct NativeAdrenoClientTextView { char name[20]; char text[64]; };
 extern struct NativeAdrenoClientTextView native_adreno_client_text[32];
+struct NativeAdrenoProbRecordView { char name[20]; uint32_t part; char text[89]; };
+extern struct NativeAdrenoProbRecordView native_adreno_prob_log[16];
+extern volatile uint32_t native_adreno_prob_log_count;
 extern struct NativeAdrenoOpenRecord native_adreno_open_log[8];
 extern volatile uint32_t native_adreno_open_log_count;
 extern struct NativeAdrenoClientRecord native_adreno_client_log[64];
@@ -408,6 +411,17 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
             const auto &ct = native_adreno_client_text[i];
             if (!ct.name[0] || !ct.text[0]) continue;
             r = snprintf(out + n, max_len - n, "  CTXT %s: %.63s\r\n", ct.name, ct.text);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+    }
+    const uint32_t pcnt = native_adreno_prob_log_count;
+    if (pcnt > 0u && n + 120u < max_len) {
+        const uint32_t pshow = pcnt < 12u ? pcnt : 12u;
+        const uint32_t pstart = pcnt - pshow;
+        for (uint32_t k = 0; k < pshow && n + 120u < max_len; ++k) {
+            const auto &pr = native_adreno_prob_log[(pstart + k) & 15u];
+            r = snprintf(out + n, max_len - n, "  PROB[%u] %s[%u]: %.88s\r\n",
+                (unsigned)(pstart + k), pr.name, (unsigned)pr.part, pr.text);
             if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
         }
     }
