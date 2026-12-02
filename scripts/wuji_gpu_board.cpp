@@ -214,7 +214,10 @@ void initBoardOnce()
     Adreno830ParseKnobs(&gBoard, bootArgGetter, nullptr);
     gBoard.knobs.profile = gProfileOverride;
     gBoard.knobs.trace   = 1u; /* Capture compact stage+register+SMC trace into COM4 ring */
-    gBoard.knobs.status  = 3u;
+    gBoard.knobs.status   = 3u;
+    gBoard.knobs.cohtest  = 1u;
+    gBoard.knobs.coherent = 2u;
+    gBoard.flags         |= (1u << Adreno830KnobCoherent);
     gBoardInit = true;
 }
 

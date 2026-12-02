@@ -282,7 +282,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     if(!open_)return kIOReturnNotReady;
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
-    params->flags=NativeAdrenoParamsHostImport;params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+    params->flags=NativeAdrenoParamsHostImport|(NativeAdrenoVm::coherence()>=NativeAdrenoCoherenceCached?NativeAdrenoParamsOwnedCoherent:0u);params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
@@ -353,7 +353,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     /* User BOs are write-combined for the CPU, as the GPU maps them non-cacheable: no per-submission cache maintenance
      * (ARCHITECTURE 4.14.1). Turnip maps every BO asking kIOMapWriteCombineCache (kIOMapDefaultCache only with CachedCoherent).
      * The object's own pages (a write-combined pool's BO only takes the flag): no Memory lock either. */
-    if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
+    if(!status && native_adreno_wc_enabled && NativeAdrenoVm::coherence()<NativeAdrenoCoherenceCached)status=entry->memory.makeWriteCombined();
     if(status) {
         /* A pooled object gives its pages back to the pool under the Memory lock; one from outside it needs none. */
         NativeAdrenoSubmitGuard memory(entry->memory.pooled()?submit_:nullptr,NativeAdrenoSubmitLockMemory);
