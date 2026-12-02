@@ -13,6 +13,7 @@
 #include <kern/thread_call.h>
 #include <mach/kmod.h>
 #include "wuji_goodix_proto.h"
+#include "wuji_usb_cdc_proto.h"
 extern "C" {
 #include "GeniSpi.h"
 }
@@ -1447,7 +1448,7 @@ wuji_input_dump_summary(void)
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
-	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u\n",
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
@@ -1464,7 +1465,10 @@ wuji_input_dump_summary(void)
 	    (int)gIn.thp.max_peak_diff,
 	    (int)(gIn.thp.last_press_peak ? gIn.thp.last_press_peak : WUJI_THP_PRESS_PEAK),
 	    (int)(gIn.thp.last_release_peak ? gIn.thp.last_release_peak : WUJI_THP_RELEASE_PEAK),
-	    (unsigned)__atomic_load_n(&gIn.irqEdgeCount, __ATOMIC_RELAXED));
+	    (unsigned)__atomic_load_n(&gIn.irqEdgeCount, __ATOMIC_RELAXED),
+	    (int)gIn.thp.last_cm_offset,
+	    (unsigned)gIn.thp.rebal_count,
+	    (unsigned)gIn.thp.palm_drops);
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
@@ -1713,6 +1717,136 @@ wuji_input_schedule_probe(void)
 		clock_interval_to_deadline(delay_ms, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gProbeCall, dl);
 	}
+}
+
+/* --- r41 Live COM4 Touch Tuning, Matrix Top-5 Diagnostic, and PMK8850 SDAM2 Reboot Helper --- */
+void
+wuji_input_set_thresholds(int16_t press_peak, int16_t release_peak,
+                          int16_t *eff_press_out, int16_t *eff_rel_out)
+{
+	wuji_thp_tracker_set_thresholds(&gIn.thp, press_peak, release_peak);
+	if (eff_press_out) *eff_press_out = gIn.thp.press_peak_cfg ? gIn.thp.press_peak_cfg : (int16_t)WUJI_THP_PRESS_PEAK;
+	if (eff_rel_out)   *eff_rel_out   = gIn.thp.release_peak_cfg ? gIn.thp.release_peak_cfg : (int16_t)WUJI_THP_RELEASE_PEAK;
+}
+
+void
+wuji_input_set_axes(bool swap_xy, bool inv_x, bool inv_y)
+{
+	gIn.swapXy  = swap_xy;
+	gIn.invertX = inv_x;
+	gIn.invertY = inv_y;
+}
+
+void
+wuji_input_trigger_recal(void)
+{
+	wuji_thp_tracker_recal(&gIn.thp, true);
+}
+
+size_t
+wuji_input_format_matrix_diag(char *buf, size_t cap)
+{
+	if (!buf || cap == 0U) return 0U;
+	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
+	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
+	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
+	int n = snprintf(buf, cap,
+	    "\r\nwuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u axes=%u/%u/%u\r\n",
+	    cal_bus,
+	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
+	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
+	    (int)gIn.thp.last_base_avg, (int)gIn.thp.last_min, (int)gIn.thp.last_max,
+	    (int)gIn.thp.last_idle_maxd,
+	    (unsigned)gIn.thp.last_touch_x, (unsigned)gIn.thp.last_touch_y,
+	    (unsigned)__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gIn.thpDupDrops, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED),
+	    (unsigned)gIn.failMeta.fail_reason,
+	    (unsigned)gIn.failMeta.head_seq, (unsigned)gIn.failMeta.tail_seq,
+	    (unsigned)__atomic_load_n(&gIn.lastReadUs, __ATOMIC_RELAXED),
+	    (int)gIn.thp.max_peak_diff,
+	    (int)(gIn.thp.last_press_peak ? gIn.thp.last_press_peak : WUJI_THP_PRESS_PEAK),
+	    (int)(gIn.thp.last_release_peak ? gIn.thp.last_release_peak : WUJI_THP_RELEASE_PEAK),
+	    (unsigned)__atomic_load_n(&gIn.irqEdgeCount, __ATOMIC_RELAXED),
+	    (int)gIn.thp.last_cm_offset,
+	    (unsigned)gIn.thp.rebal_count,
+	    (unsigned)gIn.thp.palm_drops,
+	    gIn.swapXy ? 1U : 0U, gIn.invertX ? 1U : 0U, gIn.invertY ? 1U : 0U);
+	size_t used = (n > 0 && (size_t)n < cap) ? (size_t)n : (cap - 1U);
+	uint8_t tc = gIn.thp.top5_cnt > 5U ? 5U : gIn.thp.top5_cnt;
+	int m = snprintf(buf + used, cap - used, "[wuji-mat] top5:");
+	if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+	for (uint8_t i = 0; i < tc; i++) {
+		const struct wuji_thp_top_cell *c = &gIn.thp.top5[i];
+		m = snprintf(buf + used, cap - used, " (%u,%u raw=%d ref=%d net=%d)",
+		    (unsigned)c->c /* tx */, (unsigned)c->r /* rx */, (int)c->raw, (int)c->ref, (int)c->net);
+		if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+	}
+	m = snprintf(buf + used, cap - used, "\r\n[wuji-mat] active=%u:", (unsigned)gIn.lastSentFrame.count);
+	if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+	for (uint8_t i = 0; i < gIn.lastSentFrame.count && i < WUJI_TOUCH_MAX_CONTACTS; i++) {
+		const struct wuji_touch_point *pt = &gIn.lastSentFrame.pts[i];
+		m = snprintf(buf + used, cap - used, " id%u=(%u,%u,w=%u)",
+		    (unsigned)pt->id, (unsigned)pt->x, (unsigned)pt->y, (unsigned)pt->w);
+		if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+	}
+	m = snprintf(buf + used, cap - used, "\r\n");
+	if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+	return used;
+}
+
+/* Verified from TB324ZC dtbo_a_03..07 & qcom-reboot-reason.ko:
+ * PMK8850@0 (SID=0), sdam@7100 (PID=0x71), restart@48 (REG=0x48, bits=<1,7>):
+ * "bootloader" = 0x02 -> bits[7:1] = (0x02 << 1) = 0x04, preserving bit 0 via RMW!
+ * Mandatory readback verify: returns true ONLY if write succeeded AND obsrvr readback == new_val! */
+bool
+wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out,
+                                  int32_t *apid_out, uint8_t *own_out)
+{
+	if (old_out)  *old_out  = 0xFFU;
+	if (new_out)  *new_out  = 0xFFU;
+	if (rb_out)   *rb_out   = 0xFFU;
+	if (apid_out) *apid_out = -1;
+	if (own_out)  *own_out  = 0xFFU;
+
+	uint8_t own = 0xFFU;
+	int32_t apid = spmi_find_apid(WUJI_PMK8850_SID, WUJI_PMK8850_SDAM2_PID, &own);
+	if (apid_out) *apid_out = apid;
+	if (own_out)  *own_out  = own;
+	if (apid < 0 || own != kSpmiAppsEe) {
+		return false;
+	}
+	uint32_t obs_off = 0U, chnl_off = 0U;
+	if (!wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                               true /* obsrvr */, own, kSpmiObsrvrSize, &obs_off) ||
+	    !wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                               false /* chnls */, own, kSpmiChnlsSize, &chnl_off)) {
+		return false;
+	}
+	uint32_t obs_sz  = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U  : 0x1000U;
+	uint32_t chnl_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x200U : 0x1000U;
+	volatile uint8_t *ova = nullptr, *cva = nullptr;
+	IOMemoryMap *omap = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)obs_off, obs_sz, &ova);
+	IOMemoryMap *cmap = map_phys_slot_nc(kSpmiChnlsBase  + (uint64_t)chnl_off, chnl_sz, &cva);
+	bool ok = false;
+	if (omap && cmap && ova && cva) {
+		uint8_t old_v = 0U, rb_v = 0xFFU;
+		if (spmi_obs_read1(ova, WUJI_PMK8850_RESTART_REG, &old_v)) {
+			uint8_t want_v = wuji_pmk8850_reboot_rmw(old_v, WUJI_PMK8850_REASON_BOOTLOADER);
+			if (old_out) *old_out = old_v;
+			if (new_out) *new_out = want_v;
+			if (spmi_chnl_write1(cva, WUJI_PMK8850_RESTART_REG, want_v)) {
+				IODelay(100);
+				if (spmi_obs_read1(ova, WUJI_PMK8850_RESTART_REG, &rb_v)) {
+					if (rb_out) *rb_out = rb_v;
+					ok = wuji_pmk8850_reboot_verify(want_v, rb_v, WUJI_PMK8850_REASON_BOOTLOADER);
+				}
+			}
+		}
+	}
+	if (cmap) cmap->release();
+	if (omap) omap->release();
+	return ok;
 }
 
 }

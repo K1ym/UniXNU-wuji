@@ -200,14 +200,14 @@ main(void)
 	uint16_t flen = 0;
 	assert(wuji_goodix_check_thp_hdr(thdr, &flen) && flen == 2000U);
 
-	struct wuji_thp_tracker tr;
+	static struct wuji_thp_tracker tr;
 	wuji_thp_tracker_init(&tr, 16U, 10U);
 	int16_t grid[16 * 10];
 	/* First 16 warmup frames have settling AFE values (8000) -> MUST be discarded */
 	for (size_t i = 0; i < 160; i++) grid[i] = 8000;
-	for (int k = 0; k < 16; k++) assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && !tr.base_ready);
+	for (int k = 0; k < 64; k++) assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0 && !tr.base_ready);
 	/* Next 16 frames average cleanly to 4000 */
-	for (int k = 0; k < 16; k++) {
+	for (int k = 0; k < 32; k++) {
 		int16_t val = (k & 1) ? 4010 : 3990;
 		for (size_t i = 0; i < 160; i++) grid[i] = val;
 		assert(wuji_thp_tracker_process(&tr, grid, 320, &f) == 0);
@@ -376,17 +376,17 @@ main(void)
 		assert(meta.pkg_type == GT9976_THP_PKG_MUTUAL_EX);
 		wr_le16(pkt + moff + 2U, GT9976_THP_PKG_MUTUAL);
 
-		struct wuji_thp_tracker tr44;
+		static struct wuji_thp_tracker tr44;
 		wuji_thp_tracker_init(&tr44, 44U, 28U);
 		struct wuji_touch_frame f44;
 		/* 16 warmup discard + 16 baseline average = 32 frames */
-		for (int k = 0; k < 32; k++) assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
 		assert(tr44.base_ready == 1U && tr44.last_base_avg == 5000);
 
-		/* Quiet-only slow idle drift (+32 shift < 120): baseline slowly tracks upward after 4 quiet frames */
+		/* Quiet-only slow 1/32 Q5 IIR idle drift (+32 global shift): CMR cancels net to 0 while Q5 IIR tracks! */
 		for (size_t i = 0; i < 44U * 28U; i++) cells[i] = 5032;
-		for (int k = 0; k < 4; k++) assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
-		assert(tr44.baseline[0] == 5001 && tr44.last_idle_maxd == 32);
+		assert(wuji_thp_tracker_process(&tr44, mut, WUJI_THP_PRESS_PEAK, &f44) == 0);
+		assert(tr44.baseline[0] == 5001 && tr44.last_cm_offset == -32 && tr44.last_idle_maxd == 0);
 		for (size_t i = 0; i < 44U * 28U; i++) { cells[i] = 5000; tr44.baseline[i] = 5000; }
 
 		/* Whole-frame glitch (>30% cells jump >2000) -> discarded with 0 ghost touches */
@@ -513,23 +513,24 @@ main(void)
 
 		/* 14b. Real TB324ZC r38 noise floor (base=9970, idle noise +/-109) -> 0 ghosts;
 		 * light tap (peak=210, 3 adjacent cells, sum3x3=370) -> instant Down + stateful Lift-Up! */
-		struct wuji_thp_tracker tr;
+		static struct wuji_thp_tracker tr;
 		wuji_thp_tracker_init(&tr, 44U, 28U);
 		static int16_t g[44U * 28U];
 		struct wuji_touch_frame cur, prev;
 		memset(&prev, 0, sizeof(prev));
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
-		for (int k = 0; k < 32; k++) assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0);
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0);
 		/* Idle noise +/-109 everywhere -> MUST produce 0 touches */
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = (int16_t)(9970 + ((i & 1U) ? 109 : -109));
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(tr.last_idle_maxd == 109);
 
-		/* Light quick tap at (row=30, col=7): peak=210, neighbors=80,80 -> sum3x3=370 -> 1-frame Down! */
+		/* Light quick tap at (row=30, col=7): peak=210 (<260) -> frame 1 pending (blocks EMI), frame 2 Down! */
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
 		g[30U * 28U + 7U] = 9970 - 210;
 		g[30U * 28U + 6U] = 9970 - 80;
 		g[30U * 28U + 8U] = 9970 - 80;
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
 		assert(tr.max_peak_diff >= 210);
 		uint16_t tap_x = cur.pts[0].x, tap_y = cur.pts[0].y;
@@ -555,7 +556,7 @@ main(void)
 		for (uint8_t step = 0; step < 6U; step++) {
 			for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
 			uint8_t r = (uint8_t)(10U + step * 3U);
-			g[r * 28U + 14U] = 9970 - 260;
+			g[r * 28U + 14U] = 9970 - 280;
 			g[r * 28U + 13U] = 9970 - 110;
 			g[r * 28U + 15U] = 9970 - 110;
 			assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
@@ -571,6 +572,75 @@ main(void)
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 5000;
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.pts[0].id == swipe_id);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 72/72 PASS\n");
+	/* 15. r41: Common-Mode Rejection (+350 global drift = 0 ghosts), >=5-finger self-heal, 2-tier confirm, palm, top5 & stuck-slot */
+	{
+		static struct wuji_thp_tracker t41;
+		static int16_t g41[44U * 28U];
+		struct wuji_touch_frame f41;
+		wuji_thp_tracker_init(&t41, 44U, 28U);
+		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980;
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+		assert(t41.base_ready == 1U);
+
+		/* 15a. Whole-panel +350 common-mode drift (raw drops to 9630 everywhere) -> 0 ghost touches! */
+		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980 - 350;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0 && f41.count == 0U);
+		assert(t41.last_cm_offset == 350 && t41.last_idle_maxd == 0);
+		/* Clear fingertip ON TOP of the +350 drift still confirms immediately on frame 1! */
+		g41[20U * 28U + 14U] = 9980 - 350 - 320;
+		g41[20U * 28U + 13U] = 9980 - 350 - 140;
+		g41[20U * 28U + 15U] = 9980 - 350 - 140;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 1 && f41.count == 1U);
+		assert(t41.top5_cnt == 5U && t41.top5[0].r == 20U && t41.top5[0].c == 14U && t41.top5[0].net == 320);
+
+		/* Reset grid & lift */
+		for (size_t i = 0; i < 44U * 28U; i++) { g41[i] = 9980; t41.baseline[i] = 9980; t41.base_q5[i] = 9980 << 5; }
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+
+		/* 15b. Single-frame EMI light spike (peak=210, 2 cells) -> blocked by 2-tier debounce (0 ghosts!) */
+		g41[10U * 28U + 10U] = 9980 - 210;
+		g41[10U * 28U + 11U] = 9980 - 120;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+
+		/* 15c. Palm blob (7x7 = 49 cells > 36) -> filtered with palm_drops++, 0 contacts! */
+		for (int r = 15; r < 22; r++)
+			for (int c = 10; c < 17; c++)
+				g41[r * 28 + c] = 9980 - 300;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0 && f41.count == 0U);
+		assert(t41.palm_drops >= 1U);
+
+		/* 15d. >=5 simultaneous fingers for 15 frames -> anti-stuck safety valve triggers rebal++ & clears slots! */
+		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980;
+		static const uint8_t fr[6] = { 4, 4, 16, 16, 30, 30 };
+		static const uint8_t fc[6] = { 5, 20, 5, 20, 5, 20 };
+		for (int p_i = 0; p_i < 6; p_i++) {
+			g41[fr[p_i] * 28U + fc[p_i]]      = 9980 - 320;
+			g41[fr[p_i] * 28U + fc[p_i] - 1U] = 9980 - 150;
+			g41[fr[p_i] * 28U + fc[p_i] + 1U] = 9980 - 150;
+		}
+		uint32_t prev_rebal = t41.rebal_count;
+		for (int k = 0; k < 14; k++) assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 6);
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+		assert(t41.rebal_count == prev_rebal + 1U && t41.base_ready == 0U);
+		/* Cleanly re-captures baseline in 32 frames */
+		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9950;
+		for (int k = 0; k < 32; k++) assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
+		assert(t41.base_ready == 1U && t41.baseline[0] == 9950);
+
+		/* 15e. Runtime hot-tuning thresholds + stuck-slot >10s (1200 frames) auto-lift */
+		wuji_thp_tracker_set_thresholds(&t41, 150, 80);
+		g41[22U * 28U + 14U] = 9950 - 300;
+		g41[22U * 28U + 13U] = 9950 - 140;
+		g41[22U * 28U + 15U] = 9950 - 140;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 1);
+		assert(t41.last_press_peak == 150 && t41.last_release_peak == 80);
+		for (int k = 0; k < 1199; k++) assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 1);
+		/* Frame 1200 stationary -> auto-lifts & locally re-converges baseline! */
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0 && f41.count == 0U);
+		assert(t41.baseline[22U * 28U + 14U] == 9950 - 300);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 90/90 PASS\n");
 	return 0;
 }

@@ -463,3 +463,128 @@ wuji_smmu_plan_bypass_slot(uint32_t sid,
 	}
 	return plan;
 }
+
+/* --- COM4 Interactive Console Command Parser --- */
+void
+wuji_usb_cmd_parser_init(struct wuji_usb_cmd_parser *p)
+{
+	if (!p) return;
+	p->len = 0U;
+	p->overflow = 0U;
+	for (size_t i = 0; i < sizeof(p->line); i++) p->line[i] = 0;
+}
+
+static bool
+parse_next_int(const char **pp, int32_t *val_out)
+{
+	const char *s = *pp;
+	while (*s == ' ' || *s == '\t') s++;
+	if (*s < '0' || *s > '9') return false;
+	int32_t v = 0;
+	while (*s >= '0' && *s <= '9') {
+		if (v > 100000) return false;
+		v = v * 10 + (int32_t)(*s - '0');
+		s++;
+	}
+	if (*s != '\0' && *s != ' ' && *s != '\t') return false;
+	*val_out = v;
+	*pp = s;
+	return true;
+}
+
+static bool
+match_exact_str(const char *buf, uint8_t len, const char *lit, uint8_t lit_len)
+{
+	if (len != lit_len) return false;
+	for (uint8_t i = 0; i < lit_len; i++) {
+		if (buf[i] != lit[i]) return false;
+	}
+	return true;
+}
+
+bool
+wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb_cmd_result *out)
+{
+	if (!p || !out) return false;
+	out->kind = WUJI_CMD_NONE;
+	out->arg0 = out->arg1 = out->arg2 = 0;
+
+	/* Instant single-char diagnostic commands when line buffer is empty */
+	if (p->len == 0U && p->overflow == 0U) {
+		if (ch == 'h' || ch == 'H') { out->kind = WUJI_CMD_HEARTBEAT;  return true; }
+		if (ch == 't' || ch == 'T') { out->kind = WUJI_CMD_TOUCH_DUMP; return true; }
+		if (ch == 'r' || ch == 'R') { out->kind = WUJI_CMD_REGS;       return true; }
+		if (ch == 'm' || ch == 'M') { out->kind = WUJI_CMD_MATRIX;     return true; }
+		if (ch == 'c' || ch == 'C') { out->kind = WUJI_CMD_RECAL;      return true; }
+		if (ch == '?')              { out->kind = WUJI_CMD_HELP;       return true; }
+		if (ch == '\r' || ch == '\n') { return false; }
+	}
+
+	if (ch == '\r' || ch == '\n') {
+		uint8_t n = p->len;
+		uint8_t ovf = p->overflow;
+		char buf[48];
+		for (uint8_t i = 0; i < n && i < 47U; i++) buf[i] = p->line[i];
+		buf[n < 47U ? n : 47U] = '\0';
+		p->len = 0U;
+		p->overflow = 0U;
+		if (ovf || n == 0U) {
+			out->kind = ovf ? WUJI_CMD_INVALID : WUJI_CMD_NONE;
+			return ovf != 0U;
+		}
+		/* Strict 7-byte exact match for BOOTFB! (case-sensitive, zero trailing/leading junk!) */
+		if (match_exact_str(buf, n, "BOOTFB!", 7U)) {
+			out->kind = WUJI_CMD_BOOTFB;
+			return true;
+		}
+		/* e <press> <rel> */
+		if ((buf[0] == 'e' || buf[0] == 'E') && (buf[1] == ' ' || buf[1] == '\t')) {
+			const char *s = buf + 1;
+			int32_t a = 0, b = 0;
+			if (parse_next_int(&s, &a) && parse_next_int(&s, &b)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && a >= 40 && a <= 2000 && b >= 20 && b < a) {
+					out->kind = WUJI_CMD_SET_THRESH;
+					out->arg0 = a;
+					out->arg1 = b;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* a <swap> <invx> <invy> */
+		if ((buf[0] == 'a' || buf[0] == 'A') && (buf[1] == ' ' || buf[1] == '\t')) {
+			const char *s = buf + 1;
+			int32_t sw = 0, ix = 0, iy = 0;
+			if (parse_next_int(&s, &sw) && parse_next_int(&s, &ix) && parse_next_int(&s, &iy)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && (sw == 0 || sw == 1) && (ix == 0 || ix == 1) && (iy == 0 || iy == 1)) {
+					out->kind = WUJI_CMD_SET_AXES;
+					out->arg0 = sw;
+					out->arg1 = ix;
+					out->arg2 = iy;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		out->kind = WUJI_CMD_INVALID;
+		return true;
+	}
+
+	/* Handle backspace */
+	if (ch == 0x08 || ch == 0x7F) {
+		if (p->len > 0U) p->len--;
+		return false;
+	}
+	if ((uint8_t)ch >= 0x20U && (uint8_t)ch < 0x7FU) {
+		if (p->len < 47U) {
+			p->line[p->len++] = ch;
+		} else {
+			p->overflow = 1U;
+		}
+	}
+	return false;
+}

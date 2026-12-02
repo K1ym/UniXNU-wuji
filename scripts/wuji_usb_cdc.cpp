@@ -23,6 +23,11 @@ extern "C" struct wuji_xnu_msgbuf *msgbufp;
 extern "C" unsigned int processor_avail_count;
 extern "C" void wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_events);
 extern "C" void wuji_input_dump_summary(void);
+extern "C" void wuji_input_set_thresholds(int16_t press_peak, int16_t release_peak, int16_t *eff_press_out, int16_t *eff_rel_out);
+extern "C" void wuji_input_set_axes(bool swap_xy, bool inv_x, bool inv_y);
+extern "C" void wuji_input_trigger_recal(void);
+extern "C" size_t wuji_input_format_matrix_diag(char *buf, size_t cap);
+extern "C" bool wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -146,6 +151,7 @@ struct WujiUsbCdcDriver {
 
 	int               msgCursor;
 	bool              msgSynced;
+	struct wuji_usb_cmd_parser cmdParser;
 	struct wuji_log_ring ring;
 	thread_call_t     pollCall;
 };
@@ -568,11 +574,65 @@ dwc3_apply_configuration(bool enable)
 	dwc3_arm_bulk_out();
 }
 
+static void dwc3_handle_dev_event(uint32_t ev);
+static void dwc3_handle_ep_event(uint32_t ev);
+
+static void
+usb_flush_before_reset(uint32_t wait_ms)
+{
+	dwc3_try_kick_bulk_in();
+	for (uint32_t ms = 0; ms < wait_ms; ms++) {
+		uint32_t cnt = mmio_rd32(gUsb.dwc, kDwc3GevntCount0) & 0xFFFCU;
+		if (cnt > 0U) {
+			if (cnt > kEvtBufSize) cnt = kEvtBufSize;
+			dma_inval(gUsb.dmaVirt + kEvtBufOff, kEvtBufSize);
+			uint32_t nwords = cnt / 4U;
+			for (uint32_t i = 0; i < nwords; i++) {
+				uint32_t ev = *reinterpret_cast<const uint32_t *>(gUsb.dmaVirt + kEvtBufOff + gUsb.evtOff);
+				gUsb.evtOff = (gUsb.evtOff + 4U) & (kEvtBufSize - 1U);
+				if ((ev & 1U) == 0U) {
+					uint8_t phys_ep  = (uint8_t)((ev >> 1) & 0x1FU);
+					uint8_t evt_type = (uint8_t)((ev >> 6) & 0xFU);
+					if (phys_ep == WUJI_USB_EP_BLK_IN_PHYS && evt_type == 1U) {
+						gUsb.bulkInBusy = false;
+						gUsb.bulkInRsc = 0U;
+						dwc3_try_kick_bulk_in();
+					}
+				}
+			}
+			mmio_wr32(gUsb.dwc, kDwc3GevntCount0, cnt);
+		}
+		IODelay(1000);
+	}
+}
+
+static void __attribute__((noreturn))
+psci_system_reset(void)
+{
+	/* canoe_v2.dts: psci { compatible = "arm,psci-1.0"; method = "smc"; } -> SYSTEM_RESET = 0x84000009 */
+	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
+	register uint64_t x1 __asm__("x1") = 0ULL;
+	register uint64_t x2 __asm__("x2") = 0ULL;
+	register uint64_t x3 __asm__("x3") = 0ULL;
+	__asm__ volatile("smc #0"
+	                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+	                 :
+	                 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+	                   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+}
+
 static void
 usb_handle_console_cmd(char ch)
 {
-	char line[256];
-	if (ch == 'h' || ch == 'H') {
+	struct wuji_usb_cmd_result cmd;
+	if (!wuji_usb_cmd_parser_feed(&gUsb.cmdParser, ch, &cmd)) return;
+
+	char line[512];
+	switch (cmd.kind) {
+	case WUJI_CMD_HEARTBEAT: {
 		uint32_t tf = 0, ta = 0, be = 0;
 		wuji_input_get_stats(&tf, &ta, &be);
 		snprintf(line, sizeof(line),
@@ -585,11 +645,13 @@ usb_handle_console_cmd(char ch)
 		    (unsigned)__atomic_load_n(&gUsb.rxBytes, __ATOMIC_RELAXED),
 		    (unsigned)__atomic_load_n(&gUsb.cmdErrs, __ATOMIC_RELAXED));
 		usb_ring_puts(line);
-	} else if (ch == 't' || ch == 'T') {
-		/* Triggers wuji: in-summary / in-spi / tch-cal -> printf -> msgbufp -> USB ring! */
+		break;
+	}
+	case WUJI_CMD_TOUCH_DUMP:
 		wuji_input_dump_summary();
 		sync_xnu_msgbuf_to_ring();
-	} else if (ch == 'r' || ch == 'R') {
+		break;
+	case WUJI_CMD_REGS: {
 		uint32_t dsts = mmio_rd32(gUsb.dwc, kDwc3Dsts);
 		uint32_t dcfg = mmio_rd32(gUsb.dwc, kDwc3Dcfg);
 		uint32_t dctl = mmio_rd32(gUsb.dwc, kDwc3Dctl);
@@ -599,8 +661,57 @@ usb_handle_console_cmd(char ch)
 		    "\r\n[wuji-usb] regs id=0x%08x dsts=0x%08x dcfg=0x%08x dctl=0x%08x qgen=0x%08x qhs=0x%08x gdsc=0x%08x pipe=0x%x\r\n",
 		    gUsb.gsnpsid, dsts, dcfg, dctl, gcfg, hspc, gUsb.gdscSnap, gUsb.pipeSrcSnap);
 		usb_ring_puts(line);
-	} else if (ch == '?' || ch == '\r' || ch == '\n') {
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=heartbeat t=touch/spi r=usb-regs ?=help\r\n");
+		break;
+	}
+	case WUJI_CMD_MATRIX: {
+		size_t n = wuji_input_format_matrix_diag(line, sizeof(line));
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, line, n);
+		break;
+	}
+	case WUJI_CMD_RECAL:
+		wuji_input_trigger_recal();
+		usb_ring_puts("\r\n[wuji-usb] recal triggered (32-frame baseline re-capture)\r\n");
+		break;
+	case WUJI_CMD_SET_THRESH: {
+		int16_t ep = 0, er = 0;
+		wuji_input_set_thresholds((int16_t)cmd.arg0, (int16_t)cmd.arg1, &ep, &er);
+		snprintf(line, sizeof(line), "\r\n[wuji-usb] thresholds updated: press=%d rel=%d\r\n", (int)ep, (int)er);
+		usb_ring_puts(line);
+		break;
+	}
+	case WUJI_CMD_SET_AXES:
+		wuji_input_set_axes(cmd.arg0 != 0, cmd.arg1 != 0, cmd.arg2 != 0);
+		snprintf(line, sizeof(line), "\r\n[wuji-usb] axes updated: swap=%d invx=%d invy=%d\r\n",
+		    (int)cmd.arg0, (int)cmd.arg1, (int)cmd.arg2);
+		usb_ring_puts(line);
+		break;
+	case WUJI_CMD_BOOTFB: {
+		uint8_t old_v = 0xFFU, new_v = 0xFFU, rb_v = 0xFFU, own = 0xFFU;
+		int32_t apid = -1;
+		bool ok = wuji_spmi_write_reboot_bootloader(&old_v, &new_v, &rb_v, &apid, &own);
+		if (!ok) {
+			snprintf(line, sizeof(line),
+			    "\r\n[wuji-usb] BOOTFB! REFUSED: sdam=0x7148 apid=%d own=%u old=0x%02x want=0x%02x rb=0x%02x (NO REBOOT!)\r\n",
+			    (int)apid, (unsigned)own, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
+			usb_ring_puts(line);
+		} else {
+			snprintf(line, sizeof(line),
+			    "\r\n[wuji-usb] rebooting to fastboot (sdam=0x7148 apid=%d old=0x%02x val=0x%02x rb=0x%02x ok)\r\n",
+			    (int)apid, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
+			usb_ring_puts(line);
+			usb_flush_before_reset(50U);
+			psci_system_reset();
+		}
+		break;
+	}
+	case WUJI_CMD_HELP:
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb t=touch/spi m=matrix+top5 c=recal r=usb-regs 'e <p> <r>'=thresh 'a <sw> <ix> <iy>'=axes 'BOOTFB!'=fastboot\r\n");
+		break;
+	case WUJI_CMD_INVALID:
+		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");
+		break;
+	default:
+		break;
 	}
 }
 
@@ -630,7 +741,7 @@ dwc3_handle_ep_event(uint32_t ev)
 				}
 				if (gUsb.cdc.dtr_rose) {
 					sync_xnu_msgbuf_to_ring();
-					usb_ring_puts("\r\n=== Wuji SM8850 XNU USB CDC-ACM Console Ready (h/t/r/?) ===\r\n");
+					usb_ring_puts("\r\n=== Wuji SM8850 XNU USB CDC-ACM Console Ready (h/t/m/c/e/a/r/BOOTFB!/?) ===\r\n");
 				}
 
 				if (res.action == WUJI_EP0_STALL) {
@@ -712,16 +823,21 @@ dwc3_handle_ep_event(uint32_t ev)
 		dma_inval(trb, sizeof(*trb));
 		uint32_t rem = trb->size & 0x00FFFFFFU;
 		uint32_t got = (rem <= gUsb.bulkOutReqLen) ? (gUsb.bulkOutReqLen - rem) : 0U;
-		if (got > 0U) {
-			gUsb.txForceEn = true; /* Any keypress enables streaming even if terminal forgot DTR */
-			dma_inval(gUsb.dmaVirt + kBulkOutBufOff, got);
+		uint8_t local_rx[64];
+		uint32_t copy_n = (got > sizeof(local_rx)) ? (uint32_t)sizeof(local_rx) : got;
+		if (copy_n > 0U) {
+			dma_inval(gUsb.dmaVirt + kBulkOutBufOff, copy_n);
+			memcpy(local_rx, gUsb.dmaVirt + kBulkOutBufOff, copy_n);
+		}
+		/* Re-arm Bulk OUT IMMEDIATELY before running commands or flushing TX -> zero Write() timeout! */
+		dwc3_arm_bulk_out();
+		if (copy_n > 0U) {
+			gUsb.txForceEn = true;
 			__atomic_fetch_add(&gUsb.rxBytes, got, __ATOMIC_RELAXED);
-			const uint8_t *rx = gUsb.dmaVirt + kBulkOutBufOff;
-			for (uint32_t i = 0; i < got; i++) {
-				usb_handle_console_cmd((char)rx[i]);
+			for (uint32_t i = 0; i < copy_n; i++) {
+				usb_handle_console_cmd((char)local_rx[i]);
 			}
 		}
-		dwc3_arm_bulk_out();
 		dwc3_try_kick_bulk_in();
 	}
 }
@@ -810,6 +926,7 @@ wuji_usb_cdc_probe(void)
 	}
 	wuji_log_ring_init(&gUsb.ring);
 	wuji_usb_cdc_state_init(&gUsb.cdc);
+	wuji_usb_cmd_parser_init(&gUsb.cmdParser);
 
 	if (!stage_u1_gcc_usb_clocks()) return;
 	if (!stage_u2_smmu_and_dma()) return;

@@ -171,6 +171,52 @@ struct wuji_smmu_plan wuji_smmu_plan_bypass_slot(uint32_t sid,
                                                  const uint32_t *cb_sctlr,
                                                  uint32_t bank_count);
 
+/* --- COM4 Interactive Console Command Parser (single-char + line-buffered + strict BOOTFB!) --- */
+enum wuji_usb_cmd_kind {
+	WUJI_CMD_NONE        = 0,
+	WUJI_CMD_HEARTBEAT   = 1, /* h */
+	WUJI_CMD_TOUCH_DUMP  = 2, /* t */
+	WUJI_CMD_REGS        = 3, /* r */
+	WUJI_CMD_MATRIX      = 4, /* m */
+	WUJI_CMD_RECAL       = 5, /* c */
+	WUJI_CMD_HELP        = 6, /* ? */
+	WUJI_CMD_SET_THRESH  = 7, /* e <press> <rel> */
+	WUJI_CMD_SET_AXES    = 8, /* a <swap> <invx> <invy> */
+	WUJI_CMD_BOOTFB      = 9, /* strict "BOOTFB!" + CR/LF */
+	WUJI_CMD_INVALID     = 10
+};
+
+struct wuji_usb_cmd_result {
+	enum wuji_usb_cmd_kind kind;
+	int32_t                arg0;
+	int32_t                arg1;
+	int32_t                arg2;
+};
+
+struct wuji_usb_cmd_parser {
+	char    line[48];
+	uint8_t len;
+	uint8_t overflow;
+};
+
+void wuji_usb_cmd_parser_init(struct wuji_usb_cmd_parser *p);
+bool wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb_cmd_result *out);
+
+/* --- Verified SM8850 PMK8850 SDAM2 Reboot-to-Bootloader Helpers (dtbo_a_03..07 + qcom-reboot-reason.ko) ---
+ * PMK8850@0 (SID=0), sdam@7100 (PID=0x71), restart@48 (REG=0x48, bits=<1,7>):
+ * reason "bootloader" = 0x02 -> shifted into bits[7:1] = (0x02 << 1) = 0x04, preserving bit 0! */
+#define WUJI_PMK8850_SID               0U
+#define WUJI_PMK8850_SDAM2_PID         0x71U
+#define WUJI_PMK8850_RESTART_REG       0x48U
+#define WUJI_PMK8850_REASON_BOOTLOADER 0x02U
+
+static inline uint8_t wuji_pmk8850_reboot_rmw(uint8_t old_val, uint8_t reason) {
+	return (uint8_t)((old_val & 0x01U) | ((uint8_t)(reason & 0x7FU) << 1));
+}
+static inline bool wuji_pmk8850_reboot_verify(uint8_t expected, uint8_t readback, uint8_t want_reason) {
+	return (readback == expected) && (((readback >> 1) & 0x7FU) == (want_reason & 0x7FU));
+}
+
 #ifdef __cplusplus
 }
 #endif

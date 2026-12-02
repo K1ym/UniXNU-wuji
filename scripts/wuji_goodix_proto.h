@@ -74,15 +74,23 @@ struct wuji_goodix_version {
 #define GT9976_THP_PKG_SELF      0x0014U
 #define WUJI_THP_MAX_DIM         48U
 
-/* r39 THP4 calibration & anti-ghost constants (tuned to TB324ZC live r38: base=9970, min=9751, idle_maxd=109) */
-#define WUJI_THP_WARMUP_SKIP     16U
-#define WUJI_THP_BASE_AVG_FRAMES 16U
-#define WUJI_THP_PRESS_PEAK      175
-#define WUJI_THP_RELEASE_PEAK    95
-#define WUJI_THP_PRESS_SUM3X3    280
-#define WUJI_THP_RELEASE_SUM3X3  140
-#define WUJI_THP_IDLE_DRIFT_MAX  120
-#define WUJI_THP_GLITCH_DELTA    2000
+/* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
+#define WUJI_THP_WARMUP_SKIP      64U
+#define WUJI_THP_BASE_AVG_FRAMES  32U
+#define WUJI_THP_PRESS_PEAK       175
+#define WUJI_THP_RELEASE_PEAK     96
+#define WUJI_THP_INSTANT_PEAK     260  /* >=260 & >=3 cells -> 1-frame instant; 175..259 & >=2 cells -> 2-frame (~16 ms) */
+#define WUJI_THP_PRESS_SUM3X3     280
+#define WUJI_THP_RELEASE_SUM3X3   140
+#define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 100 when computing trimmed common-mode background mean */
+#define WUJI_THP_REBAL_CM_LIMIT   150  /* persistent |cm_offset| > 150 triggers baseline recalibration */
+#define WUJI_THP_REBAL_JUMP_CELL  120  /* >25% of cells with |net| > 120 triggers immediate recalibration */
+#define WUJI_THP_REBAL_FINGERS    5U   /* >=5 simultaneous contacts for >=15 frames triggers recalibration */
+#define WUJI_THP_REBAL_STREAK     15U
+#define WUJI_THP_PALM_MAX_CELLS   36U  /* connected component >36 cells filtered as palm */
+#define WUJI_THP_STUCK_FRAMES     1200U /* >10s stationary <15px auto-lifts & locally re-converges */
+#define WUJI_THP_IDLE_DRIFT_MAX   120
+#define WUJI_THP_GLITCH_DELTA     2000
 
 struct wuji_goodix_ic_info {
 	uint16_t length;
@@ -123,7 +131,18 @@ struct wuji_thp_slot {
 	uint16_t c_q;      /* Q8 col coordinate */
 	uint16_t smooth_x; /* smoothed display X (0..WUJI_DISP_WIDTH) */
 	uint16_t smooth_y; /* smoothed display Y (0..WUJI_DISP_HEIGHT) */
-	uint16_t weight;   /* peak diff */
+	uint16_t anchor_x; /* stuck-slot stationary anchor X */
+	uint16_t anchor_y; /* stuck-slot stationary anchor Y */
+	uint16_t still_frames;
+	uint16_t weight;   /* peak net diff */
+};
+
+struct wuji_thp_top_cell {
+	uint8_t  r;
+	uint8_t  c;
+	int16_t  raw;
+	int16_t  ref;
+	int32_t  net;
 };
 
 struct wuji_thp_tracker {
@@ -133,14 +152,20 @@ struct wuji_thp_tracker {
 	uint8_t  warmup_skipped;
 	uint8_t  base_frames;
 	uint8_t  quiet_frames;
+	uint8_t  multi_finger_streak;
+	uint8_t  cm_bad_streak;
+	int16_t  press_peak_cfg;   /* runtime-tunable via COM4 `e <press> <rel>` (0 = use arg/default) */
+	int16_t  release_peak_cfg; /* runtime-tunable via COM4 `e <press> <rel>` (0 = auto 55%) */
 	int16_t  baseline[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	int32_t  base_q5[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];   /* Q5 fixed-point baseline for zero-drift 1/32 IIR */
 	int32_t  base_accum[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 	struct wuji_thp_slot slots[WUJI_TOUCH_MAX_CONTACTS];
 	struct wuji_touch_frame prev;
-	/* Calibration & runtime telemetry (read by wuji: tch-cal:) */
+	/* Calibration & runtime telemetry (read by wuji: tch-cal: & COM4 `m`) */
 	int16_t  last_base_avg;
 	int16_t  last_min;
 	int16_t  last_max;
+	int32_t  last_cm_offset;
 	int32_t  last_idle_maxd;
 	int32_t  max_peak_diff;
 	int16_t  last_press_peak;
@@ -149,6 +174,15 @@ struct wuji_thp_tracker {
 	uint16_t last_touch_y;
 	uint32_t valid_frames;
 	uint32_t glitch_drops;
+	uint32_t rebal_count;
+	uint32_t palm_drops;
+	struct wuji_thp_top_cell top5[5];
+	uint8_t  top5_cnt;
+	/* Reusable scratch arrays (avoid allocating >10 KB on 16 KiB XNU thread_call stack) */
+	int32_t  net_scratch[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	int32_t  med_scratch[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	uint8_t  palm_vis[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	uint16_t bfs_q[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 };
 
 struct wuji_btn_debouncer {
@@ -187,6 +221,8 @@ const int16_t *wuji_goodix_extract_thp_mutual_ex(const uint8_t *frame_buf, size_
 const int16_t *wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
                                               uint8_t rows, uint8_t cols);
 void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);
+void     wuji_thp_tracker_recal(struct wuji_thp_tracker *t, bool skip_warmup);
+void     wuji_thp_tracker_set_thresholds(struct wuji_thp_tracker *t, int16_t press_peak, int16_t release_peak);
 int      wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
                                   int16_t thresh, struct wuji_touch_frame *out);
 

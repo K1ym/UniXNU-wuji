@@ -715,3 +715,18 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - Tracks & skips duplicate `head_seq` (`dup=%u`), enforces 100% idle silence after lift-up, and caps sustained Move HID reports to `<= 120 Hz` (`>= 8 ms`, keeping instant Down/Up transitions) so `backboardd` never floods.
 - **Verification**: 10/10 host ASan+UBSan suites PASS (`test_wuji_usb_cdc` descriptors/EP0/CDC/64K ring/SMMU `SID=0x40`/TRB PASS, `test_wuji_goodix_hid` 72/72 PASS, all UFS/SMP/crypto/root/rename/GeniSpi PASS).
 - **Artifacts**: `kernel.macho` `1f91245e68695c3f091a64c48c7ca18298decf18c49c9a4d84af1061e0c2e115`, `payload.img` `906214d398df3069fbae5ffaa670527ec6381c23ab5a1f1f7bef11caa6ead8d0`.
+
+### r41 (Phase 2 Touch Finish: CMR + Anti-Stuck Recal + 2-Tier Confirm + COM4 Live Tuning & BOOTFB!)
+- **P0 Touch Ghost Elimination (`wuji_goodix_proto.h/.c`, zero SPI/DMA changes)**:
+  - Per-frame Common-Mode Rejection (`cm_offset`: trimmed background mean for `|diff| <= 120`, exact even-n median fallback; peak detection on `net[i] = diff[i] - cm_offset`).
+  - Extended warmup (`64+32` frames = ~0.85s, 0 HID reports during warmup), Q5 fixed-point `1/32` IIR idle baseline tracking (zero truncation drift), connected-component palm filter (`>36` cells -> `palm++`), stuck-slot auto-lift (`>10s` stationary `<15px`), and 3 anti-stuck recalibration safety valves (`>25%` jump `>120`, `|cm_offset| > 150` x15, `>=5` fingers x15 -> `rebal++`).
+  - Two-tier confirmation (`press_peak=175, release_peak=96`): clear fingertip (`>=260 & >=3 cells`) confirms on frame 1; light touch (`175..259 & >=2 cells`) requires 2 consecutive frames (~16ms, blocking 1-frame EMI spikes).
+- **P1 COM4 Enhancements (`wuji_usb_cdc.cpp`, `wuji_usb_cdc_proto.h/.c`, `wuji_input_hw.cpp`)**:
+  - Bulk OUT `XFERCOMPLETE` copies received bytes and re-arms Bulk OUT TRB immediately BEFORE executing commands/flushing TX (eliminates `Write()` timeouts).
+  - Live commands: `m` (`wuji: tch-cal:` with `cm/rebal/palm` + Top-5 `(tx,rx,raw,ref,net)` + active coords), `e <press> <rel>` (live thresholds), `a <swap> <invx> <invy>` (live axis remap), `c` (manual recal).
+  - Forced `wuji_var.o` rebuild so `hb t=15s` prints `wuji: usb-cdc:`.
+- **P1 `BOOTFB!` Safe Fastboot Reboot (offline-verified from `dtbo_a_03..07` & `qcom-reboot-reason.ko`)**:
+  - Exact SM8850 `PMK8850@0` (`SID=0`), `sdam@7100` (`PID=0x71`), `restart@48` (`REG=0x48`, `bits=<1,7>`): `"bootloader" = 0x02` shifted to `bits[7:1]` -> `0x04` (RMW preserving bit 0 -> `0x04/0x05`).
+  - Strict 7-byte `"BOOTFB!"` + CR/LF match; mandatory SPMI obsrvr readback verify (`rb == want && ((rb>>1)&0x7f) == 0x02`) — refuses reboot on any mismatch; flushes USB 50ms then executes `PSCI_SYSTEM_RESET (0x84000009)` via `smc #0`.
+- **Verification**: 10/10 host ASan+UBSan suites PASS (`test_wuji_goodix_hid` 90/90 PASS, `test_wuji_usb_cdc` commands + `BOOTFB!` + readback reject PASS).
+- **Artifacts**: `kernel.macho` `ff68f43207f04f11e5608f9cc60245874ca9f107dab1fd4efb6070230c56b9c1`, `payload.img` `8d976b711fcaae332dcfd438668d6e3c04ad1ad3254d722d65c1f3441f226c99`.

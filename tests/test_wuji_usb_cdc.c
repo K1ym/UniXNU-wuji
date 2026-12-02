@@ -172,6 +172,61 @@ test_smmu_and_trb(void)
 	assert(trb.ctrl == (DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_TRBCTL(DWC3_TRBCTL_NORMAL) | DWC3_TRB_CTRL_LST | DWC3_TRB_CTRL_IOC));
 }
 
+
+static void
+test_console_cmds_and_bootfb(void)
+{
+	struct wuji_usb_cmd_parser p;
+	struct wuji_usb_cmd_result res;
+	wuji_usb_cmd_parser_init(&p);
+
+	/* Single-char instant commands */
+	assert(wuji_usb_cmd_parser_feed(&p, 'h', &res) && res.kind == WUJI_CMD_HEARTBEAT);
+	assert(wuji_usb_cmd_parser_feed(&p, 't', &res) && res.kind == WUJI_CMD_TOUCH_DUMP);
+	assert(wuji_usb_cmd_parser_feed(&p, 'r', &res) && res.kind == WUJI_CMD_REGS);
+	assert(wuji_usb_cmd_parser_feed(&p, 'm', &res) && res.kind == WUJI_CMD_MATRIX);
+	assert(wuji_usb_cmd_parser_feed(&p, 'c', &res) && res.kind == WUJI_CMD_RECAL);
+	assert(wuji_usb_cmd_parser_feed(&p, '?', &res) && res.kind == WUJI_CMD_HELP);
+
+	/* Line-buffered e <press> <rel> */
+	const char *cmd_e = "e 150 80\n";
+	for (size_t i = 0; i < strlen(cmd_e) - 1; i++) assert(!wuji_usb_cmd_parser_feed(&p, cmd_e[i], &res));
+	assert(wuji_usb_cmd_parser_feed(&p, '\n', &res) && res.kind == WUJI_CMD_SET_THRESH && res.arg0 == 150 && res.arg1 == 80);
+
+	/* Invalid threshold (rel >= press) rejected */
+	const char *bad_e = "e 80 150\n";
+	for (size_t i = 0; i < strlen(bad_e) - 1; i++) assert(!wuji_usb_cmd_parser_feed(&p, bad_e[i], &res));
+	assert(wuji_usb_cmd_parser_feed(&p, '\n', &res) && res.kind == WUJI_CMD_INVALID);
+
+	/* Line-buffered a <swap> <invx> <invy> */
+	const char *cmd_a = "a 1 0 1\r";
+	for (size_t i = 0; i < strlen(cmd_a) - 1; i++) assert(!wuji_usb_cmd_parser_feed(&p, cmd_a[i], &res));
+	assert(wuji_usb_cmd_parser_feed(&p, '\r', &res) && res.kind == WUJI_CMD_SET_AXES && res.arg0 == 1 && res.arg1 == 0 && res.arg2 == 1);
+
+	/* Strict BOOTFB! exact 7-byte match + CR/LF */
+	const char *good_fb = "BOOTFB!\n";
+	for (size_t i = 0; i < strlen(good_fb) - 1; i++) assert(!wuji_usb_cmd_parser_feed(&p, good_fb[i], &res));
+	assert(wuji_usb_cmd_parser_feed(&p, '\n', &res) && res.kind == WUJI_CMD_BOOTFB);
+
+	/* Any typo / wrong case / extra space MUST be rejected! */
+	static const char *const bad_fbs[4] = { "bootfb!\n", "BOOTFB\n", "BOOTFB! \n", "XBOOTFB!\n" };
+	for (int k = 0; k < 4; k++) {
+		for (size_t i = 0; i < strlen(bad_fbs[k]) - 1; i++) (void)wuji_usb_cmd_parser_feed(&p, bad_fbs[k][i], &res);
+		assert(wuji_usb_cmd_parser_feed(&p, '\n', &res) && res.kind == WUJI_CMD_INVALID);
+	}
+
+	/* PMK8850 SDAM2 restart@48 bits=<1,7> RMW & mandatory readback verify */
+	assert(wuji_pmk8850_reboot_rmw(0x00U, WUJI_PMK8850_REASON_BOOTLOADER) == 0x04U);
+	assert(wuji_pmk8850_reboot_rmw(0x01U, WUJI_PMK8850_REASON_BOOTLOADER) == 0x05U); /* preserves bit 0 */
+	assert(wuji_pmk8850_reboot_rmw(0xFEU, WUJI_PMK8850_REASON_BOOTLOADER) == 0x04U);
+	assert(wuji_pmk8850_reboot_verify(0x04U, 0x04U, WUJI_PMK8850_REASON_BOOTLOADER));
+	assert(wuji_pmk8850_reboot_verify(0x05U, 0x05U, WUJI_PMK8850_REASON_BOOTLOADER));
+	/* Readback mismatch -> MUST refuse reboot! */
+	assert(!wuji_pmk8850_reboot_verify(0x04U, 0x00U, WUJI_PMK8850_REASON_BOOTLOADER));
+	assert(!wuji_pmk8850_reboot_verify(0x04U, 0x02U, WUJI_PMK8850_REASON_BOOTLOADER));
+	assert(!wuji_pmk8850_reboot_verify(0x04U, 0xFFU, WUJI_PMK8850_REASON_BOOTLOADER));
+}
+
 int
 main(void)
 {
@@ -179,6 +234,7 @@ main(void)
 	test_ep0_control();
 	test_log_ring();
 	test_smmu_and_trb();
-	printf("wuji usb dwc3 cdc-acm + 64k ring + smmu sid=0x40 tests: ALL PASS\n");
+	test_console_cmds_and_bootfb();
+	printf("wuji usb dwc3 cdc-acm + 64k ring + smmu sid=0x40 + cmds + BOOTFB! tests: ALL PASS\n");
 	return 0;
 }
