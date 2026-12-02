@@ -546,9 +546,14 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_GPU_TRACE;
 			return true;
 		}
-		if (n == 2U && (buf[0] == 'g' || buf[0] == 'G') && buf[1] >= '0' && buf[1] <= '8') {
+		if (n == 2U && (buf[0] == 'g' || buf[0] == 'G') && buf[1] >= '0' && buf[1] <= '9') {
 			out->kind = WUJI_CMD_GPU_STEP;
 			out->arg0 = (int32_t)(buf[1] - '0');
+			return true;
+		}
+		if (n == 3U && (buf[0] == 'g' || buf[0] == 'G') && buf[1] == '1' && buf[2] == '0') {
+			out->kind = WUJI_CMD_GPU_STEP;
+			out->arg0 = 10;
 			return true;
 		}
 		if ((buf[0] == 'g' || buf[0] == 'G') && (buf[1] == ' ' || buf[1] == '\t')) {
@@ -556,7 +561,7 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			int32_t st = -1;
 			if (parse_next_int(&s, &st)) {
 				while (*s == ' ' || *s == '\t') s++;
-				if (*s == '\0' && st >= 0 && st <= 8) {
+				if (*s == '\0' && st >= 0 && st <= 10) {
 					out->kind = WUJI_CMD_GPU_STEP;
 					out->arg0 = st;
 					return true;

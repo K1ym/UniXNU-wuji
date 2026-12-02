@@ -555,7 +555,7 @@
 
 /* AHB 围栏（ARCH 1.3 第 12 条：默认 KGSL 下界 0x8A0，IFPC 关时不生效） */
 #define A830_AHB_FENCE_RANGE(lo)        ((1u << 31) | (0x32u << 18) | ((uint32_t)(lo) & 0x3FFFFu))
-#define A830_AHB_FENCE_RANGE_KGSL       0x80C808A0u
+#define A830_AHB_FENCE_RANGE_KGSL       0x80C808C0u     /* SM8850 msm_kgsl.ko gen8_gmu_register_config writes 0x80C808C0 */
 #define A830_AHB_FENCE_RANGE_LINUX      0x80C808C0u     /* Linux a8xx = [BIN] */
 #define A830_AHB_FENCE_CTRL_ALLOW       0x0u
 #define A830_AHB_FENCE_STATUS_WRITEDROPPED0 (1u << 0)
@@ -591,7 +591,7 @@
 /* Mesa 表（docs/inputs/regs/a8xx_gmu_regs.txt）写的是 0x346 起，那是 A6XX/A7XX 第一版的位置；A740 族与 A8XX 要再加
  * 4（Linux a6xx_gmu_rpmh_off 的 seqmem_off），等于 KGSL gen8 的 0x34A。 */
 #define A8XX_RSCC_MESA_TCS_DELTA        4u
-#define A830_RSCC_SLEEP_DONE            (1u << 16)      /* RSC_STATUS0_DRV0：A830 用 bit16，A840/A850 族用 bit30 [LNX] */
+#define A830_RSCC_SLEEP_DONE            (1u << 30)      /* SM8850 gen8_2_1: msm_kgsl.ko gen8_rscc_sleep_sequence uses bit30 (0x40000000) */
 
 /* ===================================================================================================================
  * 8. CX_MISC（KGSL 的 GPU 空间 dword；经 cx_misc 窗口：字节偏移 = 4×dword − 0x9E000）[KGSL][MESA A6XX_CX_MISC]
@@ -934,10 +934,10 @@
 #define A830_AQE_FW_FILE_BYTES          25340u                 /* gen80000_aqe.fw */
 #define A830_AQE_IMAGE_BYTES            (A830_AQE_FW_FILE_BYTES - A830_FW_HEADER_BYTES)   /* 0x62F8 */
 #define A830_GMU_FW_FILE_BYTES          88896u                 /* gen80000_gmu.bin */
-#define A830_ZAP_FW_FILE_BYTES          12088u                 /* gen80000_zap.mbn = 0x2F38 */
+#define A830_ZAP_FW_FILE_BYTES          12288u                 /* SM8850 gen80200_zap.mbn = 0x3000 */
 #define A830_ZAP_PAS_ID                 13u
 #define A830_ZAP_MEM_SETUP_BYTES        0x00001000u            /* PAS_MEM_SETUP(13, 0x9B09A000, 0x1000) */
-#define A830_ZAP_METADATA_BYTES         0x00000FCCu            /* [0,0x94) + [0x2000,0x2F38) */
+#define A830_ZAP_METADATA_BYTES         0x00001094u            /* SM8850 gen80200_zap.mbn: 0x94 + 0x1000 */
 
 /* ===================================================================================================================
  * 12. GMU 地址空间（CB2，经 SID5）与固件格式（ARCH 4.7.1–4.7.2）[KGSL gen8_gmu_parse_fw]
@@ -959,8 +959,8 @@
 #define A830_GMU_FW_PAD_VALUE           0xEFBEADDEu            /* 数据块的 type/value 填充值，忽略 */
 #define A830_GMU_ITCM_BOOT_WORD0        0x10007F80u            /* 引导桩初始 SP；ITCM 前 4 字 0x10007F80 0x105 0x145 0x159 */
 #define A830_GMU_ITCM_BOOT_WORD1        0x00000105u            /* 复位向量 */
-#define A830_GMU_CORE_FW_VERSION        0x50010019u            /* 5.1.25 */
-#define A830_GMU_PWR_FW_VERSION         0x50000112u
+#define A830_GMU_CORE_FW_VERSION        0x50030030u            /* SM8850 gen80200_gmu.bin: 5.3.48 */
+#define A830_GMU_PWR_FW_VERSION         0x50000124u            /* SM8850 gen80200_gmu.bin: 5.0.292 */
 #define A830_GMU_HFI_VERSION            0x20070001u            /* HFI 2.7.1 */
 #define A830_GMU_VER_MAJOR(v)           (((uint32_t)(v) >> 28) & 0xFu)
 #define A830_GMU_VER_MINOR(v)           (((uint32_t)(v) >> 16) & 0xFFFu)
@@ -1512,7 +1512,7 @@ A830_STATIC_ASSERT(A830_OOB_SET(A830_OOB_REQ_GPU) == A830_OOB_GPU_SET && A830_OO
                    A830_OOB_CLEAR(A830_OOB_REQ_GPU) == A830_OOB_GPU_CLEAR && A830_OOB_SET(A830_OOB_REQ_PERFCNTR) == A830_OOB_PERFCNTR_SET &&
                    A830_OOB_ACK(A830_OOB_REQ_PERFCNTR) == A830_OOB_PERFCNTR_ACK &&
                    A830_OOB_CLEAR(A830_OOB_REQ_PERFCNTR) == A830_OOB_PERFCNTR_CLEAR, "OOB bits (ARCH 4.7.8)");
-A830_STATIC_ASSERT(A830_AHB_FENCE_RANGE(0x8A0u) == A830_AHB_FENCE_RANGE_KGSL && A830_AHB_FENCE_RANGE(0x8C0u) == A830_AHB_FENCE_RANGE_LINUX,
+A830_STATIC_ASSERT(A830_AHB_FENCE_RANGE(0x8C0u) == A830_AHB_FENCE_RANGE_KGSL && A830_AHB_FENCE_RANGE(0x8C0u) == A830_AHB_FENCE_RANGE_LINUX,
                    "AHB fence range (ARCH 1.3 #12)");
 A830_STATIC_ASSERT(A830_GMU_LOG_CFG(A830_GMU_VA_LOG, A830_GMU_LOG_BYTES) == 0x60004003u, "GENERAL_8 = 0x60004003 (ARCH 4.7.2)");
 A830_STATIC_ASSERT(A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF == (A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_GDSC_OFF |
@@ -1520,8 +1520,8 @@ A830_STATIC_ASSERT(A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF == (A8XX_GMUCX_GFX_PWR_C
 A830_STATIC_ASSERT((A830_GMU_FW_INIT_READY & ~A830_GMU_FW_INIT_MASK) == 0u && (A830_GMU_FW_INIT_NMI_MASK & A830_GMU_FW_INIT_MASK) == 0u &&
                    (A830_GMU_CM3_CFG_VALUE & A830_GMU_CM3_CFG_NMI) == 0u, "init result fields; CM3_CFG NMI bit clear");
 A830_STATIC_ASSERT(A830_GMU_VER_MAJOR(A830_GMU_HFI_VERSION) == 2u && A830_GMU_VER_MINOR(A830_GMU_HFI_VERSION) == 7u &&
-                   A830_GMU_VER_STEP(A830_GMU_HFI_VERSION) == 1u && A830_GMU_VER_MINOR(A830_GMU_CORE_FW_VERSION) == 1u &&
-                   A830_GMU_VER_STEP(A830_GMU_CORE_FW_VERSION) == 25u && A830_GMU_CORE_FW_VERSION > A830_GMU_CORE_NEW_INIT_AFTER &&
+                   A830_GMU_VER_STEP(A830_GMU_HFI_VERSION) == 1u && A830_GMU_VER_MINOR(A830_GMU_CORE_FW_VERSION) == 3u &&
+                   A830_GMU_VER_STEP(A830_GMU_CORE_FW_VERSION) == 48u && A830_GMU_CORE_FW_VERSION > A830_GMU_CORE_NEW_INIT_AFTER &&
                    A830_GMU_HFI_VERSION >= A830_GMU_HFI_TABLE_FORMAT_MIN &&
                    A830_GMU_VER_MINOR(A830_GMU_HFI_VERSION) > A830_GMU_HFI_V5_MINOR_ABOVE, "firmware versions (ARCH 4.7.3 B5)");
 A830_STATIC_ASSERT(A830_GMU_VA_ITCM + A830_GMU_ITCM_BYTES == 0x4000u && A830_GMU_VA_DTCM + A830_GMU_DTCM_BYTES == 0x10008000u &&
@@ -1566,8 +1566,8 @@ A830_STATIC_ASSERT(A830_GPU_VA_SQE + A830_GPU_VA_SQE_BYTES <= A830_GPU_VA_AQE &&
 A830_STATIC_ASSERT(A830_GPU_VA_UCHE_TRAP >= 0x100000000ull && A830_GPU_VA_CLIENT_END_4G == 0x100000000ull, "trap beyond 32-bit input");
 A830_STATIC_ASSERT(A830_GPU_VA_UCHE_TRAP >= A830_GPU_VA_CLIENT_END_16G && A830_GPU_VA_CLIENT_END_16G == 0x400000000ull,
                    "trap beyond the 34-bit input of pagani-gpu-va=16");
-A830_STATIC_ASSERT(A830_ZAP_FW_FILE_BYTES == 0x2F38u && A830_ZAP_METADATA_BYTES == 0x94u + (0x2F38u - 0x2000u) &&
-                   A830_ZAP_METADATA_BYTES <= 0x1000u && A830_ZAP_MEM_SETUP_BYTES <= A830_ZAP_BYTES, "ZAP image (ARCH 4.11)");
+A830_STATIC_ASSERT(A830_ZAP_FW_FILE_BYTES == 0x3000u && A830_ZAP_METADATA_BYTES == 0x94u + (0x3000u - 0x2000u) &&
+                   A830_ZAP_METADATA_BYTES <= 0x2000u && A830_ZAP_MEM_SETUP_BYTES <= A830_ZAP_BYTES, "ZAP image (SM8850)");
 A830_STATIC_ASSERT(A830_MEMPTRS_BV_RPTR == 8u && A830_MEMPTRS_BV_FENCE == 12u, "memptrs layout (ARCH 4.13.1)");
 /* DPU 与面板（ARCH 5.3.3–5.3.4） */
 A830_STATIC_ASSERT(SM8750_MDP_PHYS + SM8750_MDP_INTF1 == 0x0AE36000ull && SM8750_MDP_PHYS + SM8750_MDP_CTL(0) == 0x0AE16000ull &&

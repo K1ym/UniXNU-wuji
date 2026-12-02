@@ -238,7 +238,7 @@ extern "C" int wuji_gpu_set_profile(uint32_t profile)
 
 extern "C" int wuji_gpu_trigger_stage(uint8_t target_stage)
 {
-    if (target_stage > 8u) return -2;
+    if (target_stage > 10u) return -2;
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&gWorkerBusy, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return -1;
@@ -286,7 +286,7 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
 
     size_t n = 0u;
     int r = snprintf(out + n, max_len - n,
-        "\r\n[wuji-gpu] A840v2(0x%08x) prof=%u done=%u/9 busy=%u target=S%u rc=0x%08x state=%u stage=S%u step=%u reason=%u\r\n"
+        "\r\n[wuji-gpu] A840v2(0x%08x) prof=%u done=%u/11 busy=%u target=S%u rc=0x%08x state=%u stage=S%u step=%u reason=%u\r\n"
         "  soc=%u feat=0x%x sbin=0x%x fw=(gmu=%llu sqe=%llu aqe=%llu zap=%llu) trace=%u/%u\r\n",
         WUJI_GPU_CHIP_ID, (unsigned)gProfileOverride, (unsigned)done, (unsigned)busy,
         (unsigned)__atomic_load_n(&gWorkerTarget, __ATOMIC_RELAXED),
@@ -307,12 +307,13 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
         if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
     }
 
-    /* Stage timings S0..S8 */
+    /* Stage timings S0..S10 */
     r = snprintf(out + n, max_len - n,
-        "  us: S0=%u S1=%u S2=%u S3=%u S4=%u S5=%u S6=%u S7=%u S8=%u\r\n",
+        "  us: S0=%u S1=%u S2=%u S3=%u S4=%u S5=%u S6=%u S7=%u S8=%u S9=%u S10=%u\r\n",
         (unsigned)st.stage_us[0], (unsigned)st.stage_us[1], (unsigned)st.stage_us[2],
         (unsigned)st.stage_us[3], (unsigned)st.stage_us[4], (unsigned)st.stage_us[5],
-        (unsigned)st.stage_us[6], (unsigned)st.stage_us[7], (unsigned)st.stage_us[8]);
+        (unsigned)st.stage_us[6], (unsigned)st.stage_us[7], (unsigned)st.stage_us[8],
+        (unsigned)st.stage_us[9], (unsigned)st.stage_us[10]);
     if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
 
     /* Include formatted status rows from adreno830_status */

@@ -476,6 +476,7 @@ a840_inc = [
     '-I', str(smmu_kit),
     '-I', str(pm4_kit),
     '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+    '-DWUJI_ENABLE_S9_METAL=1',
     '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-c99-designator', '-Wno-reorder-init-list',
     '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
     '-Wno-sign-conversion', '-Wno-shorten-64-to-32',
@@ -492,6 +493,7 @@ a840_cpp_files = [
         'A830Gmu.cpp', 'A830Votes.cpp', 'A830Hfi.cpp', 'A830Cp.cpp', 'A830Zap.cpp',
         'A830Irq.cpp', 'A830Fence.cpp', 'A830SelfTest.cpp', 'A830PowerState.cpp',
         'A830Recovery.cpp', 'A830Dcvs.cpp',
+        'NativeAdrenoClient.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoPublish.cpp',
     ]
 ] + [scripts_dir / 'wuji_gpu_board.cpp']
 
@@ -566,7 +568,36 @@ fw_asm.write_text('\n'.join(fw_asm_lines) + '\n')
 fw_obj = gpu_out / 'wuji_gpu_firmware.o'
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj], check=True)
 a840_objs.append(fw_obj)
-print(f'PASS: SM8850 Adreno 840v2 ({len(a840_objs)} objects incl. 4 pinned gen80200_* blobs) compiled cleanly')
+
+# Stage S9 AGXAccelerator (late-init subclass of audited 21H461 IOAcceleratorES;
+# __mod_init_func stripped so it never runs before IOGPUFamily loads!)
+agx_src = a840_dir / 'NativeAdrenoAccelerator.cpp'
+require(agx_src.is_file(), f'Missing {agx_src}')
+agx_obj = gpu_out / 'NativeAdrenoAccelerator.o'
+agx_late = gpu_out / 'NativeAdrenoAccelerator.late.o'
+compile_kernel_cpp_extra(agx_src, agx_obj, a840_inc)
+araw = agx_obj.read_bytes()
+aom = macho(araw)
+ast = next(pos for c, pos, _ in aom['commands'] if c == 2)
+aat, acnt, astr, _ = struct.unpack_from('<4I', araw, ast + 8)
+asyms = []
+for k in range(acnt):
+    ix, kind, _, _, va = struct.unpack_from('<IBBHQ', araw, aat + k * 16)
+    asyms.append((araw[astr + ix:araw.index(b'\0', astr + ix)].decode(), va, kind))
+agx_bindings = {
+    '__ZN15IOAcceleratorESC2EPK11OSMetaClass': 0xfffffff004bd3b20,
+    '__ZN15IOAcceleratorESD2Ev':               0xfffffff004bd3b64,
+    '__ZN15IOAcceleratorES10gMetaClassE':      0xfffffff006aeb688,
+}
+agx_undef = {n for n, _, k in asyms if k == 1 and '15IOAcceleratorES' in n}
+require(agx_undef == set(agx_bindings), f'IOAcceleratorES bindings mismatch: {agx_undef ^ set(agx_bindings)}')
+agx_asm = gpu_out / 'agx-original-bindings.S'
+agx_asm.write_text(''.join(f'.globl {n}\n.set {n}, {a:#x}\n' for n, a in sorted(agx_bindings.items())))
+agx_bind_obj = gpu_out / 'agx-original-bindings.o'
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', agx_asm, '-o', agx_bind_obj])
+late_init_object(agx_obj, agx_late, '__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp')
+a840_objs.extend([agx_late, agx_bind_obj])
+print(f'PASS: SM8850 Adreno 840v2 S0..S10 ({len(a840_objs)} objects incl. AGXAccelerator late-init + 4 pinned gen80200_* blobs) compiled cleanly')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)

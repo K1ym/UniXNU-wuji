@@ -248,7 +248,14 @@ int main() {
     };
     assert(feed("g\r") && cr.kind == WUJI_CMD_GPU_STATUS);
     assert(feed("g0\n") && cr.kind == WUJI_CMD_GPU_STEP && cr.arg0 == 0);
+    assert(A830_RSCC_SLEEP_DONE == (1u << 30));
+    assert(A830_AHB_FENCE_RANGE_KGSL == 0x80C808C0u && A830_AHB_FENCE_RANGE_LINUX == 0x80C808C0u);
+    assert(A830_GMU_CORE_FW_VERSION == 0x50030030u && A830_GMU_PWR_FW_VERSION == 0x50000124u && A830_GMU_HFI_VERSION == 0x20070001u);
+    assert(A830_ZAP_METADATA_BYTES == 0x00001094u && A830_ZAP_PHYS == 0x9959A000ull);
     assert(feed("g8\r") && cr.kind == WUJI_CMD_GPU_STEP && cr.arg0 == 8);
+    assert(feed("g9\n") && cr.kind == WUJI_CMD_GPU_STEP && cr.arg0 == 9);
+    assert(feed("g10\r") && cr.kind == WUJI_CMD_GPU_STEP && cr.arg0 == 10);
+    assert(feed("g 10\n") && cr.kind == WUJI_CMD_GPU_STEP && cr.arg0 == 10);
     assert(feed("gl\n") && cr.kind == WUJI_CMD_GPU_TRACE);
     assert(feed("gp 0\r") && cr.kind == WUJI_CMD_GPU_PROFILE && cr.arg0 == 0);
 
