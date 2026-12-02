@@ -748,3 +748,8 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - Removed `-v` and `vc-text=1` from iPadOS `board.toml` `kernel_args` so the screen stays quiet without scrolling boot text while `COM4` continues streaming full `msgbufp` kernel logs.
 - **Verification**: ASan+UBSan `test_wuji_goodix_hid` 100/100 PASS (including live `+118 rx=41..43` OLED row band cancellation + bottom Home Indicator press `Y>=2520` with 0 palm drops) + `test_wuji_usb_cdc` ALL PASS + `porting-record.py check` 13 areas PASS.
 - **Artifacts**: `kernel.macho` `98e89a095fe62603d4e5bc2e035a9bfbc8a6454a506f16bc7fad024ad440d1a1`, `payload.img` `4fd4eaaa81712262f1b0f2809d452e843bf72203e451c514afd9ab24bc52cfd1`, `boot-r43.img` `50fd5902e7bd756135a50c4eabe3b61c4519b027ebbaba7c221cc8518a43f09e`.
+
+### r44 (Fix Quiet-Boot GT9976N S5b ic_info Readiness Race)
+- **Live COM4 Evidence**: Removing `-v vc-text=1` eliminated ~400 ms of framebuffer text-scroll latency between `S5` reset release and `S5b` DMA speed probe; `S5b` then read `ic_info (0x10070)` at 101 ms post-reset (`rc=0 rb=0xaa tin=264 rin=264`, `pkt=800100...`) before GT9976N's internal MCU finished populating the `ic_info` checksum, causing `s5b=3` fallback to `bus=gpio`.
+- **Fix (`wuji_input_hw.cpp`)**: Extended post-reset settle from `100 ms` -> `250 ms` and added an explicit pre-S5b `ic_info` checksum readiness poll (up to `12x25 ms`) so `S5b` deterministically locks onto `20 MHz GENI_SE_DMA` on quiet boots.
+- **Artifacts**: `kernel.macho` `c9cd0502d31772d2969a6b85ee9798b40e9ee120dfb61c94276ced99d8c55e2a`, `payload.img` `64b9699fb7ca3140b232285cec835e981bebf5d7bc2397b51f63148309caa1aa`, `boot-r44.img` `8b03ad06edef287f287eb011155990d20b0e2a928c718e05468645140c6acae8`.

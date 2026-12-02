@@ -1533,9 +1533,10 @@ wuji_input_probe(void)
 		IOSleep(20);
 
 		printf("wuji: in: S5 gpio-spi-retry\n");
-		/* Release Reset HIGH and wait 100 ms (DTBO #35 goodix,power-on-delay-us = 100000) */
+		/* Release Reset HIGH and wait 250 ms (quiet boot has zero vc-text printf delay, and
+		 * GT9976N internal MCU needs ~200-250 ms post-reset to populate 0x10070 ic_info checksum) */
 		tlmm_set_out(kGpioTouchRst, true);
-		IOSleep(100);
+		IOSleep(250);
 		gpio_spi_init_pins();
 		gIn.busMode = kBusGpioSpi;
 		gIn.linkOk = gt_link_test(&rb0);
@@ -1546,6 +1547,20 @@ wuji_input_probe(void)
 	/* S5b: Upgrade to hardware QUP4 SE19 SPI (up to 20 MHz -> ~1.36 ms per 3,402 B THP4 frame!)
 	 * ONLY after enabling & verifying all 5 GCC QUP4 CBCRs (CLK_OFF == 0). Keeps GPIO 51 (CS) in
 	 * software GPIO mode so Goodix CS timing is 100% glitch-free. Falls back cleanly to GPIO-SPI. */
+	/* Wait until GT9976N MCU finishes populating 0x10070 ic_info checksum before S5b DMA speed test
+	 * (prevents quiet-boot race where SPI SRAM responds 0xAA at 100 ms while ic_info is still booting). */
+	if (gIn.linkOk && gIn.tlmm) {
+		uint8_t ic_pre[GT9976_IC_INFO_MAX_LEN];
+		struct wuji_goodix_ic_info pre_ic;
+		for (int w = 0; w < 12; w++) {
+			if (gt_spi_read(GT9976_ADDR_IC_INFO, ic_pre, sizeof(ic_pre)) &&
+			    wuji_goodix_parse_ic_info(ic_pre, sizeof(ic_pre), &pre_ic)) {
+				break;
+			}
+			IOSleep(25);
+		}
+	}
+
 	gIn.s5bRc = 1U;
 	gIn.s5bLinkRb = 0xFFU;
 	if (gIn.linkOk && use_geni && gIn.tlmm) {
