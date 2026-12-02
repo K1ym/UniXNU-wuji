@@ -343,7 +343,7 @@ IOReturn kernelMetadataAlloc(void *,size_t bytes,void **cpu,uint64_t *phys,void 
     if(zapMetadata.backed())return kIOReturnBusy;
     const size_t allocBytes=(bytes+A830ZapPageBytes-1u)&~size_t(A830ZapPageBytes-1u);
     /* 40 output bits: contiguous DRAM pages for TZ PAS_INIT_IMAGE (8 KiB for SM8850 gen80200_zap.mbn). */
-    IOReturn status=zapMetadata.allocate(allocBytes,40,true,A830ZapPageBytes);
+    IOReturn status=zapMetadata.allocate(allocBytes,40,true,allocBytes);
     if(status!=kIOReturnSuccess)return status;
     if(zapMetadata.spanCount()!=1 || !zapMetadata.mapping()) {(void)zapMetadata.release();return kIOReturnUnsupported;}
     /* Cleaned, invalidated and remapped write-combined: no dirty line of the page can be written back once TZ owns it. */

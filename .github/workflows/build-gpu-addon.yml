@@ -119,10 +119,10 @@ jobs:
           from pathlib import Path
           bp = Path('scripts/build-turnip-darwin.py')
           bs = bp.read_text()
-          o = "''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
-          n = "''.join('%s = %r\n' % (k, flags + (['-Wl,-fixup_chains'] if 'link_args' in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
-          assert o in bs, 'build-turnip-darwin.py link_args line not found'
-          bp.write_text(bs.replace(o, n, 1))
+          needle = "(k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
+          repl = "(k, flags + (['-Wl,-fixup_chains'] if 'link_args' in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
+          assert needle in bs, 'build-turnip-darwin.py link_args line not found'
+          bp.write_text(bs.replace(needle, repl, 1))
           PY
           python3 scripts/build-turnip-darwin.py --target "${{ inputs.target }}"
           lib="build/mesa-tu-${{ inputs.target }}/src/freedreno/vulkan/libvulkan_freedreno.dylib"

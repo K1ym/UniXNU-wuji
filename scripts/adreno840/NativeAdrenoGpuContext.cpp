@@ -60,6 +60,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         }
     }
     report->table_pages=uint32_t(pages);
+    if(!status)status=guard_.allocate(4096,bits,true,4096);
     if(!status)status=NativeAdrenoPrepareGuardTable(&guard_,bits);
     /* The kernel buffers: contiguous, zeroed, then write-combined for every CPU mapping (barriers only from here on). */
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
