@@ -1,0 +1,166 @@
+name: Build Wuji GPU Addon (Turnip A840 + AdrenoMetal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_rev:
+        description: 'UniXNU core commit SHA'
+        required: false
+        default: '47657585ad2b357de7d544e7bd94057d0cef6c13'
+      target:
+        description: 'Apple target (ios = iPadOS 17.7.11 21H461)'
+        required: false
+        default: 'ios'
+        type: choice
+        options:
+          - ios
+          - ios27
+      publish:
+        description: 'Include NativeAdrenoMetal.publish flag in gpu-addon'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-gpu-addon:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Checkout UniXNU-wuji (patches)
+        uses: actions/checkout@v4
+        with:
+          path: wuji
+
+      - name: Checkout UniXNU core + required GPU submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch --depth=1 origin "${{ inputs.unixnu_rev }}"
+          git -C UniXNU checkout --detach FETCH_HEAD
+          git -C UniXNU submodule update --init --depth=1 --             drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+
+      - name: Install macOS build tools (glslang, shaderc, spirv-tools, bison, llvm, ninja, rust)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install glslang shaderc spirv-tools bison llvm ninja
+          rust_ver=$(python3 -c "import re; s=open('UniXNU/scripts/build-adreno-metal-bridge.py').read(); m=re.search(r'\+([0-9]+\.[0-9]+\.[0-9]+)', s); print(m.group(1) if m else 'stable')")
+          echo "Required Rust toolchain from build-adreno-metal-bridge.py: $rust_ver"
+          if ! rustup toolchain install "$rust_ver" --profile minimal --component rust-src; then
+            echo "Toolchain $rust_ver not on rustup channel; linking active default as $rust_ver"
+            rustup toolchain install stable --profile minimal --component rust-src
+            rustup toolchain link "$rust_ver" "$(rustc +stable --print sysroot)"
+          fi
+          rustup target add --toolchain "$rust_ver" aarch64-apple-ios || rustup target add aarch64-apple-ios
+          xcrun --sdk iphoneos --show-sdk-path
+          /opt/homebrew/opt/llvm/bin/llvm-as --version
+          /opt/homebrew/opt/bison/bin/bison --version
+          glslangValidator --version
+          glslc --version
+          spirv-val --version
+
+      - name: Fetch pinned metal2vulkan + Mesa and apply UniXNU + Wuji A840 patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp wuji/patches/mesa/wuji-a840-kgsl-chipid.patch UniXNU/patches/mesa/wuji-a840-kgsl-chipid.patch
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          root = Path('UniXNU').resolve()
+          sys.path.insert(0, str(root / 'scripts'))
+          from mesa_patch_identity import validate_recorded_patches
+
+          def checkout(path, pin):
+              path.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', 'init', '-q', str(path)], check=True)
+              subprocess.run(['git', '-C', str(path), 'fetch', '--depth=1',
+                              pin.get('mirror', pin['repository']), pin['commit']], check=True)
+              subprocess.run(['git', '-C', str(path), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+
+          m2v_pin = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(root / '.cache/gpu-reference/metal2vulkan', m2v_pin)
+
+          pins_path = root / 'scripts/data/adreno-compiler-inputs.json'
+          pins = json.loads(pins_path.read_text())
+          if 'patches/mesa/wuji-a840-kgsl-chipid.patch' not in pins['patches']:
+              pins['patches'].append('patches/mesa/wuji-a840-kgsl-chipid.patch')
+              pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+
+          mesa = root / '.cache/mesa-work'
+          checkout(mesa, pins['mesa'])
+          for patch in pins['patches']:
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(root / patch)], check=True)
+          validate_recorded_patches(root, mesa, pins)
+          print('ALL_MESA_PATCHES_VALIDATED_OK (incl. wuji-a840-kgsl-chipid.patch)')
+          PY
+
+      - name: Setup Mesa Python venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv UniXNU/.cache/mesa-venv
+          UniXNU/.cache/mesa-venv/bin/python -m pip install --upgrade pip
+          UniXNU/.cache/mesa-venv/bin/python -m pip install -r UniXNU/scripts/requirements-adreno-compiler.txt
+
+      - name: Build Turnip (libvulkan_freedreno.dylib with Adreno 840 0x44050A01)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 scripts/build-turnip-darwin.py --target "${{ inputs.target }}"
+          lib="build/mesa-tu-${{ inputs.target }}/src/freedreno/vulkan/libvulkan_freedreno.dylib"
+          ls -lh "$lib"
+          strings "$lib" | grep -E 'Adreno \(TM\) 840' | head -n 5
+
+      - name: Build metal2vulkan Rust bridge + NativeAdrenoMetal.bundle + NGPUADD2 gpu-addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 scripts/build-adreno-metal-bridge.py --target "${{ inputs.target }}"
+          python3 scripts/build-adreno-metal-plugin.py --target "${{ inputs.target }}" --no-replay --reuse-bridge
+          mkdir -p build/wuji-out
+          pub_flag=""
+          if [ "${{ inputs.publish }}" = "true" ]; then
+            pub_flag="--publish"
+          fi
+          python3 scripts/make-gpu-addon.py $pub_flag build/wuji-out/wuji-gpu-addon.bin
+
+          # Extract CDHashes of all Mach-O binaries inside the addon for trustcache appending
+          python3 - <<'PY'
+          import hashlib, subprocess, sys
+          from pathlib import Path
+          root = Path('.').resolve()
+          sys.path.insert(0, str(root / 'scripts'))
+          import importlib.util
+          spec = importlib.util.spec_from_file_location('bbr', root / 'scripts/build-boot-runtime.py')
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+          addon = root / 'build/wuji-out/wuji-gpu-addon.bin'
+          work = root / 'build/wuji-out/cdhash-work'
+          work.mkdir(parents=True, exist_ok=True)
+          hashes = bbr.addon_hashes(addon, work)
+          (root / 'build/wuji-out/cdhashes.txt').write_text('\n'.join(hashes) + '\n')
+          sha = hashlib.sha256(addon.read_bytes()).hexdigest()
+          (root / 'build/wuji-out/SHA256SUMS').write_text(f'{sha}  wuji-gpu-addon.bin\n')
+          print(f'wuji-gpu-addon.bin: {addon.stat().st_size} bytes, sha256={sha}')
+          print(f'CDHashes ({len(hashes)}):', hashes)
+          PY
+
+      - name: Upload Wuji GPU Addon Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wuji-gpu-addon-${{ inputs.target }}
+          path: |
+            UniXNU/build/wuji-out/wuji-gpu-addon.bin
+            UniXNU/build/wuji-out/cdhashes.txt
+            UniXNU/build/wuji-out/SHA256SUMS
+            UniXNU/build/adreno-metal-plugin/build-report.json
+          if-no-files-found: error

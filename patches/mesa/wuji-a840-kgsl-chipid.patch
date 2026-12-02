@@ -1,0 +1,13 @@
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 00000000000..11111111111 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1394,6 +1394,7 @@ add_gpus([
+     ))
+ 
+ add_gpus([
+         GPUId(chip_id=0xffff44050A31, name="Adreno (TM) 840"),
++        GPUId(chip_id=0x44050A01, name="Adreno (TM) 840"), # KGSL (SM8850 gen8-2-1)
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
