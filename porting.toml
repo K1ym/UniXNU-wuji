@@ -107,7 +107,7 @@ evidence = []
 [[area]]
 id = "gpu"
 status = "planned"
-components = []
+components = ["ArmSmmu4K", "AdrenoPM4"]
 paths = ["proprietary-files.txt", "soc/sm8850/dts/**"]
 inputs = ["Adreno840v2, qcom,adreno-gpu-gen8-2-1, chipid 0x44050A01, UBWC 6, 19 power levels 160..1300 MHz; GMU qcom,gen8-gmu 0x3D37000 SID 0x5; GPU SMMU 0x3DA0000.", "Firmware gen80200_gmu.bin, gen80200_sqe.fw, gen80200_zap.mbn, gen80200_aqe.fw (hashes in proprietary-files.txt)."]
 configuration = ["CONFIG_XNU_NATIVE_ADRENO not set; &gpu, &gmu, &gpu_smmu disabled."]

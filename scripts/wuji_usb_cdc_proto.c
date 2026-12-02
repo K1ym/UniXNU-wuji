@@ -537,6 +537,48 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_BOOTFB;
 			return true;
 		}
+		/* GPU commands: g (status+trace), g0..g8 / g <0..8> (step), gl (trace), gp <0|1> (profile) */
+		if (n == 1U && (buf[0] == 'g' || buf[0] == 'G')) {
+			out->kind = WUJI_CMD_GPU_STATUS;
+			return true;
+		}
+		if (n == 2U && (buf[0] == 'g' || buf[0] == 'G') && (buf[1] == 'l' || buf[1] == 'L')) {
+			out->kind = WUJI_CMD_GPU_TRACE;
+			return true;
+		}
+		if (n == 2U && (buf[0] == 'g' || buf[0] == 'G') && buf[1] >= '0' && buf[1] <= '8') {
+			out->kind = WUJI_CMD_GPU_STEP;
+			out->arg0 = (int32_t)(buf[1] - '0');
+			return true;
+		}
+		if ((buf[0] == 'g' || buf[0] == 'G') && (buf[1] == ' ' || buf[1] == '\t')) {
+			const char *s = buf + 1;
+			int32_t st = -1;
+			if (parse_next_int(&s, &st)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && st >= 0 && st <= 8) {
+					out->kind = WUJI_CMD_GPU_STEP;
+					out->arg0 = st;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		if ((buf[0] == 'g' || buf[0] == 'G') && (buf[1] == 'p' || buf[1] == 'P') && (buf[2] == ' ' || buf[2] == '\t')) {
+			const char *s = buf + 2;
+			int32_t pr = -1;
+			if (parse_next_int(&s, &pr)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && (pr == 0 || pr == 1)) {
+					out->kind = WUJI_CMD_GPU_PROFILE;
+					out->arg0 = pr;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
 		/* e <press> <rel> */
 		if ((buf[0] == 'e' || buf[0] == 'E') && (buf[1] == ' ' || buf[1] == '\t')) {
 			const char *s = buf + 1;

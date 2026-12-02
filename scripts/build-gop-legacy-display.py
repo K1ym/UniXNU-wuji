@@ -452,12 +452,129 @@ usb_cdc_obj = OUT / 'wuji_usb_cdc.o'
 compile_kernel_cpp_extra(usb_cdc_src, usb_cdc_obj, [])
 print('PASS: WujiHidInput + GT9976N + QcomGeniSpi + DWC3 USB CDC-ACM compiled cleanly')
 
+# --- Phase 4A (r45): SM8850 Adreno 840v2 (gen8-2-1) S0..S8 kernel driver + pinned gen80200_* firmware ---
+import concurrent.futures as _cf
+def _find_up(rel):
+    for base in [scripts_dir, ROOT, *ROOT.parents]:
+        for cand in (base / rel, base / 'UniXNU-wuji' / rel):
+            if cand.is_dir():
+                return cand
+    return ROOT / rel
+a840_dir = _find_up('scripts/adreno840')
+require(a840_dir.is_dir(), f'adreno840 driver dir missing: {a840_dir}')
+
+gpu_out = OUT / 'adreno840'
+gpu_out.mkdir(parents=True, exist_ok=True)
+smmu_kit = ROOT / 'kits/ArmSmmu4K'
+pm4_kit  = ROOT / 'kits/AdrenoPM4'
+require(smmu_kit.is_dir() and pm4_kit.is_dir(), 'UniXNU ArmSmmu4K / AdrenoPM4 kits missing')
+
+a840_inc = [
+    '-I', str(scripts_dir),
+    '-I', str(a840_dir),
+    '-I', str(a840_dir / 'platform/sm8750'),
+    '-I', str(smmu_kit),
+    '-I', str(pm4_kit),
+    '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+    '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-c99-designator', '-Wno-reorder-init-list',
+    '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
+    '-Wno-sign-conversion', '-Wno-shorten-64-to-32',
+]
+
+a840_cpp_files = [
+    a840_dir / f for f in [
+        'NativeAdrenoSubmit.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoVm.cpp',
+        'NativeAdrenoMemory.cpp', 'NativeAdrenoCpu.cpp', 'NativeAdrenoSmmuMemory.cpp',
+        'NativeAdrenoSmmuContext.cpp', 'NativeAdrenoGmuContext.cpp', 'NativeAdrenoGpuContext.cpp',
+        'NativeAdrenoGmuMemory.cpp', 'NativeAdrenoTimer.cpp', 'NativeAdrenoPwrup.cpp',
+        'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp', 'NativeAdrenoKernelTime.cpp',
+        'Adreno830Status.cpp', 'Adreno830Start.cpp', 'A830Smmu.cpp', 'A830GmuFirmware.cpp',
+        'A830Gmu.cpp', 'A830Votes.cpp', 'A830Hfi.cpp', 'A830Cp.cpp', 'A830Zap.cpp',
+        'A830Irq.cpp', 'A830Fence.cpp', 'A830SelfTest.cpp', 'A830PowerState.cpp',
+        'A830Recovery.cpp', 'A830Dcvs.cpp',
+    ]
+] + [scripts_dir / 'wuji_gpu_board.cpp']
+
+a840_c_files = [
+    a840_dir / 'platform/sm8750' / f for f in [
+        'Sm8750GpuPower.c', 'Sm8750Rpmh.c', 'Sm8750Scm.c', 'Sm8750SocInfo.c',
+        'Sm8750AossQmp.c', 'Sm8750Llcc.c', 'Sm8750Tsens.c',
+    ]
+] + [pm4_kit / 'AdrenoPM4.c'] + sorted(p for p in smmu_kit.glob('ArmSmmu4K*.c'))
+
+c_recipe_path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
+c_record = json.loads(c_recipe_path.read_text().strip().rstrip(','))
+
+def _compile_c_kernel(src_dst):
+    src, dst = src_dst
+    args = c_record['arguments']
+    cmd, i = [], 0
+    while i < len(args):
+        v = args[i]
+        if v == c_record['file']:
+            cmd.append(str(src))
+        elif v == '-o':
+            cmd.extend(['-o', str(dst)])
+            i += 1
+        elif v in ('-MF', '-MJ'):
+            i += 1
+        elif v in ('-MD', '-MP') or v.startswith(('-g', '-W')):
+            pass
+        elif v == '-Xclang' and i + 1 < len(args) and args[i + 1].startswith('-W'):
+            i += 1
+        else:
+            cmd.append(v)
+        i += 1
+    cmd.extend(a840_inc)
+    subprocess.run(cmd, cwd=c_record['directory'], check=True)
+    return dst
+
+def _compile_cpp_kernel(src_dst):
+    src, dst = src_dst
+    compile_kernel_cpp_extra(src, dst, a840_inc)
+    return dst
+
+cpp_jobs = [(p, gpu_out / (p.stem + '.o')) for p in a840_cpp_files]
+c_jobs   = [(p, gpu_out / (p.stem + '.c.o')) for p in a840_c_files]
+
+with _cf.ThreadPoolExecutor(max_workers=16) as _pool:
+    a840_objs = list(_pool.map(_compile_cpp_kernel, cpp_jobs)) + list(_pool.map(_compile_c_kernel, c_jobs))
+
+# Embed pinned real wuji gen80200_* firmware images (page aligned, SHA-256 verified, never in Git)
+fw_dir = _find_up('.cache/firmware/wuji-gpu')
+fw_pins = [
+    ('gen80200_gmu.bin', 'native_adreno_firmware_image',     114231, '259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c'),
+    ('gen80200_sqe.fw',  'native_adreno_sqe_firmware_image', 121172, '1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d'),
+    ('gen80200_aqe.fw',  'native_adreno_aqe_firmware_image',  25880, 'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68'),
+    ('gen80200_zap.mbn', 'native_adreno_zap_image',           12288, '218140bf234184d45a03558793c863b5d66dde7a6c20d0d0d3c067d8ab8e425b'),
+]
+fw_asm_lines = ['.section __DATA,__const']
+for fname, sym, exp_len, exp_sha in fw_pins:
+    fp = fw_dir / fname
+    require(fp.is_file(), f'Missing pinned wuji GPU firmware: {fp}')
+    raw_fw = fp.read_bytes()
+    require(len(raw_fw) == exp_len and hashlib.sha256(raw_fw).hexdigest() == exp_sha,
+            f'Firmware digest mismatch for {fp}: got len={len(raw_fw)} sha={hashlib.sha256(raw_fw).hexdigest()}')
+    lbl = '_' + sym
+    fw_asm_lines += [
+        '.p2align 12', f'.globl {lbl}', f'{lbl}:',
+        f'.incbin {json.dumps(str(fp.resolve()))}',
+        f'{lbl}_end:', '.p2align 3', f'.globl {lbl}_size', f'{lbl}_size:', f'.quad {lbl}_end-{lbl}',
+    ]
+fw_asm = gpu_out / 'wuji_gpu_firmware.S'
+fw_asm.write_text('\n'.join(fw_asm_lines) + '\n')
+fw_obj = gpu_out / 'wuji_gpu_firmware.o'
+subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj], check=True)
+a840_objs.append(fw_obj)
+print(f'PASS: SM8850 Adreno 840v2 ({len(a840_objs)} objects incl. 4 pinned gen80200_* blobs) compiled cleanly')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 subprocess.run([
     'xcrun', 'libtool', '-static', '-o', archive,
     late, OUT / 'original-bindings.o', gop_late, probe_obj, aks_late, keystore_obj, stub_obj,
     hid_late, hid_bind_obj, proto_obj, geni_obj, input_hw_obj, usb_proto_obj, usb_cdc_obj,
+    *a840_objs,
 ], check=True)
 early = OUT / 'libNativeLegacyDisplay.a'
 early.unlink(missing_ok=True)

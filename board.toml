@@ -13,7 +13,7 @@ kit = "wuji"
 
 [components]
 # M0 core path. Every ID is registered in UniXNU components.toml.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi", "ArmSmmu4K", "AdrenoPM4"]
 
 [kernel]
 defconfig = "wuji_defconfig"

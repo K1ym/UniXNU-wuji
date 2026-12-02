@@ -182,8 +182,12 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_HELP        = 6, /* ? */
 	WUJI_CMD_SET_THRESH  = 7, /* e <press> <rel> */
 	WUJI_CMD_SET_AXES    = 8, /* a <swap> <invx> <invy> */
-	WUJI_CMD_BOOTFB      = 9, /* strict "BOOTFB!" + CR/LF */
-	WUJI_CMD_INVALID     = 10
+	WUJI_CMD_BOOTFB      = 9,  /* strict "BOOTFB!" + CR/LF */
+	WUJI_CMD_GPU_STATUS  = 10, /* g + CR/LF: dump GPU status + drain trace */
+	WUJI_CMD_GPU_STEP    = 11, /* g0..g8 or g <0..8>: step Adreno 840v2 to S<n> */
+	WUJI_CMD_GPU_TRACE   = 12, /* gl + CR/LF: drain GPU bring-up trace ring */
+	WUJI_CMD_GPU_PROFILE = 13, /* gp <0|1> + CR/LF: set profile (0=design, 1=annibale) */
+	WUJI_CMD_INVALID     = 14
 };
 
 struct wuji_usb_cmd_result {

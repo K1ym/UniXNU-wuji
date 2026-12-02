@@ -1,0 +1,326 @@
+/* SPDX-License-Identifier: MIT */
+/* Lenovo Legion Y700 Wuji (TB324ZC, SM8850 qcom,canoe v2, Adreno 840v2 gen8-2-1)
+ * GPU board glue, live COM4 trace sink, and incremental S0..S8 bring-up runner.
+ *
+ * Boot safety: does NOT auto-start GPU during early boot unless wuji-gpu-auto=1 is passed.
+ * By default, COM4 commands 'g0'..'g8' step S0..S8 interactively on a worker thread while
+ * streaming every stage begin/end, MMIO trace, and SMC status back to COM4! */
+
+#include "wuji_gpu_board.h"
+#include "Adreno830Board.h"
+#include "Adreno830Start.h"
+#include "Adreno830Status.h"
+#include "NativeAdrenoFirmware.h"
+#include "WujiGpuInputs.h"
+
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
+#include <string.h>
+
+extern "C" int snprintf(char *, size_t, const char *, ...);
+extern "C" {
+extern const uint8_t  native_adreno_firmware_image[];
+extern const uint64_t native_adreno_firmware_image_size;
+extern const uint8_t  native_adreno_sqe_firmware_image[];
+extern const uint64_t native_adreno_sqe_firmware_image_size;
+extern const uint8_t  native_adreno_aqe_firmware_image[];
+extern const uint64_t native_adreno_aqe_firmware_image_size;
+extern const uint8_t  native_adreno_zap_image[];
+extern const uint64_t native_adreno_zap_image_size;
+}
+
+namespace {
+
+/* Lock-free single-producer/single-consumer style ring buffer (with atomic spin) for live
+ * bring-up trace lines from boot_progress_trace(). 32 KiB holds ~400-500 trace lines. */
+constexpr size_t kTraceCap = 32768u;
+char     gTraceBuf[kTraceCap];
+uint32_t gTraceHead = 0; /* write cursor (monotonic) */
+uint32_t gTraceTail = 0; /* read cursor (monotonic) */
+uint32_t gTraceLines = 0;
+uint32_t gTraceDropped = 0;
+volatile uint32_t gTraceLock = 0;
+
+static void traceLockAcquire()
+{
+    while (__atomic_exchange_n(&gTraceLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static void traceLockRelease()
+{
+    __atomic_store_n(&gTraceLock, 0u, __ATOMIC_RELEASE);
+}
+
+static void traceAppend(const char *s)
+{
+    if (!s || !*s) return;
+    const size_t n = strlen(s);
+    const size_t need = n + 2u; /* + "
+" */
+    traceLockAcquire();
+    gTraceLines++;
+    const uint32_t used = gTraceHead - gTraceTail;
+    if (used + need > kTraceCap) {
+        /* Advance tail to keep the newest trace lines (never drop the failure tail!). */
+        const uint32_t drop = uint32_t((used + need) - kTraceCap);
+        gTraceTail += drop;
+        gTraceDropped++;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        gTraceBuf[gTraceHead % kTraceCap] = s[i];
+        gTraceHead++;
+    }
+    gTraceBuf[gTraceHead % kTraceCap] = '\r'; gTraceHead++;
+    gTraceBuf[gTraceHead % kTraceCap] = '\n'; gTraceHead++;
+    traceLockRelease();
+}
+
+Adreno830Board gBoard{};
+bool           gBoardInit = false;
+uint32_t       gProfileOverride = A830ProfileAnnibale;
+volatile uint32_t gWorkerBusy = 0;
+volatile uint8_t  gWorkerTarget = 0;
+volatile int32_t  gLastResult = 0;
+volatile uint32_t gRunCount = 0;
+
+const Adreno830Level *const kBinLevels[WUJI_GPU_BIN_COUNT] = {
+    wujiGpuBin0, wujiGpuBin1, wujiGpuBin2, wujiGpuBin3
+};
+const uint32_t kBinCounts[WUJI_GPU_BIN_COUNT] = {
+    WUJI_GPU_BIN0_COUNT, WUJI_GPU_BIN1_COUNT, WUJI_GPU_BIN2_COUNT, WUJI_GPU_BIN3_COUNT
+};
+
+Adreno830Firmware makeFw(const uint8_t *bytes, uint64_t length, const uint8_t (&pin)[32])
+{
+    Adreno830Firmware fw = {bytes, length, {}};
+    for (unsigned i = 0; i < 32u; ++i) fw.sha256[i] = pin[i];
+    return fw;
+}
+
+bool bootArgGetter(void *, const char *name, uint32_t *value)
+{
+    return PE_parse_boot_argn(name, value, sizeof(*value)) != 0;
+}
+
+void initBoardOnce()
+{
+    if (gBoardInit) return;
+    gBoard = {};
+    gBoard.magic   = Adreno830BoardMagic;
+    gBoard.version = Adreno830BoardVersion;
+
+    gBoard.gpu         = WUJI_GPU_WINDOW_GPU;
+    gBoard.rscc        = WUJI_GPU_WINDOW_RSCC;
+    gBoard.cx_dbgc     = WUJI_GPU_WINDOW_CX_DBGC;
+    gBoard.cx_misc     = WUJI_GPU_WINDOW_CX_MISC;
+    gBoard.gmu         = WUJI_GPU_WINDOW_GMU;
+    gBoard.gmu_ao      = WUJI_GPU_WINDOW_GMU_AO;
+    gBoard.gpucc       = WUJI_GPU_WINDOW_GPUCC;
+    gBoard.gcc         = WUJI_GPU_WINDOW_GCC;
+    gBoard.smmu        = WUJI_GPU_WINDOW_SMMU;
+    gBoard.cmd_db      = WUJI_GPU_WINDOW_CMD_DB;
+    gBoard.smem        = WUJI_GPU_WINDOW_SMEM;
+    gBoard.zap         = WUJI_GPU_WINDOW_ZAP;
+    gBoard.qfprom      = WUJI_GPU_WINDOW_QFPROM;
+    gBoard.rsc_drv2    = WUJI_GPU_WINDOW_RSC_DRV2;
+    gBoard.aoss_msgram = WUJI_GPU_WINDOW_AOSS_MSGRAM;
+    gBoard.ipcc        = WUJI_GPU_WINDOW_IPCC;
+    gBoard.tsens_tm    = WUJI_GPU_WINDOW_TSENS_TM;
+
+    const Adreno830Window llcc[Adreno830LlccWindows] = WUJI_GPU_WINDOW_LLCC;
+    for (unsigned i = 0; i < Adreno830LlccWindows; ++i) gBoard.llcc[i] = llcc[i];
+
+    gBoard.chip_id = WUJI_GPU_CHIP_ID;
+    gBoard.soc_id  = WUJI_GPU_SOC_ID;
+
+    gBoard.irq_gpu         = WUJI_GPU_IRQ_GPU;
+    gBoard.irq_cx_host     = WUJI_GPU_IRQ_CX_HOST;
+    gBoard.irq_hfi         = WUJI_GPU_IRQ_HFI;
+    gBoard.irq_gmu         = WUJI_GPU_IRQ_GMU;
+    gBoard.irq_smmu_global = WUJI_GPU_IRQ_SMMU_GLOBAL;
+    const uint32_t cbs[4]  = WUJI_GPU_IRQ_SMMU_CB;
+    for (unsigned i = 0; i < 4u; ++i) gBoard.irq_smmu_cb[i] = cbs[i];
+    gBoard.irq_scm_waitq   = WUJI_GPU_IRQ_SCM_WAITQ;
+
+    gBoard.sid_gpu  = WUJI_GPU_SID_GPU;
+    gBoard.sid_lpac = WUJI_GPU_SID_LPAC;
+    gBoard.sid_gmu  = WUJI_GPU_SID_GMU;
+    gBoard.slot_gpu = 0u;
+    gBoard.slot_lpac = 3u;
+    gBoard.slot_gmu = 1u;
+    gBoard.cb_gpu   = 0u;
+    gBoard.cb_gmu   = 2u;
+    gBoard.smmu_actlr = 0x303u;
+    gBoard.pool_mib   = 128u; /* 128 MiB pool: plenty for S0..S8 without starving iPadOS */
+
+    gBoard.qfprom_speedbin_offset = WUJI_GPU_QFPROM_SPEEDBIN_OFFSET;
+    gBoard.speedbin_shift         = WUJI_GPU_SPEEDBIN_BIT_OFFSET;
+    gBoard.speedbin_bits          = WUJI_GPU_SPEEDBIN_BITS;
+
+    const uint32_t speed[WUJI_GPU_BIN_COUNT]   = WUJI_GPU_BIN_SPEED;
+    const uint32_t initial[WUJI_GPU_BIN_COUNT] = WUJI_GPU_BIN_INITIAL;
+    const uint32_t skuCnt[WUJI_GPU_BIN_COUNT]  = WUJI_GPU_BIN_SKU_COUNT;
+    const uint32_t sku[WUJI_GPU_BIN_COUNT][4]  = WUJI_GPU_BIN_SKU;
+    for (unsigned i = 0; i < WUJI_GPU_BIN_COUNT; ++i) {
+        gBoard.levels[i]        = kBinLevels[i];
+        gBoard.level_count[i]   = kBinCounts[i];
+        gBoard.initial_level[i] = uint8_t(initial[i]);
+        gBoard.bin_speed[i]     = speed[i];
+        gBoard.bin_sku_count[i] = skuCnt[i];
+        for (unsigned k = 0; k < Adreno830BinSkus; ++k) gBoard.bin_sku[i][k] = sku[i][k];
+    }
+    gBoard.common_level_count = WUJI_GPU_COMMON_LEVEL_COUNT;
+
+    gBoard.ddr_kbps   = wujiGpuDdrKbps;
+    gBoard.ddr_levels = uint8_t(WUJI_GPU_DDR_KBPS_COUNT);
+    const uint32_t cnoc[2] = WUJI_GPU_CNOC_LEVELS;
+    gBoard.cnoc_levels[0] = cnoc[0];
+    gBoard.cnoc_levels[1] = cnoc[1];
+
+    gBoard.gmu_count = WUJI_GPU_GMU_COUNT;
+    const uint32_t gmuKhz[WUJI_GPU_GMU_COUNT]  = WUJI_GPU_GMU_KHZ;
+    const uint32_t gmuVlvl[WUJI_GPU_GMU_COUNT] = WUJI_GPU_GMU_VLVL;
+    for (unsigned i = 0; i < WUJI_GPU_GMU_COUNT; ++i) {
+        gBoard.gmu_khz[i]  = gmuKhz[i];
+        gBoard.gmu_vlvl[i] = gmuVlvl[i];
+    }
+
+    gBoard.ubwc_mode         = WUJI_GPU_UBWC_MODE;
+    gBoard.min_access_length = WUJI_GPU_MIN_ACCESS_LENGTH;
+    gBoard.highest_bank_bit  = WUJI_GPU_HIGHEST_BANK_BIT;
+
+    gBoard.gmu_fw = makeFw(native_adreno_firmware_image, native_adreno_firmware_image_size, WUJI_GPU_FW_GMU_SHA256);
+    gBoard.sqe_fw = makeFw(native_adreno_sqe_firmware_image, native_adreno_sqe_firmware_image_size, WUJI_GPU_FW_SQE_SHA256);
+    gBoard.aqe_fw = makeFw(native_adreno_aqe_firmware_image, native_adreno_aqe_firmware_image_size, WUJI_GPU_FW_AQE_SHA256);
+    gBoard.zap_fw = makeFw(native_adreno_zap_image, native_adreno_zap_image_size, WUJI_GPU_FW_ZAP_SHA256);
+
+    Adreno830ParseKnobs(&gBoard, bootArgGetter, nullptr);
+    gBoard.knobs.profile = gProfileOverride;
+    gBoard.knobs.trace   = 1u; /* Capture compact stage+register+SMC trace into COM4 ring */
+    gBoard.knobs.status  = 2u;
+    gBoardInit = true;
+}
+
+void gpuStepWorker(void *, wait_result_t)
+{
+    const uint8_t target = __atomic_load_n(&gWorkerTarget, __ATOMIC_ACQUIRE);
+    initBoardOnce();
+    const IOReturn rc = adreno830_step_to(&gBoard, target);
+    __atomic_store_n(&gLastResult, int32_t(rc), __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gRunCount, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWorkerBusy, 0u, __ATOMIC_RELEASE);
+}
+
+} /* namespace */
+
+/* Strong overrides for Adreno830Status.cpp's weak BootProgress trace hooks */
+extern "C" int boot_progress_trace_enabled(void)
+{
+    return 1;
+}
+
+extern "C" void boot_progress_trace(const char *text)
+{
+    traceAppend(text);
+}
+
+extern "C" int wuji_gpu_set_profile(uint32_t profile)
+{
+    if (profile > 1u) return -2;
+    if (adreno830_completed_stages() > 0u || __atomic_load_n(&gWorkerBusy, __ATOMIC_ACQUIRE)) return -1;
+    gProfileOverride = profile;
+    if (gBoardInit) gBoard.knobs.profile = profile;
+    return 0;
+}
+
+extern "C" int wuji_gpu_trigger_stage(uint8_t target_stage)
+{
+    if (target_stage > 8u) return -2;
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gWorkerBusy, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return -1;
+    __atomic_store_n(&gWorkerTarget, target_stage, __ATOMIC_RELEASE);
+    thread_t th = nullptr;
+    if (kernel_thread_start(gpuStepWorker, nullptr, &th) != KERN_SUCCESS) {
+        __atomic_store_n(&gWorkerBusy, 0u, __ATOMIC_RELEASE);
+        return -3;
+    }
+    thread_deallocate(th);
+    return 0;
+}
+
+extern "C" size_t wuji_gpu_drain_trace(char *out, size_t max_len)
+{
+    if (!out || max_len < 2u) return 0u;
+    size_t written = 0u;
+    traceLockAcquire();
+    while (gTraceTail != gTraceHead && written + 1u < max_len) {
+        out[written++] = gTraceBuf[gTraceTail % kTraceCap];
+        gTraceTail++;
+    }
+    traceLockRelease();
+    out[written] = '\0';
+    return written;
+}
+
+extern "C" void wuji_gpu_trace_counts(uint32_t *lines, uint32_t *dropped)
+{
+    traceLockAcquire();
+    if (lines) *lines = gTraceLines;
+    if (dropped) *dropped = gTraceDropped;
+    traceLockRelease();
+}
+
+extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
+{
+    if (!out || max_len < 64u) return 0u;
+    const Adreno830Status &st = adreno830_status;
+    const uint32_t busy = __atomic_load_n(&gWorkerBusy, __ATOMIC_ACQUIRE);
+    const int32_t  lastRc = __atomic_load_n(&gLastResult, __ATOMIC_ACQUIRE);
+    const uint8_t  done = adreno830_completed_stages();
+    uint32_t tl = 0, td = 0;
+    wuji_gpu_trace_counts(&tl, &td);
+
+    size_t n = 0u;
+    int r = snprintf(out + n, max_len - n,
+        "\r\n[wuji-gpu] A840v2(0x%08x) prof=%u done=%u/9 busy=%u target=S%u rc=0x%08x state=%u stage=S%u step=%u reason=%u\r\n"
+        "  soc=%u feat=0x%x sbin=0x%x fw=(gmu=%llu sqe=%llu aqe=%llu zap=%llu) trace=%u/%u\r\n",
+        WUJI_GPU_CHIP_ID, (unsigned)gProfileOverride, (unsigned)done, (unsigned)busy,
+        (unsigned)__atomic_load_n(&gWorkerTarget, __ATOMIC_RELAXED),
+        (unsigned)lastRc, (unsigned)st.state, (unsigned)st.stage, (unsigned)st.step, (unsigned)st.reason,
+        (unsigned)st.soc_id, (unsigned)st.feature_code, (unsigned)st.speed_bin,
+        (unsigned long long)native_adreno_firmware_image_size,
+        (unsigned long long)native_adreno_sqe_firmware_image_size,
+        (unsigned long long)native_adreno_aqe_firmware_image_size,
+        (unsigned long long)native_adreno_zap_image_size,
+        (unsigned)tl, (unsigned)td);
+    if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+
+    if (st.state == A830Failed || st.ioreturn != 0) {
+        r = snprintf(out + n, max_len - n,
+            "  FAIL: ior=0x%08x reg=0x%llx val=0x%llx exp=0x%llx\r\n",
+            (unsigned)st.ioreturn, (unsigned long long)st.reg,
+            (unsigned long long)st.value, (unsigned long long)st.expect);
+        if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+    }
+
+    /* Stage timings S0..S8 */
+    r = snprintf(out + n, max_len - n,
+        "  us: S0=%u S1=%u S2=%u S3=%u S4=%u S5=%u S6=%u S7=%u S8=%u\r\n",
+        (unsigned)st.stage_us[0], (unsigned)st.stage_us[1], (unsigned)st.stage_us[2],
+        (unsigned)st.stage_us[3], (unsigned)st.stage_us[4], (unsigned)st.stage_us[5],
+        (unsigned)st.stage_us[6], (unsigned)st.stage_us[7], (unsigned)st.stage_us[8]);
+    if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+
+    /* Include formatted status rows from adreno830_status */
+    for (unsigned i = 0; i < Adreno830StatusRows && n + 80u < max_len; ++i) {
+        if (st.rows[i][0]) {
+            r = snprintf(out + n, max_len - n, "  | %s\r\n", st.rows[i]);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+    }
+    return n;
+}

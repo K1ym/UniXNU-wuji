@@ -10,6 +10,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include "wuji_usb_cdc_proto.h"
+#include "wuji_gpu_board.h"
 
 /* XNU kernel console ring buffer (bsd/sys/msgbuf.h) */
 struct wuji_xnu_msgbuf {
@@ -702,6 +703,34 @@ usb_handle_console_cmd(char ch)
 			usb_flush_before_reset(50U);
 			psci_system_reset();
 		}
+		break;
+	}
+	case WUJI_CMD_GPU_STATUS: {
+		static char gbuf[2048];
+		size_t n = wuji_gpu_format_status(gbuf, sizeof(gbuf));
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, gbuf, n);
+		size_t tn = wuji_gpu_drain_trace(gbuf, sizeof(gbuf));
+		if (tn > 0U) (void)wuji_log_ring_write(&gUsb.ring, gbuf, tn);
+		break;
+	}
+	case WUJI_CMD_GPU_TRACE: {
+		static char tbuf[2048];
+		size_t tn = wuji_gpu_drain_trace(tbuf, sizeof(tbuf));
+		if (tn > 0U) (void)wuji_log_ring_write(&gUsb.ring, tbuf, tn);
+		else usb_ring_puts("\r\n[wuji-gpu] (trace empty)\r\n");
+		break;
+	}
+	case WUJI_CMD_GPU_STEP: {
+		int rc = wuji_gpu_trigger_stage((uint8_t)cmd.arg0);
+		snprintf(line, sizeof(line), "\r\n[wuji-gpu] trigger S%d -> rc=%d (0=started -1=busy -2=bad)\r\n",
+		    (int)cmd.arg0, rc);
+		usb_ring_puts(line);
+		break;
+	}
+	case WUJI_CMD_GPU_PROFILE: {
+		int rc = wuji_gpu_set_profile((uint32_t)cmd.arg0);
+		snprintf(line, sizeof(line), "\r\n[wuji-gpu] set profile=%d -> rc=%d\r\n", (int)cmd.arg0, rc);
+		usb_ring_puts(line);
 		break;
 	}
 	case WUJI_CMD_HELP:
