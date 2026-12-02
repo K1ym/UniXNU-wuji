@@ -14,7 +14,14 @@
 #include "WujiGpuInputs.h"
 
 #include <kern/thread.h>
+#include "NativeAdrenoMemory.h"
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
+#include <machine/machine_routines.h>
+extern "C" uint64_t gPhysBase, gPhysSize;
 #include <libkern/libkern.h>
 #include <string.h>
 
@@ -154,7 +161,7 @@ void initBoardOnce()
     gBoard.cb_gpu   = 0u;
     gBoard.cb_gmu   = 2u;
     gBoard.smmu_actlr = 0x303u;
-    gBoard.pool_mib   = 128u; /* 128 MiB pool: plenty for S0..S8 without starving iPadOS */
+    gBoard.pool_mib   = 256u; /* 128 MiB pool: plenty for S0..S8 without starving iPadOS */
 
     gBoard.qfprom_speedbin_offset = WUJI_GPU_QFPROM_SPEEDBIN_OFFSET;
     gBoard.speedbin_shift         = WUJI_GPU_SPEEDBIN_BIT_OFFSET;
@@ -328,4 +335,58 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
         }
     }
     return n;
+}
+
+/* Provide /chosen/memory-map/GpuAddon to kern_exec.c native_gpu_addon_install()
+ * (exact match to UniXNU/drivers/RamBlock/NativeRamBlock.cpp when RamBlock is not linked). */
+extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes)
+{
+    if (!data || !bytes) return 0;
+    *data = nullptr;
+    *bytes = 0;
+    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    if (!map) return 0;
+    OSData *range = OSDynamicCast(OSData, map->getProperty("GpuAddon"));
+    uint64_t physical = 0, size = 0;
+    if (range && range->getLength() == 16) {
+        memcpy(&physical, range->getBytesNoCopy(), 8);
+        memcpy(&size, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+    }
+    map->release();
+    if (!size || size > (UINT64_C(64) << 20) || (physical & 4095) ||
+        physical < gPhysBase || size > gPhysSize || physical - gPhysBase > gPhysSize - size) {
+        return 0;
+    }
+    *data = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
+    if (!*data) return 0;
+    *bytes = size;
+    return 1;
+}
+
+extern "C" void wuji_gpu_boot_autostart(void)
+{
+    uint32_t auto_en = 0;
+    if (!PE_parse_boot_argn("wuji-gpu-auto", &auto_en, sizeof(auto_en)) || auto_en != 1u) {
+        return;
+    }
+    uint32_t prof = 1u; /* annibale safe 3-OPP profile (live-verified 11/11 in 195 ms) */
+    if (PE_parse_boot_argn("wuji-gpu-profile", &prof, sizeof(prof)) && prof <= 1u) {
+        gProfileOverride = prof;
+    } else {
+        gProfileOverride = 1u;
+    }
+    initBoardOnce();
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gWorkerBusy, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    __atomic_store_n(&gWorkerTarget, 10u, __ATOMIC_RELEASE);
+    const IOReturn rc = adreno830_step_to(&gBoard, 10u);
+    __atomic_store_n(&gLastResult, (int32_t)rc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWorkerBusy, 0u, __ATOMIC_RELEASE);
+    uint32_t pool_m = 0, used_m = 0, imp = 0;
+    NativeAdrenoMemory::usage(&pool_m, &used_m, &imp);
+    kprintf("wuji: gpu-auto: prof=%u done=%u/11 rc=0x%08x state=%u pool=%uM\n",
+            (unsigned)gProfileOverride, (unsigned)adreno830_completed_stages(),
+            (unsigned)rc, (unsigned)adreno830_status.state, (unsigned)pool_m);
 }

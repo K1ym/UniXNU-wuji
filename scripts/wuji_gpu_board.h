@@ -25,6 +25,9 @@ size_t wuji_gpu_drain_trace(char *out, size_t max_len);
 /* Total trace lines captured and dropped so far. */
 void   wuji_gpu_trace_counts(uint32_t *lines, uint32_t *dropped);
 
+/* Auto-start GPU S0..S10 at early boot if boot-arg wuji-gpu-auto=1 is set. */
+void   wuji_gpu_boot_autostart(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,40 @@
+From: UniXNU-wuji
+Subject: Enable boot-time GPU addon extraction & bindfs mount on Wuji UFS/tmpfs /private/var
+
+Moves native_gpu_addon_* outside XNU_OWNER_DATA_MOUNT and invokes
+native_gpu_addon_prepare() immediately after wuji_var_prepare() when gpu-addon=1.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7202,6 +7202,7 @@
+ uint64_t native_owner_data_seed_base, native_owner_data_seed_size;
+ uint8_t native_owner_data_seed_sha256[32];
+ char native_owner_data_device_path[64];
++#endif /* XNU_OWNER_DATA_MOUNT */
+ 
+ /* Boot-time read-only union views of owner-provided GPU addon content over sealed system directories, mounted after the Data mount and
+  * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
+@@ -7678,6 +7679,7 @@
+ 	native_ls_store_drop(p, scratch);
+ }
+ 
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+  * them into the Data volume, where SystemAppMigrator installs them during the first-boot data migration; until then only the
+  * placeholders in /System/Library/AppPlaceholders exist and the widgets of those apps stay blank. The owner Data mount hides the OS
+@@ -8194,6 +8196,14 @@
+ 		if (wuji_var_error != 0) {
+ 			panic("wuji /private/var preparation failed: %d", wuji_var_error);
+ 		}
++		native_gpu_addon_prepare(p, (user_addr_t)scratch_addr);
++		if (native_gpu_addon_files >= 0 || native_gpu_addon_stage != 0) {
++			printf("wuji: gpu-addon: files=%d wr=%d same=%d fail=%d err=%d ext=%d/%d dmn=%d/%d\n",
++			    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
++			    native_gpu_addon_failed, native_gpu_addon_error,
++			    native_gpu_addon_stage, native_gpu_addon_status,
++			    native_gpu_addon2_stage, native_gpu_addon2_status);
++		}
+ 	}
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
