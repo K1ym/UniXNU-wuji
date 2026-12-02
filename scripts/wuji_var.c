@@ -864,6 +864,7 @@ wuji_print_proc_snapshot(void)
 extern void wuji_display_get_stats(uint32_t *frames, uint32_t *vsync_arm, uint32_t *vsync_sent);
 extern void wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_events);
 extern void wuji_input_dump_summary(void);
+extern void wuji_usb_cdc_dump_summary(void);
 
 static uint32_t
 wuji_get_var_free_mb(uint32_t *total_mb_out, uint32_t *bsize_out)
@@ -1318,6 +1319,7 @@ wuji_hb_callback(thread_call_param_t param0 __unused, thread_call_param_t param1
 		    (unsigned)tch_f, (unsigned)tch_a, (unsigned)btn_e);
 		if (t_sec == 15U) {
 			wuji_input_dump_summary();
+			wuji_usb_cdc_dump_summary();
 		}
 		if (t_sec == 15U && (processor_avail_count < 8U || smp_t != 0xffU || smp_i != 0xffU)) {
 		printf("wuji: smp-diag: step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d\n",

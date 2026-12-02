@@ -148,7 +148,9 @@ struct WujiInputState {
 	struct wuji_thp_frame_meta failMeta;
 	volatile uint32_t thpOkFrames;
 	volatile uint32_t thpTornDrops;
+	volatile uint32_t thpDupDrops;
 	volatile uint32_t lastReadUs;
+	uint64_t lastHidSendNs;
 	/* r38 GENI SE_DMA physically contiguous buffers (16 KiB each) */
 	IOBufferMemoryDescriptor *dmaTxDesc;
 	IOBufferMemoryDescriptor *dmaRxDesc;
@@ -1134,7 +1136,10 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					}
 				} else {
 					bool is_new = !gIn.hasThpSeq || (meta.head_seq != gIn.lastThpSeq);
-					if (is_new) {
+					if (!is_new) {
+						/* r40 stopgap: skip duplicate head_seq frames cleanly so warmup & backboardd never flood */
+						__atomic_fetch_add(&gIn.thpDupDrops, 1U, __ATOMIC_RELAXED);
+					} else {
 						gIn.lastThpSeq = meta.head_seq;
 						gIn.hasThpSeq = true;
 						gIn.lastMeta = meta;
@@ -1154,25 +1159,31 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		}
 
 		if (rc >= 0) {
+			bool transition = (frame.count > 0U && !gIn.hadTouch) || (frame.count == 0U && gIn.hadTouch);
 			if (frame.count > 0U || gIn.hadTouch) {
-				/* Real monotonic 100 us RelativeScanTime from mach_absolute_time() */
 				uint64_t now_ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-				uint16_t st = (uint16_t)((now_ns / 100000ULL) & 0xFFFFU);
-				if (gIn.hasScanTime && st == gIn.scanTime) {
-					st = (uint16_t)(st + 1U);
-				}
-				gIn.scanTime = st;
-				gIn.hasScanTime = true;
+				/* r40 stopgap: always emit Down/Up transitions immediately; cap sustained Move <= 120 Hz (>= 8 ms)
+				 * and remain 100% silent while idle so backboardd never floods! */
+				bool allow = transition || (now_ns - gIn.lastHidSendNs >= 8000000ULL);
+				if (allow) {
+					uint16_t st = (uint16_t)((now_ns / 100000ULL) & 0xFFFFU);
+					if (gIn.hasScanTime && st == gIn.scanTime) {
+						st = (uint16_t)(st + 1U);
+					}
+					gIn.scanTime = st;
+					gIn.hasScanTime = true;
+					gIn.lastHidSendNs = now_ns;
 
-				uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
-				wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
-				(void)wuji_hid_input_send_touch(hid, rpt);
-				__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
-				__atomic_store_n(&gIn.tchActive, frame.count, __ATOMIC_RELAXED);
-				gIn.lastSentFrame = frame;
-				gIn.hadTouch = (frame.count > 0U);
-				gIn.prevTouchCnt = frame.count;
+					uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
+					wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
+					(void)wuji_hid_input_send_touch(hid, rpt);
+					__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
+					__atomic_store_n(&gIn.tchActive, frame.count, __ATOMIC_RELAXED);
+					gIn.lastSentFrame = frame;
+					gIn.hadTouch = (frame.count > 0U);
+					gIn.prevTouchCnt = frame.count;
+				}
 			}
 		}
 	}
@@ -1436,7 +1447,7 @@ wuji_input_dump_summary(void)
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
-	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u\n",
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
@@ -1444,6 +1455,7 @@ wuji_input_dump_summary(void)
 	    (int)gIn.thp.last_idle_maxd,
 	    (unsigned)gIn.thp.last_touch_x, (unsigned)gIn.thp.last_touch_y,
 	    (unsigned)__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gIn.thpDupDrops, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED),
 	    (unsigned)gIn.failMeta.fail_reason,
 	    (unsigned)gIn.failMeta.head_seq,

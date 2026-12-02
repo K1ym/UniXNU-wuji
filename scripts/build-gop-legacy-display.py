@@ -441,14 +441,23 @@ subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', gen
 input_hw_src = scripts_dir / 'wuji_input_hw.cpp'
 input_hw_obj = OUT / 'wuji_input_hw.o'
 compile_kernel_cpp_extra(input_hw_src, input_hw_obj, ['-I', str(geni_dir)])
-print('PASS: WujiHidInput 21H461 207-slot ABI + GT9976N + QcomGeniSpi compiled cleanly')
+
+usb_proto_src = scripts_dir / 'wuji_usb_cdc_proto.c'
+usb_proto_obj = OUT / 'wuji_usb_cdc_proto.o'
+subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', usb_proto_src, '-o', usb_proto_obj,
+                '-g0', '-O2', '-fno-builtin', '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror'], check=True)
+
+usb_cdc_src = scripts_dir / 'wuji_usb_cdc.cpp'
+usb_cdc_obj = OUT / 'wuji_usb_cdc.o'
+compile_kernel_cpp_extra(usb_cdc_src, usb_cdc_obj, [])
+print('PASS: WujiHidInput + GT9976N + QcomGeniSpi + DWC3 USB CDC-ACM compiled cleanly')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 subprocess.run([
     'xcrun', 'libtool', '-static', '-o', archive,
     late, OUT / 'original-bindings.o', gop_late, probe_obj, aks_late, keystore_obj, stub_obj,
-    hid_late, hid_bind_obj, proto_obj, geni_obj, input_hw_obj,
+    hid_late, hid_bind_obj, proto_obj, geni_obj, input_hw_obj, usb_proto_obj, usb_cdc_obj,
 ], check=True)
 early = OUT / 'libNativeLegacyDisplay.a'
 early.unlink(missing_ok=True)

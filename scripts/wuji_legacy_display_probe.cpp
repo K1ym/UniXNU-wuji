@@ -25,6 +25,7 @@ extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescrip
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
 extern "C" void native_keystore_probe(void);
 extern "C" void wuji_input_schedule_probe(void);
+extern "C" void wuji_usb_cdc_schedule_probe(void);
 extern "C" volatile uint32_t native_keyevents_stage;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile uint32_t native_aks_opens;
@@ -491,6 +492,7 @@ native_legacy_display_late_probe(void)
 {
 	native_keystore_probe();
 	wuji_input_schedule_probe();
+	wuji_usb_cdc_schedule_probe();
 
 	IOService *display = pendingLegacyDisplay;
 	if (!display) {

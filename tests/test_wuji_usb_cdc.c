@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Host ASan+UBSan unit tests for SM8850 DWC3 High-Speed USB CDC-ACM console (r40-usb). */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "wuji_usb_cdc_proto.c"
+
+static void
+test_descriptors(void)
+{
+	uint8_t dev[WUJI_USB_DEV_DESC_LEN];
+	wuji_usb_cdc_get_device_desc(dev);
+	assert(dev[0] == 18U && dev[1] == USB_DT_DEVICE);
+	assert(dev[4] == 0x02U && dev[7] == 64U); /* CDC class, EP0 MPS=64 */
+	assert(rd_le16(dev + 8) == WUJI_USB_VID && rd_le16(dev + 10) == WUJI_USB_PID);
+
+	uint8_t qual[WUJI_USB_QUAL_DESC_LEN];
+	wuji_usb_cdc_get_qualifier_desc(qual);
+	assert(qual[0] == 10U && qual[1] == USB_DT_DEVICE_QUALIFIER && qual[7] == 64U);
+
+	/* HS config: 67 B total, 2 interfaces, CDC functional descriptors + Bulk MPS=512 */
+	uint8_t cfg[WUJI_USB_CFG_DESC_LEN];
+	wuji_usb_cdc_get_config_desc(true, USB_DT_CONFIG, cfg);
+	assert(cfg[0] == 9U && cfg[1] == USB_DT_CONFIG);
+	assert(rd_le16(cfg + 2) == WUJI_USB_CFG_DESC_LEN);
+	assert(cfg[4] == 2U && cfg[5] == 1U);
+	/* Walk every sub-descriptor inside the 67B bundle to verify structural integrity */
+	size_t off = 0, if_cnt = 0, ep_cnt = 0, cs_cnt = 0;
+	uint16_t bulk_in_mps = 0, bulk_out_mps = 0;
+	while (off < WUJI_USB_CFG_DESC_LEN) {
+		uint8_t blen = cfg[off];
+		uint8_t btype = cfg[off + 1];
+		assert(blen >= 4U && off + blen <= WUJI_USB_CFG_DESC_LEN);
+		if (btype == 0x04U) if_cnt++;
+		else if (btype == 0x24U) cs_cnt++;
+		else if (btype == 0x05U) {
+			ep_cnt++;
+			if (cfg[off + 2] == WUJI_USB_EP_BLK_IN_ADDR)  bulk_in_mps  = rd_le16(cfg + off + 4);
+			if (cfg[off + 2] == WUJI_USB_EP_BLK_OUT_ADDR) bulk_out_mps = rd_le16(cfg + off + 4);
+		}
+		off += blen;
+	}
+	assert(off == WUJI_USB_CFG_DESC_LEN);
+	assert(if_cnt == 2U && cs_cnt == 4U && ep_cnt == 3U);
+	assert(bulk_in_mps == 512U && bulk_out_mps == 512U);
+
+	/* FS config: Bulk MPS=64 */
+	wuji_usb_cdc_get_config_desc(false, USB_DT_OTHER_SPEED_CONFIG, cfg);
+	assert(cfg[1] == USB_DT_OTHER_SPEED_CONFIG);
+	assert(rd_le16(cfg + 57) == 64U && rd_le16(cfg + 64) == 64U);
+
+	/* Strings 0..3 */
+	uint8_t sbuf[64];
+	assert(wuji_usb_cdc_get_string_desc(0, sbuf, sizeof(sbuf)) == 4U && rd_le16(sbuf + 2) == 0x0409U);
+	size_t s1 = wuji_usb_cdc_get_string_desc(1, sbuf, sizeof(sbuf));
+	assert(s1 == 2U + 6U * 2U && sbuf[2] == 'U' && sbuf[3] == 0U);
+	assert(wuji_usb_cdc_get_string_desc(2, sbuf, sizeof(sbuf)) > 10U);
+	assert(wuji_usb_cdc_get_string_desc(3, sbuf, sizeof(sbuf)) > 10U);
+	assert(wuji_usb_cdc_get_string_desc(9, sbuf, sizeof(sbuf)) == 0U);
+}
+
+static void
+test_ep0_control(void)
+{
+	struct wuji_usb_cdc_state st;
+	struct wuji_usb_setup_pkt req;
+	struct wuji_ep0_result res;
+	wuji_usb_cdc_state_init(&st);
+
+	/* GET_DESCRIPTOR(DEVICE, len=8) */
+	uint8_t raw_getdev[8] = { 0x80, USB_REQ_GET_DESCRIPTOR, 0x00, USB_DT_DEVICE, 0x00, 0x00, 0x08, 0x00 };
+	wuji_usb_parse_setup(raw_getdev, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_DATA_IN && res.length == 8U && res.data[1] == USB_DT_DEVICE);
+
+	/* SET_ADDRESS(11) */
+	uint8_t raw_addr[8] = { 0x00, USB_REQ_SET_ADDRESS, 11, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	wuji_usb_parse_setup(raw_addr, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_STATUS_IN && st.address == 11U && st.set_addr_pending == 1U);
+
+	/* SET_CONFIGURATION(1) */
+	uint8_t raw_cfg1[8] = { 0x00, USB_REQ_SET_CONFIGURATION, 1, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	wuji_usb_parse_setup(raw_cfg1, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_STATUS_IN && st.configured == 1U && st.set_cfg_changed == 1U);
+
+	/* CDC SET_LINE_CODING (921600 8N1) */
+	uint8_t raw_setlc[8] = { 0x21, CDC_REQ_SET_LINE_CODING, 0x00, 0x00, 0x00, 0x00, 7, 0x00 };
+	wuji_usb_parse_setup(raw_setlc, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_DATA_OUT && res.length == 7U);
+	uint8_t lc_in[7] = { 0x00, 0x10, 0x0E, 0x00, 0x00, 0x00, 0x08 }; /* 921600 */
+	assert(wuji_usb_cdc_handle_data_out(&st, lc_in, sizeof(lc_in)));
+	assert(st.line_coding.dwDTERate == 921600U && st.line_coding.bDataBits == 8U);
+
+	/* CDC GET_LINE_CODING readback */
+	uint8_t raw_getlc[8] = { 0xA1, CDC_REQ_GET_LINE_CODING, 0x00, 0x00, 0x00, 0x00, 7, 0x00 };
+	wuji_usb_parse_setup(raw_getlc, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_DATA_IN && res.length == 7U && rd_le32(res.data) == 921600U);
+
+	/* CDC SET_CONTROL_LINE_STATE (DTR=1, RTS=1) */
+	uint8_t raw_dtr1[8] = { 0x21, CDC_REQ_SET_CONTROL_LINE_STATE, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	wuji_usb_parse_setup(raw_dtr1, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_STATUS_IN && st.dtr == 1U && st.rts == 1U && st.dtr_rose == 1U);
+
+	/* Unknown vendor request -> STALL */
+	uint8_t raw_bad[8] = { 0xC0, 0xFE, 0, 0, 0, 0, 4, 0 };
+	wuji_usb_parse_setup(raw_bad, &req);
+	wuji_usb_cdc_handle_setup(&st, &req, &res);
+	assert(res.action == WUJI_EP0_STALL);
+}
+
+static void
+test_log_ring(void)
+{
+	static struct wuji_log_ring r;
+	wuji_log_ring_init(&r);
+	assert(wuji_log_ring_available(&r) == 0U);
+
+	const char *msg = "wuji: usb-cdc online\n";
+	assert(wuji_log_ring_write(&r, msg, strlen(msg)) == strlen(msg));
+	assert(wuji_log_ring_available(&r) == strlen(msg));
+	char out[64];
+	size_t n = wuji_log_ring_read(&r, out, sizeof(out));
+	assert(n == strlen(msg) && memcmp(out, msg, n) == 0 && wuji_log_ring_available(&r) == 0U);
+
+	/* Wrap-around & overflow > 64 KiB keeps newest 65,536 bytes */
+	static uint8_t chunk[40000];
+	for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = (uint8_t)((i * 7U + 3U) & 0xFFU);
+	wuji_log_ring_write(&r, chunk, sizeof(chunk));
+	static uint8_t chunk2[40000];
+	for (size_t i = 0; i < sizeof(chunk2); i++) chunk2[i] = (uint8_t)((i * 13U + 1U) & 0xFFU);
+	wuji_log_ring_write(&r, chunk2, sizeof(chunk2));
+	assert(wuji_log_ring_available(&r) == WUJI_USB_LOG_RING_SIZE);
+	assert(r.dropped == 80000U - WUJI_USB_LOG_RING_SIZE);
+
+	static uint8_t rb[WUJI_USB_LOG_RING_SIZE];
+	assert(wuji_log_ring_read(&r, rb, sizeof(rb)) == WUJI_USB_LOG_RING_SIZE);
+	/* Tail 40,000 bytes must match chunk2 verbatim */
+	assert(memcmp(rb + (WUJI_USB_LOG_RING_SIZE - 40000U), chunk2, 40000U) == 0);
+	assert(wuji_log_ring_available(&r) == 0U);
+}
+
+static void
+test_smmu_and_trb(void)
+{
+	uint32_t smr[16], s2cr[16], sctlr[80];
+	memset(smr, 0, sizeof(smr));
+	memset(s2cr, 0, sizeof(s2cr));
+	memset(sctlr, 0, sizeof(sctlr));
+
+	/* Pre-occupied: UFS (slot 0, bank 79, SID=0x100), QUP4 (slot 1, bank 78, SID=0x523), OS CB (bank 77, SCTLR=1) */
+	smr[0] = 0x80000100U; s2cr[0] = 79U;
+	smr[1] = 0x80000523U; s2cr[1] = 78U;
+	sctlr[77] = 1U;
+
+	struct wuji_smmu_plan p = wuji_smmu_plan_bypass_slot(0x40U, smr, s2cr, 16U, sctlr, 80U);
+	assert(p.ok && !p.reuse && p.slot == 2U && p.bank == 76U);
+
+	/* Re-plan after installing SID=0x40 -> cleanly reuses slot 2 / bank 76 */
+	smr[2] = 0x80000040U; s2cr[2] = 76U;
+	struct wuji_smmu_plan p2 = wuji_smmu_plan_bypass_slot(0x40U, smr, s2cr, 16U, sctlr, 80U);
+	assert(p2.ok && p2.reuse && p2.slot == 2U && p2.bank == 76U);
+
+	/* DWC3 TRB builder check */
+	struct wuji_dwc3_trb trb;
+	wuji_dwc3_trb_fill(&trb, 0x0000000891234560ULL, 500U, DWC3_TRBCTL_NORMAL, DWC3_TRB_CTRL_LST | DWC3_TRB_CTRL_IOC);
+	assert(trb.bpl == 0x91234560U && trb.bph == 0x00000008U && trb.size == 500U);
+	assert(trb.ctrl == (DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_TRBCTL(DWC3_TRBCTL_NORMAL) | DWC3_TRB_CTRL_LST | DWC3_TRB_CTRL_IOC));
+}
+
+int
+main(void)
+{
+	test_descriptors();
+	test_ep0_control();
+	test_log_ring();
+	test_smmu_and_trb();
+	printf("wuji usb dwc3 cdc-acm + 64k ring + smmu sid=0x40 tests: ALL PASS\n");
+	return 0;
+}

@@ -1,0 +1,465 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SM8850 DWC3 High-Speed USB CDC-ACM protocol, descriptors, EP0 control state machine,
+ * 64 KiB lock-free log ring buffer, DWC3 TRB builder, and SMMU bypass slot planner. */
+#include "wuji_usb_cdc_proto.h"
+
+static inline uint16_t rd_le16(const uint8_t *p) {
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static inline uint32_t rd_le32(const uint8_t *p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void wr_le32(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+	p[2] = (uint8_t)((v >> 16) & 0xFFU);
+	p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+/* --- 64 KiB Lock-Free Ring Buffer --- */
+void
+wuji_log_ring_init(struct wuji_log_ring *r)
+{
+	if (!r) return;
+	__atomic_store_n(&r->head, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&r->tail, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&r->dropped, 0U, __ATOMIC_RELAXED);
+}
+
+size_t
+wuji_log_ring_available(const struct wuji_log_ring *r)
+{
+	if (!r) return 0U;
+	uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+	uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+	uint32_t avail = h - t;
+	return (avail > WUJI_USB_LOG_RING_SIZE) ? WUJI_USB_LOG_RING_SIZE : (size_t)avail;
+}
+
+size_t
+wuji_log_ring_write(struct wuji_log_ring *r, const void *data, size_t len)
+{
+	if (!r || !data || len == 0U) return 0U;
+	const uint8_t *src = (const uint8_t *)data;
+	/* If a single write exceeds full ring capacity, keep the newest 64 KiB tail. */
+	if (len > WUJI_USB_LOG_RING_SIZE) {
+		size_t skip = len - WUJI_USB_LOG_RING_SIZE;
+		__atomic_fetch_add(&r->dropped, (uint32_t)skip, __ATOMIC_RELAXED);
+		src += skip;
+		len = WUJI_USB_LOG_RING_SIZE;
+	}
+	uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+	uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+	uint32_t used = h - t;
+	if (used + (uint32_t)len > WUJI_USB_LOG_RING_SIZE) {
+		uint32_t overflow = (used + (uint32_t)len) - WUJI_USB_LOG_RING_SIZE;
+		__atomic_store_n(&r->tail, t + overflow, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&r->dropped, overflow, __ATOMIC_RELAXED);
+	}
+	for (size_t i = 0; i < len; i++) {
+		r->buf[(h + (uint32_t)i) & WUJI_USB_LOG_RING_MASK] = src[i];
+	}
+	__atomic_store_n(&r->head, h + (uint32_t)len, __ATOMIC_RELEASE);
+	return len;
+}
+
+size_t
+wuji_log_ring_read(struct wuji_log_ring *r, void *dst, size_t max_len)
+{
+	if (!r || !dst || max_len == 0U) return 0U;
+	uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+	uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+	uint32_t avail = h - t;
+	if (avail == 0U) return 0U;
+	if (avail > WUJI_USB_LOG_RING_SIZE) {
+		t = h - WUJI_USB_LOG_RING_SIZE;
+		avail = WUJI_USB_LOG_RING_SIZE;
+	}
+	size_t n = (avail < max_len) ? (size_t)avail : max_len;
+	uint8_t *out = (uint8_t *)dst;
+	for (size_t i = 0; i < n; i++) {
+		out[i] = r->buf[(t + (uint32_t)i) & WUJI_USB_LOG_RING_MASK];
+	}
+	__atomic_store_n(&r->tail, t + (uint32_t)n, __ATOMIC_RELEASE);
+	return n;
+}
+
+/* --- USB 2.0 High-Speed / Full-Speed CDC-ACM Descriptors --- */
+void
+wuji_usb_cdc_get_device_desc(uint8_t out[WUJI_USB_DEV_DESC_LEN])
+{
+	static const uint8_t kDev[WUJI_USB_DEV_DESC_LEN] = {
+		18,   /* bLength */
+		0x01, /* bDescriptorType = DEVICE */
+		0x00, 0x02, /* bcdUSB = 2.00 */
+		0x02, /* bDeviceClass = CDC (auto-binds Windows 10/11 usbser.sys!) */
+		0x00, /* bDeviceSubClass */
+		0x00, /* bDeviceProtocol */
+		64,   /* bMaxPacketSize0 */
+		(uint8_t)(WUJI_USB_VID & 0xFFU), (uint8_t)(WUJI_USB_VID >> 8),
+		(uint8_t)(WUJI_USB_PID & 0xFFU), (uint8_t)(WUJI_USB_PID >> 8),
+		0x00, 0x01, /* bcdDevice = 1.00 */
+		1,    /* iManufacturer */
+		2,    /* iProduct */
+		3,    /* iSerialNumber */
+		1     /* bNumConfigurations */
+	};
+	for (size_t i = 0; i < WUJI_USB_DEV_DESC_LEN; i++) out[i] = kDev[i];
+}
+
+void
+wuji_usb_cdc_get_qualifier_desc(uint8_t out[WUJI_USB_QUAL_DESC_LEN])
+{
+	static const uint8_t kQual[WUJI_USB_QUAL_DESC_LEN] = {
+		10,   /* bLength */
+		0x06, /* bDescriptorType = DEVICE_QUALIFIER */
+		0x00, 0x02, /* bcdUSB = 2.00 */
+		0x02, /* bDeviceClass = CDC */
+		0x00, 0x00,
+		64,   /* bMaxPacketSize0 */
+		1,    /* bNumConfigurations */
+		0
+	};
+	for (size_t i = 0; i < WUJI_USB_QUAL_DESC_LEN; i++) out[i] = kQual[i];
+}
+
+void
+wuji_usb_cdc_get_config_desc(bool high_speed, uint8_t desc_type,
+                             uint8_t out[WUJI_USB_CFG_DESC_LEN])
+{
+	uint16_t bulk_mps = high_speed ? 512U : 64U;
+	uint8_t  int_ival = high_speed ? 9U   : 16U;
+	const uint8_t cfg[WUJI_USB_CFG_DESC_LEN] = {
+		/* Configuration Descriptor (9 B) */
+		9, desc_type, (uint8_t)(WUJI_USB_CFG_DESC_LEN & 0xFFU), 0x00,
+		2,    /* bNumInterfaces (Comm + Data) */
+		1,    /* bConfigurationValue */
+		0,    /* iConfiguration */
+		0xC0, /* bmAttributes: Self-Powered */
+		50,   /* bMaxPower: 100 mA */
+
+		/* Interface 0: CDC Communication / ACM (9 B) */
+		9, 0x04, 0, 0, 1, 0x02, 0x02, 0x00, 0,
+
+		/* CDC Header Functional Descriptor (5 B) */
+		5, 0x24, 0x00, 0x10, 0x01,
+
+		/* CDC Call Management Functional Descriptor (5 B) */
+		5, 0x24, 0x01, 0x00, 1,
+
+		/* CDC ACM Functional Descriptor (4 B): supports Line Coding & Control Line State */
+		4, 0x24, 0x02, 0x02,
+
+		/* CDC Union Functional Descriptor (5 B): Master=0, Slave=1 */
+		5, 0x24, 0x06, 0, 1,
+
+		/* Endpoint 0x81: Interrupt IN (7 B) */
+		7, 0x05, WUJI_USB_EP_INT_IN_ADDR, 0x03, 16, 0x00, int_ival,
+
+		/* Interface 1: CDC Data (9 B) */
+		9, 0x04, 1, 0, 2, 0x0A, 0x00, 0x00, 0,
+
+		/* Endpoint 0x82: Bulk IN (7 B) */
+		7, 0x05, WUJI_USB_EP_BLK_IN_ADDR, 0x02,
+		(uint8_t)(bulk_mps & 0xFFU), (uint8_t)(bulk_mps >> 8), 0,
+
+		/* Endpoint 0x02: Bulk OUT (7 B) */
+		7, 0x05, WUJI_USB_EP_BLK_OUT_ADDR, 0x02,
+		(uint8_t)(bulk_mps & 0xFFU), (uint8_t)(bulk_mps >> 8), 0
+	};
+	for (size_t i = 0; i < WUJI_USB_CFG_DESC_LEN; i++) out[i] = cfg[i];
+}
+
+size_t
+wuji_usb_cdc_get_string_desc(uint8_t index, uint8_t *out, size_t max_len)
+{
+	if (!out || max_len < 4U) return 0U;
+	if (index == 0U) {
+		/* Language ID: US English 0x0409 */
+		out[0] = 4U; out[1] = USB_DT_STRING; out[2] = 0x09U; out[3] = 0x04U;
+		return 4U;
+	}
+	const char *str = NULL;
+	if (index == 1U) str = "UniXNU";
+	else if (index == 2U) str = "Wuji XNU Debug Console";
+	else if (index == 3U) str = "WUJI-SM8850";
+	else return 0U;
+
+	size_t slen = 0;
+	while (str[slen] != '\0') slen++;
+	size_t total = 2U + slen * 2U;
+	if (total > max_len || total > 254U) return 0U;
+	out[0] = (uint8_t)total;
+	out[1] = USB_DT_STRING;
+	for (size_t i = 0; i < slen; i++) {
+		out[2U + i * 2U]      = (uint8_t)str[i];
+		out[2U + i * 2U + 1U] = 0U;
+	}
+	return total;
+}
+
+/* --- EP0 Standard & CDC-ACM Control Request Handler --- */
+void
+wuji_usb_cdc_state_init(struct wuji_usb_cdc_state *st)
+{
+	if (!st) return;
+	for (size_t i = 0; i < sizeof(*st); i++) ((uint8_t *)st)[i] = 0;
+	st->high_speed               = 1U;
+	st->line_coding.dwDTERate    = 115200U;
+	st->line_coding.bCharFormat  = 0U;
+	st->line_coding.bParityType  = 0U;
+	st->line_coding.bDataBits    = 8U;
+}
+
+void
+wuji_usb_cdc_state_reset(struct wuji_usb_cdc_state *st)
+{
+	if (!st) return;
+	uint8_t hs = st->high_speed;
+	wuji_usb_cdc_state_init(st);
+	st->high_speed = hs;
+}
+
+void
+wuji_usb_parse_setup(const uint8_t raw[8], struct wuji_usb_setup_pkt *out)
+{
+	if (!raw || !out) return;
+	out->bmRequestType = raw[0];
+	out->bRequest      = raw[1];
+	out->wValue        = rd_le16(raw + 2);
+	out->wIndex        = rd_le16(raw + 4);
+	out->wLength       = rd_le16(raw + 6);
+}
+
+void
+wuji_usb_cdc_handle_setup(struct wuji_usb_cdc_state *st,
+                          const struct wuji_usb_setup_pkt *req,
+                          struct wuji_ep0_result *res)
+{
+	if (!st || !req || !res) return;
+	res->action = WUJI_EP0_STALL;
+	res->length = 0U;
+	st->set_addr_pending = 0U;
+	st->set_cfg_changed  = 0U;
+	st->dtr_rose         = 0U;
+	st->pending_out_req  = 0U;
+	st->pending_out_len  = 0U;
+
+	uint8_t req_type = req->bmRequestType & 0x60U; /* 0x00=Standard, 0x20=Class */
+	uint8_t dir_in   = req->bmRequestType & 0x80U;
+
+	if (req_type == 0x00U) {
+		switch (req->bRequest) {
+		case USB_REQ_GET_DESCRIPTOR: {
+			if (!dir_in) return;
+			uint8_t dt  = (uint8_t)(req->wValue >> 8);
+			uint8_t idx = (uint8_t)(req->wValue & 0xFFU);
+			size_t len = 0;
+			if (dt == USB_DT_DEVICE) {
+				wuji_usb_cdc_get_device_desc(res->data);
+				len = WUJI_USB_DEV_DESC_LEN;
+			} else if (dt == USB_DT_CONFIG) {
+				wuji_usb_cdc_get_config_desc(st->high_speed != 0U, USB_DT_CONFIG, res->data);
+				len = WUJI_USB_CFG_DESC_LEN;
+			} else if (dt == USB_DT_OTHER_SPEED_CONFIG) {
+				wuji_usb_cdc_get_config_desc(st->high_speed == 0U, USB_DT_OTHER_SPEED_CONFIG, res->data);
+				len = WUJI_USB_CFG_DESC_LEN;
+			} else if (dt == USB_DT_DEVICE_QUALIFIER) {
+				wuji_usb_cdc_get_qualifier_desc(res->data);
+				len = WUJI_USB_QUAL_DESC_LEN;
+			} else if (dt == USB_DT_STRING) {
+				len = wuji_usb_cdc_get_string_desc(idx, res->data, sizeof(res->data));
+			}
+			if (len == 0U) return;
+			if (req->wLength < len) len = req->wLength;
+			res->action = WUJI_EP0_DATA_IN;
+			res->length = (uint16_t)len;
+			return;
+		}
+		case USB_REQ_SET_ADDRESS: {
+			if (dir_in || req->wLength != 0U || req->wValue > 127U) return;
+			st->address          = (uint8_t)(req->wValue & 0x7FU);
+			st->set_addr_pending = 1U;
+			res->action          = WUJI_EP0_STATUS_IN;
+			return;
+		}
+		case USB_REQ_SET_CONFIGURATION: {
+			if (dir_in || req->wLength != 0U) return;
+			uint8_t cfg = (uint8_t)(req->wValue & 0xFFU);
+			if (cfg != 0U && cfg != 1U) return;
+			if (st->configured != cfg) {
+				st->configured      = cfg;
+				st->set_cfg_changed = 1U;
+				if (cfg == 0U) { st->dtr = 0U; st->rts = 0U; }
+			}
+			res->action = WUJI_EP0_STATUS_IN;
+			return;
+		}
+		case USB_REQ_GET_CONFIGURATION: {
+			if (!dir_in || req->wLength < 1U) return;
+			res->data[0] = st->configured;
+			res->action  = WUJI_EP0_DATA_IN;
+			res->length  = 1U;
+			return;
+		}
+		case USB_REQ_GET_STATUS: {
+			if (!dir_in || req->wLength < 2U) return;
+			uint8_t recip = req->bmRequestType & 0x1FU;
+			/* Device: Self-Powered (bit 0 = 1); Interface/Endpoint: 0 */
+			res->data[0] = (recip == 0U) ? 0x01U : 0x00U;
+			res->data[1] = 0x00U;
+			res->action  = WUJI_EP0_DATA_IN;
+			res->length  = 2U;
+			return;
+		}
+		case USB_REQ_GET_INTERFACE: {
+			if (!dir_in || req->wLength < 1U) return;
+			res->data[0] = 0U;
+			res->action  = WUJI_EP0_DATA_IN;
+			res->length  = 1U;
+			return;
+		}
+		case USB_REQ_SET_INTERFACE:
+		case USB_REQ_CLEAR_FEATURE:
+		case USB_REQ_SET_FEATURE: {
+			if (dir_in || req->wLength != 0U) return;
+			res->action = WUJI_EP0_STATUS_IN;
+			return;
+		}
+		default:
+			return;
+		}
+	}
+
+	if (req_type == 0x20U) {
+		/* CDC-ACM Class Requests */
+		switch (req->bRequest) {
+		case CDC_REQ_SET_LINE_CODING: {
+			if (dir_in || req->wLength != 7U) return;
+			st->pending_out_req = CDC_REQ_SET_LINE_CODING;
+			st->pending_out_len = 7U;
+			res->action         = WUJI_EP0_DATA_OUT;
+			res->length         = 7U;
+			return;
+		}
+		case CDC_REQ_GET_LINE_CODING: {
+			if (!dir_in || req->wLength < 7U) return;
+			wr_le32(res->data + 0, st->line_coding.dwDTERate);
+			res->data[4] = st->line_coding.bCharFormat;
+			res->data[5] = st->line_coding.bParityType;
+			res->data[6] = st->line_coding.bDataBits;
+			res->action  = WUJI_EP0_DATA_IN;
+			res->length  = 7U;
+			return;
+		}
+		case CDC_REQ_SET_CONTROL_LINE_STATE: {
+			if (dir_in || req->wLength != 0U) return;
+			uint8_t new_dtr = (req->wValue & 0x01U) ? 1U : 0U;
+			uint8_t new_rts = (req->wValue & 0x02U) ? 1U : 0U;
+			if (!st->dtr && new_dtr) {
+				st->dtr_rose = 1U;
+			}
+			st->dtr = new_dtr;
+			st->rts = new_rts;
+			res->action = WUJI_EP0_STATUS_IN;
+			return;
+		}
+		case CDC_REQ_SEND_BREAK: {
+			if (dir_in || req->wLength != 0U) return;
+			res->action = WUJI_EP0_STATUS_IN;
+			return;
+		}
+		default:
+			return;
+		}
+	}
+}
+
+bool
+wuji_usb_cdc_handle_data_out(struct wuji_usb_cdc_state *st,
+                             const uint8_t *buf, size_t len)
+{
+	if (!st || !buf) return false;
+	if (st->pending_out_req == CDC_REQ_SET_LINE_CODING && len >= 7U) {
+		st->line_coding.dwDTERate   = rd_le32(buf);
+		st->line_coding.bCharFormat = buf[4];
+		st->line_coding.bParityType = buf[5];
+		st->line_coding.bDataBits   = buf[6];
+		st->pending_out_req = 0U;
+		st->pending_out_len = 0U;
+		return true;
+	}
+	st->pending_out_req = 0U;
+	st->pending_out_len = 0U;
+	return false;
+}
+
+/* --- DWC3 TRB Builder --- */
+void
+wuji_dwc3_trb_fill(struct wuji_dwc3_trb *trb, uint64_t dma_addr,
+                   uint32_t len, uint32_t trbctl, uint32_t extra_flags)
+{
+	if (!trb) return;
+	trb->bpl  = (uint32_t)(dma_addr & 0xFFFFFFFFULL);
+	trb->bph  = (uint32_t)(dma_addr >> 32);
+	trb->size = len & 0x00FFFFFFU;
+	trb->ctrl = DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_TRBCTL(trbctl) | extra_flags;
+}
+
+/* --- SM8850 apps-smmu@15000000 Pure Bypass Slot Planner --- */
+struct wuji_smmu_plan
+wuji_smmu_plan_bypass_slot(uint32_t sid,
+                           const uint32_t *smr_table,
+                           const uint32_t *s2cr_table,
+                           uint32_t smr_count,
+                           const uint32_t *cb_sctlr,
+                           uint32_t bank_count)
+{
+	struct wuji_smmu_plan plan = { false, false, 0U, 0U };
+	if (!smr_table || !s2cr_table || !cb_sctlr || smr_count == 0U || bank_count < 2U) {
+		return plan;
+	}
+	if (smr_count > 128U) smr_count = 128U;
+	if (bank_count > 128U) bank_count = 128U;
+
+	for (uint32_t attempt = 0; attempt < 16U && attempt < bank_count - 1U; attempt++) {
+		uint32_t bank = bank_count - 1U - attempt;
+		if ((cb_sctlr[bank] & 1U) != 0U) continue; /* CB already active with Stage-1 MMU enabled */
+
+		uint32_t slot = 0xFFFFFFFFU;
+		bool reuse = false;
+		bool bad = false;
+		uint32_t matches = 0U;
+		for (uint32_t i = 0; i < smr_count; i++) {
+			uint32_t smr = smr_table[i];
+			if ((smr & 0x80000000U) == 0U) {
+				if (slot == 0xFFFFFFFFU) slot = i;
+				continue;
+			}
+			uint32_t s2cr = s2cr_table[i];
+			uint32_t mask = (smr >> 16) & 0x7FFFU;
+			bool match = (((smr ^ sid) & 0xFFFFU & ~mask) == 0U);
+			bool our_bank = (((s2cr >> 16) & 3U) == 0U && (s2cr & 0xFFU) == bank);
+			if (match) {
+				matches++;
+				if (matches > 1U || mask != 0U || !our_bank) {
+					bad = true;
+					break;
+				}
+				reuse = true;
+				slot = i;
+			} else if (our_bank) {
+				/* Bank already owned by another device (e.g., UFS or QUP4 SID=0x523) */
+				bad = true;
+				break;
+			}
+		}
+		if (bad || slot == 0xFFFFFFFFU) continue;
+		plan.ok    = true;
+		plan.reuse = reuse;
+		plan.slot  = slot;
+		plan.bank  = bank;
+		return plan;
+	}
+	return plan;
+}
