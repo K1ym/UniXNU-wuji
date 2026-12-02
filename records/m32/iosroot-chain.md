@@ -730,3 +730,12 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - Strict 7-byte `"BOOTFB!"` + CR/LF match; mandatory SPMI obsrvr readback verify (`rb == want && ((rb>>1)&0x7f) == 0x02`) — refuses reboot on any mismatch; flushes USB 50ms then executes `PSCI_SYSTEM_RESET (0x84000009)` via `smc #0`.
 - **Verification**: 10/10 host ASan+UBSan suites PASS (`test_wuji_goodix_hid` 90/90 PASS, `test_wuji_usb_cdc` commands + `BOOTFB!` + readback reject PASS).
 - **Artifacts**: `kernel.macho` `ff68f43207f04f11e5608f9cc60245874ca9f107dab1fd4efb6070230c56b9c1`, `payload.img` `8d976b711fcaae332dcfd438668d6e3c04ad1ad3254d722d65c1f3441f226c99`.
+
+### r42 (Touch Accuracy & Sensitivity Root Fix: GT9976N TX-Major 28x44 Transpose + Per-TX-Column OLED CMR)
+- **Live COM4 Root-Cause Evidence**: Single-finger top-left hold on `r41` lit linear indices `44, 88, 89, 132, 133`, proving GT9976N THP4 mutual matrix memory is **TX-major** (`raw[tx * 44 + rx]`, 28 TX rows x 44 RX cols, `stride=44`), NOT `44x28` (`stride=28`). Slicing with `stride=28` shattered 1 finger into 4 phantom contacts across the screen and split `3x3` blobs.
+- **Implementation (`wuji_goodix_proto.h/.c`, `wuji_input_hw.cpp`, zero SPI/DMA/USB changes)**:
+  - Added `wuji_goodix_transpose_thp_tx_major()` converting `raw[tx*44 + rx]` into display-aligned `grid[rx*28 + tx]` (`tx=0..27 -> X=0..1600`, `rx=0..43 -> Y=0..2560`, portrait top-left `(0,0)`).
+  - Added Phase 2b per-TX-column median CMR (44-cell median per TX drive line, clamped to `+/-140`) to cancel rolling OLED scan bands without hiding fingertips or palms.
+  - Tuned default hysteresis to `press_peak=145 / release_peak=75 / instant_peak=220` (live real finger peak `233..289` confirms on frame 1).
+- **Verification**: ASan+UBSan `test_wuji_goodix_hid` 96/96 PASS (including exact live top-left index replay -> 1 instant contact at `~(124,27)`, and `+125` TX-column OLED band cancellation with 0 palm drops) + `test_wuji_usb_cdc` ALL PASS.
+- **Artifacts**: `kernel.macho` `61af4fc8f8bbd94fbcf8115cf72e5154f3c2cbd122b09b68f5b1c1e9a5119997`, `payload.img` `144881f80d4b2a1daa78fa30426d2ae11aba0b39e31c20b03d333f8647bd020c`, `boot-r42.img` `9d764f1d9e2ad2b5db052d4d02c306eb04737404a2b8eacce5c59333349b4c45`.

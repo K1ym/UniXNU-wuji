@@ -77,12 +77,13 @@ struct wuji_goodix_version {
 /* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
-#define WUJI_THP_PRESS_PEAK       175
-#define WUJI_THP_RELEASE_PEAK     96
-#define WUJI_THP_INSTANT_PEAK     260  /* >=260 & >=3 cells -> 1-frame instant; 175..259 & >=2 cells -> 2-frame (~16 ms) */
-#define WUJI_THP_PRESS_SUM3X3     280
-#define WUJI_THP_RELEASE_SUM3X3   140
-#define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 100 when computing trimmed common-mode background mean */
+#define WUJI_THP_PRESS_PEAK       145
+#define WUJI_THP_RELEASE_PEAK     75
+#define WUJI_THP_INSTANT_PEAK     220  /* >=220 & >=3 cells -> 1-frame instant; 145..219 & >=2 cells -> 2-frame (~16 ms) */
+#define WUJI_THP_PRESS_SUM3X3     240
+#define WUJI_THP_RELEASE_SUM3X3   120
+#define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 120 when computing trimmed common-mode background mean */
+#define WUJI_THP_COL_CMR_CLAMP    140  /* per-TX-line column CMR clamp (cancels rolling OLED scan bands without hiding palms) */
 #define WUJI_THP_REBAL_CM_LIMIT   150  /* persistent |cm_offset| > 150 triggers baseline recalibration */
 #define WUJI_THP_REBAL_JUMP_CELL  120  /* >25% of cells with |net| > 120 triggers immediate recalibration */
 #define WUJI_THP_REBAL_FINGERS    5U   /* >=5 simultaneous contacts for >=15 frames triggers recalibration */
@@ -218,6 +219,8 @@ bool     wuji_goodix_validate_thp_frame(const uint8_t *frame_buf, size_t frame_l
 const int16_t *wuji_goodix_extract_thp_mutual_ex(const uint8_t *frame_buf, size_t frame_len,
                                                  uint8_t rows, uint8_t cols,
                                                  struct wuji_thp_frame_meta *meta_out);
+void     wuji_goodix_transpose_thp_tx_major(const int16_t *src_tx_major, int16_t *dst_rx_major,
+                                            uint8_t tx_cnt, uint8_t rx_cnt);
 const int16_t *wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
                                               uint8_t rows, uint8_t cols);
 void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);

@@ -451,6 +451,25 @@ wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t frame_len,
 	return wuji_goodix_extract_thp_mutual_ex(frame_buf, frame_len, rows, cols, NULL);
 }
 
+/* Verified live on TB324ZC GT9976N (r41 COM4 top-left hold): raw THP4 mutual matrix is stored in
+ * TX-major order src[tx * rx_cnt + rx] (28 TX drive rows x 44 RX sense cols, stride=44).
+ * Transpose into display-aligned RX-major dst[rx * tx_cnt + tx] (44 rows Y x 28 cols X) so a
+ * single finger forms one compact 3x2 blob with (tx=0..27 -> X=0..1600, rx=0..43 -> Y=0..2560). */
+void
+wuji_goodix_transpose_thp_tx_major(const int16_t *src_tx_major, int16_t *dst_rx_major,
+                                   uint8_t tx_cnt, uint8_t rx_cnt)
+{
+	if (!src_tx_major || !dst_rx_major || tx_cnt == 0U || rx_cnt == 0U) {
+		return;
+	}
+	for (uint8_t tx = 0; tx < tx_cnt; tx++) {
+		const int16_t *tx_row = src_tx_major + (size_t)tx * (size_t)rx_cnt;
+		for (uint8_t rx = 0; rx < rx_cnt; rx++) {
+			dst_rx_major[(size_t)rx * (size_t)tx_cnt + (size_t)tx] = tx_row[rx];
+		}
+	}
+}
+
 void
 wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols)
 {
@@ -650,7 +669,33 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 	}
 	t->last_cm_offset = cm_offset;
 
-	/* Apply CMR: net[i] = diff[i] - cm_offset; gather Top-5 cells & jump-cell stats */
+	/* Apply global CMR: net[i] = diff[i] - cm_offset */
+	for (size_t i = 0; i < n; i++) {
+		t->net_scratch[i] -= cm_offset;
+	}
+
+	/* Phase 2b: Per-TX-line (column) Common-Mode Rejection
+	 * GT9976N excites one TX line (col c = 0..27) while sampling all 44 RX sensors (row r = 0..43),
+	 * so OLED display scan / power ripple adds a constant offset along one TX column. Taking the
+	 * 44-cell column median (immune to 3..6-cell fingertips) clamped to +/-WUJI_THP_COL_CMR_CLAMP
+	 * eliminates rolling TX scan bands while preserving fingertips and full-screen palms. */
+	if (t->rows >= 16U) {
+		for (uint8_t c = 0; c < t->cols; c++) {
+			for (uint8_t r = 0; r < t->rows; r++) {
+				t->med_scratch[r] = t->net_scratch[(size_t)r * t->cols + c];
+			}
+			int32_t col_cm = thp_median_i32(t->med_scratch, t->rows);
+			if (col_cm > WUJI_THP_COL_CMR_CLAMP) col_cm = WUJI_THP_COL_CMR_CLAMP;
+			if (col_cm < -WUJI_THP_COL_CMR_CLAMP) col_cm = -WUJI_THP_COL_CMR_CLAMP;
+			if (col_cm != 0) {
+				for (uint8_t r = 0; r < t->rows; r++) {
+					t->net_scratch[(size_t)r * t->cols + c] -= col_cm;
+				}
+			}
+		}
+	}
+
+	/* Gather Top-5 cells & jump-cell stats after global + per-TX-column CMR */
 	int32_t max_abs_net = 0;
 	int32_t max_pos_net = 0;
 	size_t  jump_cells = 0;
@@ -658,8 +703,7 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 	for (uint8_t r = 0; r < t->rows; r++) {
 		for (uint8_t c = 0; c < t->cols; c++) {
 			size_t idx = (size_t)r * t->cols + c;
-			int32_t net = t->net_scratch[idx] - cm_offset;
-			t->net_scratch[idx] = net;
+			int32_t net = t->net_scratch[idx];
 			if (net > max_pos_net) max_pos_net = net;
 			int32_t an = thp_i32_abs(net);
 			if (an > max_abs_net) max_abs_net = an;

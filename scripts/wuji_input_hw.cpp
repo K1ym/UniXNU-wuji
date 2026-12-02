@@ -136,6 +136,7 @@ struct WujiInputState {
 	uint8_t spiTx[8208];
 	uint8_t spiRx[8208];
 	uint8_t thpBuf[8192];
+	int16_t thpGridBuf[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 	uint16_t lastThpSeq;
 	uint16_t knownThpLen;
 	bool hasThpSeq;
@@ -1122,9 +1123,11 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				(void)gt_spi_write(gIn.ic.frame_addr, &zero, 1U);
 
 				struct wuji_thp_frame_meta meta;
-				const int16_t *grid = wuji_goodix_extract_thp_mutual_ex(
-				    gIn.thpBuf, read_cap, gIn.thp.rows, gIn.thp.cols, &meta);
-				if (!grid) {
+				uint8_t tx_cnt = gIn.thp.cols ? gIn.thp.cols : 28U;
+				uint8_t rx_cnt = gIn.thp.rows ? gIn.thp.rows : 44U;
+				const int16_t *raw_grid = wuji_goodix_extract_thp_mutual_ex(
+				    gIn.thpBuf, read_cap, tx_cnt, rx_cnt, &meta);
+				if (!raw_grid) {
 					/* Torn/invalid frame: preserve current active contacts (rc stays -1 -> NO bogus lift-up!) */
 					if (meta.fail_reason == WUJI_THP_FAIL_SEQ) {
 						__atomic_fetch_add(&gIn.thpTornDrops, 1U, __ATOMIC_RELAXED);
@@ -1145,7 +1148,8 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 						gIn.hasThpSeq = true;
 						gIn.lastMeta = meta;
 						__atomic_fetch_add(&gIn.thpOkFrames, 1U, __ATOMIC_RELAXED);
-						rc = wuji_thp_tracker_process(&gIn.thp, grid, WUJI_THP_PRESS_PEAK, &frame);
+						wuji_goodix_transpose_thp_tx_major(raw_grid, gIn.thpGridBuf, tx_cnt, rx_cnt);
+						rc = wuji_thp_tracker_process(&gIn.thp, gIn.thpGridBuf, WUJI_THP_PRESS_PEAK, &frame);
 						if (rc > 0 && (gIn.swapXy || gIn.invertX || gIn.invertY)) {
 							for (uint8_t i = 0; i < frame.count; i++) {
 								uint16_t dx = frame.pts[i].x, dy = frame.pts[i].y;

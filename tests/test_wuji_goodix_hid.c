@@ -521,7 +521,7 @@ main(void)
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
 		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0);
 		/* Idle noise +/-109 everywhere -> MUST produce 0 touches */
-		for (size_t i = 0; i < 44U * 28U; i++) g[i] = (int16_t)(9970 + ((i & 1U) ? 109 : -109));
+		for (uint8_t r = 0; r < 44U; r++) for (uint8_t c = 0; c < 28U; c++) g[(size_t)r * 28U + c] = (int16_t)(9970 + (((r ^ c) & 1U) ? 109 : -109));
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(tr.last_idle_maxd == 109);
 
@@ -641,6 +641,60 @@ main(void)
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0 && f41.count == 0U);
 		assert(t41.baseline[22U * 28U + 14U] == 9950 - 300);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 90/90 PASS\n");
+	/* 16. r42: TX-major (28x44) -> RX-major (44x28) transpose + live top-left replay + per-TX-line OLED CMR */
+	{
+		static struct wuji_thp_tracker t42;
+		static int16_t raw_tx[28U * 44U];
+		static int16_t grid_rx[44U * 28U];
+		struct wuji_touch_frame f42;
+		wuji_thp_tracker_init(&t42, 44U, 28U);
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0);
+		assert(t42.base_ready == 1U);
+
+		/* 16a. Replay exact live r41 top-left hold linear indices (44, 88, 89, 132, 133):
+		 * Under wrong stride=28 this shattered into 4 phantom fingers; with TX-major transpose
+		 * it MUST produce EXACTLY 1 instant contact near top-left (X~124, Y~27)! */
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		raw_tx[44]  = 10000 - 233; /* tx=1, rx=0 */
+		raw_tx[88]  = 10000 - 276; /* tx=2, rx=0 */
+		raw_tx[89]  = 10000 - 281; /* tx=2, rx=1 */
+		raw_tx[132] = 10000 - 274; /* tx=3, rx=0 */
+		raw_tx[133] = 10000 - 259; /* tx=3, rx=1 */
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1);
+		assert(f42.count == 1U);
+		assert(f42.pts[0].x >= 60U && f42.pts[0].x <= 180U);
+		assert(f42.pts[0].y <= 80U);
+		assert(t42.top5[0].c == 2U && t42.top5[0].r == 1U && t42.top5[0].net == 281);
+
+		/* Lift finger */
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
+
+		/* 16b. Rolling TX-line OLED scan band (+125 across all 44 RX cells of tx=12) ->
+		 * MUST cancel completely to idle_maxd=0, palm_drops=0, rebal=0, count=0! */
+		uint32_t palm_before = t42.palm_drops;
+		uint32_t rebal_before = t42.rebal_count;
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		for (uint8_t rx = 0; rx < 44U; rx++) raw_tx[12U * 44U + rx] = 10000 - 125;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
+		assert(t42.last_idle_maxd == 0 && t42.palm_drops == palm_before && t42.rebal_count == rebal_before);
+
+		/* 16c. Real finger directly ON TOP of a +125 rolling TX-line OLED band (tx=12, rx=20) ->
+		 * MUST still detect cleanly as 1 contact with 0 palm drops! */
+		raw_tx[12U * 44U + 20U] = 10000 - 125 - 250;
+		raw_tx[12U * 44U + 19U] = 10000 - 125 - 140;
+		raw_tx[12U * 44U + 21U] = 10000 - 125 - 140;
+		raw_tx[11U * 44U + 20U] = 10000 - 130;
+		raw_tx[13U * 44U + 20U] = 10000 - 130;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
+		assert(t42.palm_drops == palm_before);
+	}
+	printf("goodix gt9976n + buttons + apple hid tests: 96/96 PASS\n");
 	return 0;
 }
