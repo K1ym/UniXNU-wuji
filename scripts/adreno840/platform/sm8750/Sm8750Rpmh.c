@@ -449,7 +449,7 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     r->config = rd(c, RscConfig);
     uint32_t major = (r->hardware >> 16) & 0xff, ntcs = (r->config >> (6 * RscDrvId)) & 0x3f;
     uint32_t ncmd = (r->config >> 27) & 0x1f;
-    if ((major != 2 && major != 3) || ntcs < 3 || ntcs > 16 || ncmd < 3 || ncmd > 16 || n > ncmd)
+    if (major < 2 || major > 5 || ntcs < 3 || ntcs > 31 || ncmd < 3 || ncmd > 31 || n > ncmd)
         return Sm8750RpmhUnsupported;
     /* Linux rpmh_rsc_reg_offset_ver_2_7 / _ver_3_0 */
     const Layout l = major == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20} : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};

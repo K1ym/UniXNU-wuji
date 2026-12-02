@@ -1205,9 +1205,12 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     Sm8750RpmhHostInit(&d->host,&d->drv2_io,&d->rpmh);
     int rc=Sm8750RpmhHostRails(&d->host,int(b->knobs.rails));
     recordTcs(d->host.last);
-    if(rc!=Sm8750RpmhOk)
+    if(rc!=Sm8750RpmhOk) {
+        adreno830_status.aux[2]=(uint64_t(d->host.last.hardware)<<32)|uint64_t(d->host.last.config);
+        adreno830_status.aux[3]=(uint64_t(d->host.last.reg)<<32)|uint64_t(d->host.last.value);
         return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
                       rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
+    }
     /* GCC/GPU_CC power-up (4.2.1). */
     d->power_io={nullptr,powerRead,powerWrite,powerDelay};
     d->power={};

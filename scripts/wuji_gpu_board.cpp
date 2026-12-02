@@ -301,9 +301,13 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
 
     if (st.state == A830Failed || st.ioreturn != 0) {
         r = snprintf(out + n, max_len - n,
-            "  FAIL: ior=0x%08x reg=0x%llx val=0x%llx exp=0x%llx\r\n",
+            "  FAIL: ior=0x%08x reg=0x%llx val=0x%llx exp=0x%llx\r\n"
+            "  aux: %016llx %016llx %016llx %016llx %016llx %016llx\r\n",
             (unsigned)st.ioreturn, (unsigned long long)st.reg,
-            (unsigned long long)st.value, (unsigned long long)st.expect);
+            (unsigned long long)st.value, (unsigned long long)st.expect,
+            (unsigned long long)st.aux[0], (unsigned long long)st.aux[1],
+            (unsigned long long)st.aux[2], (unsigned long long)st.aux[3],
+            (unsigned long long)st.aux[4], (unsigned long long)st.aux[5]);
         if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
     }
 

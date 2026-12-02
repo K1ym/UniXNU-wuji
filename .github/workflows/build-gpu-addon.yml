@@ -114,9 +114,21 @@ jobs:
         run: |
           set -euo pipefail
           cd UniXNU
+          # Xcode 16.4 ld_prime omits LC_DYLD_CHAINED_FIXUPS with -undefined dynamic_lookup unless -Wl,-fixup_chains is explicit
+          python3 - <<'PY'
+          from pathlib import Path
+          bp = Path('scripts/build-turnip-darwin.py')
+          bs = bp.read_text()
+          o = "''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
+          n = "''.join('%s = %r\n' % (k, flags + (['-Wl,-fixup_chains'] if 'link_args' in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
+          assert o in bs, 'build-turnip-darwin.py link_args line not found'
+          bp.write_text(bs.replace(o, n, 1))
+          PY
           python3 scripts/build-turnip-darwin.py --target "${{ inputs.target }}"
           lib="build/mesa-tu-${{ inputs.target }}/src/freedreno/vulkan/libvulkan_freedreno.dylib"
           ls -lh "$lib"
+          otool -l "$lib" | grep -E 'cmd LC_DYLD_CHAINED_FIXUPS|cmd LC_DYLD_INFO' || true
+          otool -l "$lib" | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS'
           strings "$lib" | grep -E 'Adreno \(TM\) 840' | head -n 5
 
       - name: Build metal2vulkan Rust bridge + NativeAdrenoMetal.bundle + NGPUADD2 gpu-addon
@@ -131,6 +143,7 @@ jobs:
           if [ "${{ inputs.publish }}" = "true" ]; then
             pub_flag="--publish"
           fi
+          cp build/adreno-metal-plugin/trust.json build/wuji-out/trust.json
           python3 scripts/make-gpu-addon.py $pub_flag build/wuji-out/wuji-gpu-addon.bin
 
           # Extract CDHashes of all Mach-O binaries inside the addon for trustcache appending
