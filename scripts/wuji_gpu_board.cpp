@@ -18,6 +18,21 @@
 #include "NativeAdrenoPublish.h"
 extern "C" {
 struct NativeAdrenoOpenRecord {char name[20]; uint32_t type, macf, res, attach, foreign;};
+struct NativeAdrenoMetalDiagView {
+    uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+    char opener[3][17];
+    char reader[3][17];
+    char name_reader[17];
+    char starter[3][17];
+    char report[64];
+    char report2[64];
+    uint32_t grants;
+};
+extern struct NativeAdrenoMetalDiagView native_adreno_metal_diag;
+extern volatile uint32_t native_adreno_view_diag[6];
+extern volatile uint32_t native_adreno_ngp_stats[5];
+struct NativeAdrenoClientTextView { char name[20]; char text[64]; };
+extern struct NativeAdrenoClientTextView native_adreno_client_text[32];
 extern struct NativeAdrenoOpenRecord native_adreno_open_log[8];
 extern volatile uint32_t native_adreno_open_log_count;
 extern struct NativeAdrenoClientRecord native_adreno_client_log[64];
@@ -352,6 +367,48 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
                 r = snprintf(out + n, max_len - n, "  M%u: %s\r\n", i, mrows[i]);
                 if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
             }
+        }
+    }
+    /* Live Metal plugin markers, IOCTL/view/NGP telemetry, and per-client failure text */
+    if (n + 160u < max_len) {
+        const auto &md = native_adreno_metal_diag;
+        r = snprintf(out + n, max_len - n,
+            "  DIAG m=%u last=%u/0x%x ext=%u/0x%x(%u/%u) tun=%u vw=%u/%u/%u/%u/0x%x ngp=%u/%u/%u/%u/0x%x\r\n",
+            (unsigned)md.marks_total, (unsigned)md.last_selector, (unsigned)md.last_status,
+            (unsigned)md.ext_selector, (unsigned)md.ext_status, (unsigned)md.ext_in, (unsigned)md.ext_out,
+            (unsigned)md.tunnel_calls,
+            (unsigned)native_adreno_view_diag[0], (unsigned)native_adreno_view_diag[1],
+            (unsigned)native_adreno_view_diag[2], (unsigned)native_adreno_view_diag[3],
+            (unsigned)native_adreno_view_diag[4],
+            (unsigned)native_adreno_ngp_stats[0], (unsigned)native_adreno_ngp_stats[1],
+            (unsigned)native_adreno_ngp_stats[2], (unsigned)native_adreno_ngp_stats[3],
+            (unsigned)native_adreno_ngp_stats[4]);
+        if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        if (md.marks_total > 0u && n + 140u < max_len) {
+            const uint32_t mcnt = md.marks_total < 16u ? md.marks_total : 16u;
+            const uint32_t mstart = md.marks_total - mcnt;
+            r = snprintf(out + n, max_len - n, "  MARKS:");
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+            for (uint32_t k = 0; k < mcnt && n + 12u < max_len; ++k) {
+                r = snprintf(out + n, max_len - n, " %x", (unsigned)md.marks[(mstart + k) & 15u]);
+                if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+            }
+            r = snprintf(out + n, max_len - n, "\r\n");
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+        if (md.report[0] && n + 80u < max_len) {
+            r = snprintf(out + n, max_len - n, "  RPT: %.63s\r\n", md.report);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+        if (md.report2[0] && n + 80u < max_len) {
+            r = snprintf(out + n, max_len - n, "  RPT2: %.63s\r\n", md.report2);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
+        for (unsigned i = 0; i < 32u && n + 96u < max_len; ++i) {
+            const auto &ct = native_adreno_client_text[i];
+            if (!ct.name[0] || !ct.text[0]) continue;
+            r = snprintf(out + n, max_len - n, "  CTXT %s: %.63s\r\n", ct.name, ct.text);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
         }
     }
     const uint32_t ocnt = native_adreno_open_log_count;

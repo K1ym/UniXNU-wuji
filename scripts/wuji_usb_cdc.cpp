@@ -706,7 +706,7 @@ usb_handle_console_cmd(char ch)
 		break;
 	}
 	case WUJI_CMD_GPU_STATUS: {
-		static char gbuf[2048];
+		static char gbuf[4096];
 		size_t n = wuji_gpu_format_status(gbuf, sizeof(gbuf));
 		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, gbuf, n);
 		size_t tn = wuji_gpu_drain_trace(gbuf, sizeof(gbuf));

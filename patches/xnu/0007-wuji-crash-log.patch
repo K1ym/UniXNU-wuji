@@ -1,0 +1,42 @@
+From: UniXNU-wuji
+Subject: Log backboardd/SpringBoard/MobileSafari fatal exceptions and exit reasons to console
+
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -127,6 +127,15 @@ handle_ux_exception(thread_t                    thread,
+ 	/* Translate exception and code to signal type */
+ 	int ux_signal = ux_exception(exception, code, subcode);
+ 
++	if (strncmp(p->p_comm, "backboardd", 10) == 0 ||
++	    strncmp(p->p_comm, "SpringBoard", 11) == 0 ||
++	    strncmp(p->p_comm, "MobileSafari", 12) == 0 ||
++	    strncmp(p->p_comm, "adrenoprobed", 12) == 0) {
++		printf("wuji-exc: %s(%d) exc=%d sig=%d code=0x%llx sub=0x%llx\n",
++		    p->p_comm, proc_getpid(p), exception, ux_signal,
++		    (unsigned long long)code, (unsigned long long)subcode);
++	}
++
+ 	uthread_t ut = get_bsdthread_info(thread);
+ 
+ 	/*
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1512,6 +1512,16 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	}
+ #endif
+ 
++	if (strncmp(p->p_comm, "backboardd", 10) == 0 ||
++	    strncmp(p->p_comm, "SpringBoard", 11) == 0 ||
++	    strncmp(p->p_comm, "MobileSafari", 12) == 0 ||
++	    strncmp(p->p_comm, "adrenoprobed", 12) == 0) {
++		printf("wuji-exit: %s(%d) rv=0x%x ns=%u code=0x%llx\n",
++		    p->p_comm, proc_getpid(p), rv,
++		    exit_reason ? (unsigned)exit_reason->osr_namespace : 0u,
++		    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL);
++	}
++
+ 	/*
+ 	 * If a thread in this task has already
+ 	 * called exit(), then halt any others
