@@ -694,7 +694,34 @@ main(void)
 		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
 		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
 		assert(t42.palm_drops == palm_before);
+
+		/* Lift finger */
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
+
+		/* 16d. r43: Bright-screen bottom-bezel OLED horizontal row band (rx=41..43 offset +118 across all 28 TX) ->
+		 * 2D Row+Col CMR MUST cancel to idle_maxd=0, palm_drops=0, count=0! */
+		for (size_t i = 0; i < 28U * 44U; i++) raw_tx[i] = 10000;
+		for (uint8_t tx = 0; tx < 28U; tx++) {
+			raw_tx[(size_t)tx * 44U + 41U] = 10000 - 108;
+			raw_tx[(size_t)tx * 44U + 42U] = 10000 - 115;
+			raw_tx[(size_t)tx * 44U + 43U] = 10000 - 118;
+		}
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
+		assert(t42.last_idle_maxd == 0 && t42.palm_drops == palm_before);
+
+		/* 16e. r43: Home Indicator bottom-edge finger press (tx=14, rx=43) ON TOP of +118 rx=41..43 OLED band ->
+		 * MUST detect cleanly as 1 instant contact with Y >= 2520 (inside Home Indicator zone) and 0 palm drops! */
+		raw_tx[14U * 44U + 43U] -= 250;
+		raw_tx[13U * 44U + 43U] -= 140;
+		raw_tx[15U * 44U + 43U] -= 140;
+		raw_tx[14U * 44U + 42U] -= 160;
+		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
+		assert(f42.pts[0].y >= 2520U && t42.palm_drops == palm_before);
 	}
-	printf("goodix gt9976n + buttons + apple hid tests: 96/96 PASS\n");
+	printf("goodix gt9976n + buttons + apple hid tests: 100/100 PASS\n");
 	return 0;
 }

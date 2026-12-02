@@ -674,11 +674,27 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		t->net_scratch[i] -= cm_offset;
 	}
 
-	/* Phase 2b: Per-TX-line (column) Common-Mode Rejection
-	 * GT9976N excites one TX line (col c = 0..27) while sampling all 44 RX sensors (row r = 0..43),
-	 * so OLED display scan / power ripple adds a constant offset along one TX column. Taking the
-	 * 44-cell column median (immune to 3..6-cell fingertips) clamped to +/-WUJI_THP_COL_CMR_CLAMP
-	 * eliminates rolling TX scan bands while preserving fingertips and full-screen palms. */
+	/* Phase 2b: 2D Separable Row (RX) + Column (TX) Median Common-Mode Rejection
+	 * 1) Per-RX-row median across all 28 TX cols cancels horizontal OLED display scan waves and
+	 *    bright-screen bottom-bezel (rx=41..43) coupling that otherwise merges with Home Indicator swipes.
+	 * 2) Per-TX-col median across all 44 RX rows cancels vertical TX-line excitation ripples.
+	 * Both medians are untouched by 3x3 fingertips and 7x7 palms (3<14, 7<14, 7<22). */
+	if (t->cols >= 12U) {
+		for (uint8_t r = 0; r < t->rows; r++) {
+			size_t row_off = (size_t)r * t->cols;
+			for (uint8_t c = 0; c < t->cols; c++) {
+				t->med_scratch[c] = t->net_scratch[row_off + c];
+			}
+			int32_t row_cm = thp_median_i32(t->med_scratch, t->cols);
+			if (row_cm > WUJI_THP_ROW_CMR_CLAMP) row_cm = WUJI_THP_ROW_CMR_CLAMP;
+			if (row_cm < -WUJI_THP_ROW_CMR_CLAMP) row_cm = -WUJI_THP_ROW_CMR_CLAMP;
+			if (row_cm != 0) {
+				for (uint8_t c = 0; c < t->cols; c++) {
+					t->net_scratch[row_off + c] -= row_cm;
+				}
+			}
+		}
+	}
 	if (t->rows >= 16U) {
 		for (uint8_t c = 0; c < t->cols; c++) {
 			for (uint8_t r = 0; r < t->rows; r++) {
@@ -847,15 +863,15 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			int32_t cx_q = (int32_t)((sum_c * 256LL) / sum_w);
 			int32_t ry_q = (int32_t)((sum_r * 256LL) / sum_w);
 
-			if (c == 0U && cx_q < 128) {
-				cx_q = (cx_q > 48) ? (cx_q - 48) : 0;
-			} else if (c == (uint8_t)(t->cols - 1U) && cx_q > (int32_t)max_c_q - 128) {
-				cx_q = (cx_q + 48 < (int32_t)max_c_q) ? (cx_q + 48) : (int32_t)max_c_q;
+			if (c == 0U && cx_q < 192) {
+				cx_q = (cx_q > 96) ? (cx_q - 96) : 0;
+			} else if (c == (uint8_t)(t->cols - 1U) && cx_q > (int32_t)max_c_q - 192) {
+				cx_q = (cx_q + 96 < (int32_t)max_c_q) ? (cx_q + 96) : (int32_t)max_c_q;
 			}
-			if (r == 0U && ry_q < 128) {
-				ry_q = (ry_q > 48) ? (ry_q - 48) : 0;
-			} else if (r == (uint8_t)(t->rows - 1U) && ry_q > (int32_t)max_r_q - 128) {
-				ry_q = (ry_q + 48 < (int32_t)max_r_q) ? (ry_q + 48) : (int32_t)max_r_q;
+			if (r == 0U && ry_q < 192) {
+				ry_q = (ry_q > 96) ? (ry_q - 96) : 0;
+			} else if (r == (uint8_t)(t->rows - 1U) && ry_q > (int32_t)max_r_q - 192) {
+				ry_q = (ry_q + 96 < (int32_t)max_r_q) ? (ry_q + 96) : (int32_t)max_r_q;
 			}
 
 			uint16_t dx = 0, dy = 0;

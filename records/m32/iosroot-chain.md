@@ -739,3 +739,12 @@ which normally returns `ENOTSUP` for unsandboxed system daemons). r17 fixes `VFS
   - Tuned default hysteresis to `press_peak=145 / release_peak=75 / instant_peak=220` (live real finger peak `233..289` confirms on frame 1).
 - **Verification**: ASan+UBSan `test_wuji_goodix_hid` 96/96 PASS (including exact live top-left index replay -> 1 instant contact at `~(124,27)`, and `+125` TX-column OLED band cancellation with 0 palm drops) + `test_wuji_usb_cdc` ALL PASS.
 - **Artifacts**: `kernel.macho` `61af4fc8f8bbd94fbcf8115cf72e5154f3c2cbd122b09b68f5b1c1e9a5119997`, `payload.img` `144881f80d4b2a1daa78fa30426d2ae11aba0b39e31c20b03d333f8647bd020c`, `boot-r42.img` `9d764f1d9e2ad2b5db052d4d02c306eb04737404a2b8eacce5c59333349b4c45`.
+
+### r43 (2D Row+Col OLED CMR + 4-Edge Gesture Reach + Quiet Boot Without Screen Text Scroll)
+- **Live COM4 Diagnosis**: Bright white Home Screen / Safari UI couples horizontal row-wise OLED scan offset (`+108..+118`) onto bottom rows `rx=41..43`, which crossed `rel=79..105` and caused `palm` drops to swallow bottom Home Indicator swipes (while dark Lock Screen stayed `idle_maxd=7`).
+- **Implementation (`wuji_goodix_proto.h/.c`, `board.toml`, zero SPI/DMA/USB changes)**:
+  - Upgraded Phase 2b to **2D separable median CMR**: per-RX-row median across 28 TX cols (clamped `+/-140`) followed by per-TX-col median across 44 RX rows (clamped `+/-140`), cancelling both horizontal OLED display scan waves / bottom-bezel drift and vertical TX ripples while leaving `3x3` fingers and `7x7` palms untouched.
+  - Strengthened 4-edge gesture pull (`192/96` q8-cells) so bottom Home Indicator reaches `Y=2555..2560` and top Control Center reaches `Y=0..5`; tuned default thresholds to `155/95` (`instant=220`).
+  - Removed `-v` and `vc-text=1` from iPadOS `board.toml` `kernel_args` so the screen stays quiet without scrolling boot text while `COM4` continues streaming full `msgbufp` kernel logs.
+- **Verification**: ASan+UBSan `test_wuji_goodix_hid` 100/100 PASS (including live `+118 rx=41..43` OLED row band cancellation + bottom Home Indicator press `Y>=2520` with 0 palm drops) + `test_wuji_usb_cdc` ALL PASS + `porting-record.py check` 13 areas PASS.
+- **Artifacts**: `kernel.macho` `98e89a095fe62603d4e5bc2e035a9bfbc8a6454a506f16bc7fad024ad440d1a1`, `payload.img` `4fd4eaaa81712262f1b0f2809d452e843bf72203e451c514afd9ab24bc52cfd1`, `boot-r43.img` `50fd5902e7bd756135a50c4eabe3b61c4519b027ebbaba7c221cc8518a43f09e`.

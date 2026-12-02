@@ -77,13 +77,14 @@ struct wuji_goodix_version {
 /* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
-#define WUJI_THP_PRESS_PEAK       145
-#define WUJI_THP_RELEASE_PEAK     75
-#define WUJI_THP_INSTANT_PEAK     220  /* >=220 & >=3 cells -> 1-frame instant; 145..219 & >=2 cells -> 2-frame (~16 ms) */
-#define WUJI_THP_PRESS_SUM3X3     240
-#define WUJI_THP_RELEASE_SUM3X3   120
+#define WUJI_THP_PRESS_PEAK       155
+#define WUJI_THP_RELEASE_PEAK     95
+#define WUJI_THP_INSTANT_PEAK     220  /* >=220 & >=3 cells -> 1-frame instant; 155..219 & >=2 cells -> 2-frame (~16 ms) */
+#define WUJI_THP_PRESS_SUM3X3     250
+#define WUJI_THP_RELEASE_SUM3X3   140
 #define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 120 when computing trimmed common-mode background mean */
-#define WUJI_THP_COL_CMR_CLAMP    140  /* per-TX-line column CMR clamp (cancels rolling OLED scan bands without hiding palms) */
+#define WUJI_THP_ROW_CMR_CLAMP    140  /* per-RX-row CMR clamp (cancels horizontal OLED scan & bottom-bezel drift) */
+#define WUJI_THP_COL_CMR_CLAMP    140  /* per-TX-col CMR clamp (cancels vertical TX excitation ripples) */
 #define WUJI_THP_REBAL_CM_LIMIT   150  /* persistent |cm_offset| > 150 triggers baseline recalibration */
 #define WUJI_THP_REBAL_JUMP_CELL  120  /* >25% of cells with |net| > 120 triggers immediate recalibration */
 #define WUJI_THP_REBAL_FINGERS    5U   /* >=5 simultaneous contacts for >=15 frames triggers recalibration */
