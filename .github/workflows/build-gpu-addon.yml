@@ -42,7 +42,7 @@ jobs:
           git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
           git -C UniXNU fetch --depth=1 origin "${{ inputs.unixnu_rev }}"
           git -C UniXNU checkout --detach FETCH_HEAD
-          git -C UniXNU submodule update --init --depth=1 --             drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          git -C UniXNU submodule update --init --depth=1 --             drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
 
       - name: Install macOS build tools (glslang, shaderc, spirv-tools, bison, llvm, ninja, rust)
         shell: bash
