@@ -589,6 +589,9 @@ for a in (archive, early):
     'target': 'ipados-27.0.1-24A446',
     'arch': ARCH,
     'archive_sha256': sha(archive),
+    'source_sha256': {
+        'drivers/GopFramebuffer/NativeLegacyDisplay.cpp': sha(ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'),
+    },
     'objects': len(board_objs),
     'display_abi_sha256': sha(ABI_PATH),
     'hid_abi_sha256': sha(HID_ABI_PATH),
