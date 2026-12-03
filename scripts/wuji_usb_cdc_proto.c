@@ -537,6 +537,10 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_BOOTFB;
 			return true;
 		}
+		if (match_exact_str(buf, n, "BOOTOS!", 7U)) {
+			out->kind = WUJI_CMD_BOOTOS;
+			return true;
+		}
 		/* GPU commands: g (status+trace), g0..g8 / g <0..8> (step), gl (trace), gp <0|1> (profile) */
 		if (n == 1U && (buf[0] == 'g' || buf[0] == 'G')) {
 			out->kind = WUJI_CMD_GPU_STATUS;
@@ -611,6 +615,21 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 					out->arg0 = sw;
 					out->arg1 = ix;
 					out->arg2 = iy;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* p <phase_us> (0..99999; >=20000 disables TE sync) */
+		if ((buf[0] == 'p' || buf[0] == 'P') && (buf[1] == ' ' || buf[1] == '\t')) {
+			const char *s = buf + 1;
+			int32_t ph = -1;
+			if (parse_next_int(&s, &ph)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && ph >= 0 && ph <= 99999) {
+					out->kind = WUJI_CMD_SET_TE_PHASE;
+					out->arg0 = ph;
 					return true;
 				}
 			}

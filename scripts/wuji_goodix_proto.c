@@ -878,6 +878,9 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			wuji_touch_map_coords((uint32_t)cx_q, (uint32_t)ry_q,
 			                      max_c_q, max_r_q,
 			                      false, false, false, &dx, &dy);
+			if (r == (uint8_t)(t->rows - 1U) && dy >= 2480U) {
+				dy = WUJI_DISP_HEIGHT;
+			}
 
 			struct thp_cand item;
 			item.r_q       = (uint16_t)ry_q;
@@ -929,17 +932,29 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		if (best_ci >= 0) {
 			uint8_t ci = (uint8_t)best_ci;
 			cand_used[ci] = true;
+			uint16_t prev_weight = t->slots[s].weight;
 			t->slots[s].r_q = cands[ci].r_q;
 			t->slots[s].c_q = cands[ci].c_q;
 			t->slots[s].weight = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
 			int32_t jx = thp_i32_abs((int32_t)cands[ci].x - (int32_t)t->slots[s].smooth_x);
 			int32_t jy = thp_i32_abs((int32_t)cands[ci].y - (int32_t)t->slots[s].smooth_y);
-			if (jx + jy > 120) {
+			int32_t dist = jx + jy;
+			/* r63: Liftoff peak-drop protection + stationary pause deadband (<=12px):
+			 * keeps held finger velocity at 0 pt/s for iPadOS App Switcher pause trigger
+			 * and stops shrinking-patch centroid drift from faking a downward flick on release. */
+			bool liftoff_drop = (prev_weight >= 180U &&
+			    (int32_t)cands[ci].peak * 10 < (int32_t)prev_weight * 6 && dist < 45);
+			if (liftoff_drop || dist <= 12) {
+				/* Hold steady */
+			} else if (dist > 90) {
 				t->slots[s].smooth_x = cands[ci].x;
 				t->slots[s].smooth_y = cands[ci].y;
+			} else if (dist > 36) {
+				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 3U + (uint32_t)t->slots[s].smooth_x + 2U) / 4U);
+				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 3U + (uint32_t)t->slots[s].smooth_y + 2U) / 4U);
 			} else {
-				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 8U + (uint32_t)t->slots[s].smooth_x * 2U + 5U) / 10U);
-				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 8U + (uint32_t)t->slots[s].smooth_y * 2U + 5U) / 10U);
+				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 4U + (uint32_t)t->slots[s].smooth_x * 6U + 5U) / 10U);
+				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 4U + (uint32_t)t->slots[s].smooth_y * 6U + 5U) / 10U);
 			}
 			/* Stuck-slot protection: stationary <15 px for >10s (1200 frames) -> auto-lift & locally re-converge */
 			int32_t ax = thp_i32_abs((int32_t)t->slots[s].smooth_x - (int32_t)t->slots[s].anchor_x);
@@ -979,7 +994,10 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		int64_t best_d2 = 768LL * 768LL;
 		for (uint8_t ci = 0; ci < cand_cnt; ci++) {
 			if (cand_used[ci]) continue;
-			if (cands[ci].peak < press_peak || cands[ci].sum3x3 < press_sum || cands[ci].pos_cells < 2U) continue;
+			uint8_t cr = (uint8_t)(cands[ci].r_q >> 8);
+			bool edge_row = (cr == 0U || cr >= (uint8_t)(t->rows - 2U));
+			int32_t eff_press_sum = edge_row ? ((press_sum * 2) / 3) : press_sum;
+			if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
 			int64_t dr = (int64_t)cands[ci].r_q - (int64_t)t->slots[s].r_q;
 			int64_t dc = (int64_t)cands[ci].c_q - (int64_t)t->slots[s].c_q;
 			int64_t d2 = dr * dr + dc * dc;
@@ -1019,8 +1037,12 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 	int32_t instant_peak = (press_peak > WUJI_THP_INSTANT_PEAK) ? press_peak : WUJI_THP_INSTANT_PEAK;
 	for (uint8_t ci = 0; ci < cand_cnt; ci++) {
 		if (cand_used[ci]) continue;
-		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < press_sum || cands[ci].pos_cells < 2U) continue;
-		bool instant_ok = (cands[ci].peak >= instant_peak && cands[ci].pos_cells >= 3U);
+		uint8_t cr = (uint8_t)(cands[ci].r_q >> 8);
+		bool edge_row = (cr == 0U || cr >= (uint8_t)(t->rows - 2U));
+		int32_t eff_press_sum = edge_row ? ((press_sum * 2) / 3) : press_sum;
+		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
+		bool instant_ok = (cands[ci].peak >= instant_peak && cands[ci].pos_cells >= 3U) ||
+		                  (cr >= (uint8_t)(t->rows - 2U) && cands[ci].peak >= press_peak && cands[ci].pos_cells >= 2U);
 		for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 			if (t->slots[s].state == 0U) {
 				t->slots[s].state        = instant_ok ? 2U : 1U;

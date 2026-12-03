@@ -23,6 +23,9 @@ extern "C" void wuji_hid_input_static_init(void) __asm__("__GLOBAL__sub_I_wuji_h
 extern "C" IOService *wuji_hid_input_allocate(void);
 extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
+extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
+extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
+extern "C" void wuji_hid_dispatch_edge_hook(void *, void *, uint32_t);
 extern "C" void wuji_hid_input_get_diag(IOService *svc, uint32_t *desc_cnt, uint32_t *open_cnt, uint32_t *rep_ok, int32_t *rep_err, char *drv_buf, size_t drv_len);
 
 /* --- Verified TB324ZC / SM8850 (Canoe v2 DTB #8 + DTBO #35) Physical Hardware Map --- */
@@ -31,6 +34,7 @@ static constexpr uint64_t kTlmmSize         = 0x00102000ULL;
 static constexpr uint32_t kTlmmPinStride    = 0x1000U;
 
 static constexpr uint32_t kGpioTouchRst     = 7U;
+static constexpr uint32_t kGpioPanelTe      = 86U;
 static constexpr uint32_t kGpioSpiMiso      = 48U;
 static constexpr uint32_t kGpioSpiMosi      = 49U;
 static constexpr uint32_t kGpioSpiClk       = 50U;
@@ -132,6 +136,27 @@ struct WujiInputState {
 	uint16_t scanTime;
 	uint8_t prevTouchCnt;
 	bool hadTouch;
+	/* r60: Bottom Home-Bar swipe-up -> Consumer Menu (0x40) virtual Home / App Switcher */
+	uint8_t lastPhysBtn;
+	bool homeSwipeArmed;
+	bool homeSwipeFired;
+	bool homeDoubleClick;
+	uint8_t homePulseStep;
+	uint16_t homeStartX;
+	uint16_t homeStartY;
+	uint64_t homeStartNs;
+	uint64_t homeHighNs;
+	uint64_t homePulseNextNs;
+	volatile uint32_t homeSwipeCount;
+	uint32_t teCfg;
+	uint32_t teHz;
+	uint32_t teHighUs;
+	uint32_t teEdges;
+	uint64_t teAnchorAbs;
+	uint64_t tePeriodAbs;
+	uint32_t tePeriodUs;
+	volatile uint32_t teLockCount;
+	thread_call_t teRelockCall;
 
 	uint8_t spiTx[8208];
 	uint8_t spiRx[8208];
@@ -1015,18 +1040,113 @@ sample_raw_buttons(void)
 	return mask;
 }
 
+
+/* --- r62: Low-overhead 120 Hz hardware TE re-locker & phase delay calculator --- */
+static void
+wuji_te_relock_cb(thread_call_param_t, thread_call_param_t)
+{
+	if (gIn.tlmm && __atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE) != 0ULL) {
+		uint64_t t0 = mach_absolute_time(), l_ns = 0;
+		bool prev = tlmm_get_in(kGpioPanelTe);
+		while (l_ns < 10000000ULL) {
+			bool cur = tlmm_get_in(kGpioPanelTe);
+			if (cur && !prev) {
+				__atomic_store_n(&gIn.teAnchorAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+				__atomic_fetch_add(&gIn.teLockCount, 1U, __ATOMIC_RELAXED);
+				break;
+			}
+			prev = cur;
+			IODelay(20);
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &l_ns);
+		}
+	}
+	if (gIn.teRelockCall) {
+		uint64_t dl = 0;
+		clock_interval_to_deadline(500U, NSEC_PER_MSEC, &dl);
+		thread_call_enter_delayed(gIn.teRelockCall, dl);
+	}
+}
+
+extern "C" uint32_t
+wuji_te_delay_us_for_phase(uint32_t phase_us, uint32_t window_us)
+{
+	uint64_t period_abs = __atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE);
+	uint64_t anchor_abs = __atomic_load_n(&gIn.teAnchorAbs, __ATOMIC_ACQUIRE);
+	uint32_t period_us  = gIn.tePeriodUs;
+	if (!period_abs || !anchor_abs || period_us < 4000U || phase_us >= 20000U) {
+		return 0U;
+	}
+	uint64_t now = mach_absolute_time();
+	if (now < anchor_abs) {
+		return 0U;
+	}
+	uint64_t rem_abs = (now - anchor_abs) % period_abs;
+	uint64_t rem_ns = 0;
+	absolutetime_to_nanoseconds(rem_abs, &rem_ns);
+	uint32_t cur_us = (uint32_t)(rem_ns / 1000ULL);
+	if (cur_us >= period_us) cur_us %= period_us;
+	uint32_t tgt_us = phase_us % period_us;
+	uint32_t dist_us = (tgt_us >= cur_us) ? (tgt_us - cur_us) : (period_us - cur_us + tgt_us);
+	/* If already inside [tgt_us, tgt_us + window_us] (wrapped), fire immediately */
+	uint32_t since_tgt = (cur_us >= tgt_us) ? (cur_us - tgt_us) : (period_us - tgt_us + cur_us);
+	if (since_tgt <= window_us) {
+		return 0U;
+	}
+	/* Cap delay to one TE period minus 200us */
+	if (dist_us > period_us) dist_us = 0U;
+	return dist_us;
+}
+
+extern "C" void
+wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks)
+{
+	if (hz)        *hz        = gIn.teHz;
+	if (period_us) *period_us = gIn.tePeriodUs;
+	if (locks)     *locks     = __atomic_load_n(&gIn.teLockCount, __ATOMIC_RELAXED);
+}
+
 /* --- Poll touch + buttons and publish Apple HID reports --- */
 static void
 wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 {
 	IOService *hid = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
 
+	uint64_t poll_now_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &poll_now_ns);
 	uint8_t btn_out = 0;
 	if (wuji_btn_debouncer_update(&gIn.btnDeb, sample_raw_buttons(), &btn_out)) {
+		gIn.lastPhysBtn = btn_out;
 		__atomic_fetch_add(&gIn.btnEvents, 1U, __ATOMIC_RELAXED);
 		if (hid) {
 			uint8_t rpt[WUJI_HID_BUTTON_RPT_LEN];
-			wuji_hid_encode_button_report(btn_out, rpt);
+			uint8_t vmask = btn_out | ((gIn.homePulseStep == 1U || gIn.homePulseStep == 3U) ? WUJI_BTN_HOME : 0U);
+			wuji_hid_encode_button_report(vmask, rpt);
+			(void)wuji_hid_input_send_buttons(hid, rpt);
+		}
+	}
+	/* Drive non-blocking virtual Home (Consumer Menu 0x40) single/double click state machine */
+	if (gIn.homePulseStep != 0U && poll_now_ns >= gIn.homePulseNextNs) {
+		uint8_t send_home = 0U;
+		if (gIn.homePulseStep == 1U) {
+			/* Release click 1 */
+			if (gIn.homeDoubleClick) {
+				gIn.homePulseStep = 2U;
+				gIn.homePulseNextNs = poll_now_ns + 70000000ULL;
+			} else {
+				gIn.homePulseStep = 0U;
+			}
+		} else if (gIn.homePulseStep == 2U) {
+			/* Press click 2 (App Switcher) */
+			send_home = WUJI_BTN_HOME;
+			gIn.homePulseStep = 3U;
+			gIn.homePulseNextNs = poll_now_ns + 55000000ULL;
+		} else {
+			/* Release click 2 */
+			gIn.homePulseStep = 0U;
+		}
+		if (hid) {
+			uint8_t rpt[WUJI_HID_BUTTON_RPT_LEN];
+			wuji_hid_encode_button_report(gIn.lastPhysBtn | send_home, rpt);
 			(void)wuji_hid_input_send_buttons(hid, rpt);
 		}
 	}
@@ -1180,9 +1300,65 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					gIn.hasScanTime = true;
 					gIn.lastHidSendNs = now_ns;
 
+					/* r63: On initial Touch-Down in bottom Home-bar zone (y>=2440), clamp initial Y to 2560
+					 * so SpringBoard sees the swipe starting from the literal bottom bezel edge (extra ~110px lift travel). */
+					if (frame.count == 1U && !gIn.hadTouch && frame.pts[0].valid && frame.pts[0].y >= 2440U) {
+						frame.pts[0].y = WUJI_DISP_HEIGHT;
+					}
 					uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
 					wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
 					(void)wuji_hid_input_send_touch(hid, rpt);
+					if (frame.count > 0U) {
+						__atomic_fetch_add(&pagani_input_touch_events, 1U, __ATOMIC_RELAXED);
+					}
+					/* r60: Bottom Home-Bar swipe-up recognizer:
+					 * - Quick swipe up from bottom edge (y>=2420, dy>=150) -> 1x Menu(0x40) (Home / Unlock)
+					 * - Swipe up & hold >=420ms -> 2x Menu(0x40) (App Switcher) */
+					if (frame.count == 1U && !gIn.hadTouch) {
+						uint16_t sx = frame.pts[0].x, sy = frame.pts[0].y;
+						if (false && sy >= 2420U && sx >= 220U && sx <= 1380U) { /* r61: native FromEdgeTip (0x800) active */
+							gIn.homeSwipeArmed = true;
+							gIn.homeSwipeFired = false;
+							gIn.homeStartX = sx;
+							gIn.homeStartY = sy;
+							gIn.homeStartNs = now_ns;
+							gIn.homeHighNs = 0ULL;
+						} else {
+							gIn.homeSwipeArmed = false;
+						}
+					} else if (frame.count > 1U) {
+						gIn.homeSwipeArmed = false;
+					} else if (frame.count == 1U && gIn.homeSwipeArmed && !gIn.homeSwipeFired) {
+						int32_t dy = (int32_t)gIn.homeStartY - (int32_t)frame.pts[0].y;
+						int32_t dx = (int32_t)frame.pts[0].x - (int32_t)gIn.homeStartX;
+						if (dx < 0) dx = -dx;
+						if (dy >= 150 && dy > dx * 2) {
+							if (gIn.homeHighNs == 0ULL) gIn.homeHighNs = now_ns;
+							if (now_ns - gIn.homeHighNs >= 420000000ULL && gIn.homePulseStep == 0U) {
+								gIn.homeSwipeFired = true;
+								gIn.homeDoubleClick = true;
+								gIn.homePulseStep = 1U;
+								gIn.homePulseNextNs = now_ns + 55000000ULL;
+								__atomic_fetch_add(&gIn.homeSwipeCount, 1U, __ATOMIC_RELAXED);
+								uint8_t brpt[WUJI_HID_BUTTON_RPT_LEN];
+								wuji_hid_encode_button_report(gIn.lastPhysBtn | WUJI_BTN_HOME, brpt);
+								(void)wuji_hid_input_send_buttons(hid, brpt);
+							}
+						}
+					} else if (frame.count == 0U && gIn.homeSwipeArmed) {
+						if (!gIn.homeSwipeFired && gIn.homeHighNs != 0ULL &&
+						    now_ns - gIn.homeStartNs <= 750000000ULL && gIn.homePulseStep == 0U) {
+							gIn.homeSwipeFired = true;
+							gIn.homeDoubleClick = false;
+							gIn.homePulseStep = 1U;
+							gIn.homePulseNextNs = now_ns + 55000000ULL;
+							__atomic_fetch_add(&gIn.homeSwipeCount, 1U, __ATOMIC_RELAXED);
+							uint8_t brpt[WUJI_HID_BUTTON_RPT_LEN];
+							wuji_hid_encode_button_report(gIn.lastPhysBtn | WUJI_BTN_HOME, brpt);
+							(void)wuji_hid_input_send_buttons(hid, brpt);
+						}
+						gIn.homeSwipeArmed = false;
+					}
 					__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
 					__atomic_store_n(&gIn.tchActive, frame.count, __ATOMIC_RELAXED);
 					gIn.lastSentFrame = frame;
@@ -1216,6 +1392,53 @@ stage_s1_tlmm_hid(void)
 	if (gIn.tlmm) {
 		tlmm_config_gpio(kGpioVolUp,    false, 3U /* pull-up */, 0U);
 		tlmm_config_gpio(kGpioTouchIrq, false, 3U /* pull-up */, 0U);
+		/* r61: Read-only 120ms hardware TE (TLMM GPIO86) frequency & pulse-width probe */
+		volatile uint32_t *te_cfg_reg = (volatile uint32_t *)((volatile uint8_t *)gIn.tlmm + kGpioPanelTe * kTlmmPinStride);
+		gIn.teCfg = *te_cfg_reg;
+		uint64_t t0 = mach_absolute_time(), t_now = t0, elapsed_ns = 0;
+		bool prev_hi = tlmm_get_in(kGpioPanelTe);
+		uint32_t edges = 0, hi_samples = 0, total_samples = 0;
+		while (elapsed_ns < 120000000ULL) {
+			bool hi = tlmm_get_in(kGpioPanelTe);
+			if (hi && !prev_hi) edges++;
+			if (hi) hi_samples++;
+			total_samples++;
+			prev_hi = hi;
+			IODelay(10);
+			t_now = mach_absolute_time();
+			absolutetime_to_nanoseconds(t_now - t0, &elapsed_ns);
+		}
+		gIn.teEdges = edges;
+		gIn.teHz = (elapsed_ns > 0) ? (uint32_t)(((uint64_t)edges * 1000000000ULL + (elapsed_ns / 2ULL)) / elapsed_ns) : 0U;
+		gIn.teHighUs = (edges > 0 && total_samples > 0) ? (uint32_t)(((uint64_t)hi_samples * (elapsed_ns / 1000ULL)) / ((uint64_t)total_samples * edges)) : 0U;
+		/* r62: Initialize hardware TE clock anchor & period for 120 Hz tear-free present pacing */
+		if (gIn.teHz >= 50U && gIn.teHz <= 175U) {
+			/* Snap to standard refresh rate if within 5 Hz (117 Hz measured over 120ms -> 120 Hz exact) */
+			uint32_t nom_hz = (gIn.teHz >= 112U && gIn.teHz <= 128U) ? 120U :
+			                  (gIn.teHz >= 55U && gIn.teHz <= 65U)   ? 60U  : gIn.teHz;
+			uint32_t p_us = 1000000U / nom_hz;
+			uint64_t p_abs = 0;
+			nanoseconds_to_absolutetime((uint64_t)p_us * 1000ULL, &p_abs);
+			gIn.tePeriodUs = p_us;
+			__atomic_store_n(&gIn.tePeriodAbs, p_abs, __ATOMIC_RELEASE);
+			/* Capture one crisp rising edge for initial anchor */
+			uint64_t lt0 = mach_absolute_time(), l_ns = 0;
+			bool lp = tlmm_get_in(kGpioPanelTe);
+			while (l_ns < 12000000ULL) {
+				bool cur = tlmm_get_in(kGpioPanelTe);
+				if (cur && !lp) {
+					__atomic_store_n(&gIn.teAnchorAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+					__atomic_fetch_add(&gIn.teLockCount, 1U, __ATOMIC_RELAXED);
+					break;
+				}
+				lp = cur;
+				IODelay(15);
+				absolutetime_to_nanoseconds(mach_absolute_time() - lt0, &l_ns);
+			}
+		}
+		/* Keep wuji_hid_dispatch_edge_hook strongly referenced */
+		volatile uintptr_t keep_edge_hook = (uintptr_t)&wuji_hid_dispatch_edge_hook;
+		(void)keep_edge_hook;
 	}
 
 	IOService *provider = IOService::getResourceService();
@@ -1241,6 +1464,14 @@ stage_s1_tlmm_hid(void)
 	}
 
 	gIn.pollCall = thread_call_allocate(wuji_input_poll_cb, nullptr);
+	if (__atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE) != 0ULL && !gIn.teRelockCall) {
+		gIn.teRelockCall = thread_call_allocate(wuji_te_relock_cb, nullptr);
+		if (gIn.teRelockCall) {
+			uint64_t te_dl = 0;
+			clock_interval_to_deadline(500U, NSEC_PER_MSEC, &te_dl);
+			thread_call_enter_delayed(gIn.teRelockCall, te_dl);
+		}
+	}
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
 		clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
@@ -1452,7 +1683,7 @@ wuji_input_dump_summary(void)
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
-	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u\n",
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u etip=%u/%u te(0x%x,%uHz,%uus)\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
@@ -1472,7 +1703,10 @@ wuji_input_dump_summary(void)
 	    (unsigned)__atomic_load_n(&gIn.irqEdgeCount, __ATOMIC_RELAXED),
 	    (int)gIn.thp.last_cm_offset,
 	    (unsigned)gIn.thp.rebal_count,
-	    (unsigned)gIn.thp.palm_drops);
+	    (unsigned)gIn.thp.palm_drops,
+	    (unsigned)({ uint32_t _ec=0,_em=0; wuji_hid_get_edge_stats(&_ec,&_em); _em; }),
+	    (unsigned)({ uint32_t _ec=0,_em=0; wuji_hid_get_edge_stats(&_ec,&_em); _ec; }),
+	    (unsigned)gIn.teCfg, (unsigned)gIn.teHz, (unsigned)gIn.teHighUs);
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
 		uint8_t lim = gIn.cmdDbInfo.l_sample_count > 6U ? 6U : gIn.cmdDbInfo.l_sample_count;
@@ -1819,8 +2053,8 @@ wuji_input_format_matrix_diag(char *buf, size_t cap)
  * "bootloader" = 0x02 -> bits[7:1] = (0x02 << 1) = 0x04, preserving bit 0 via RMW!
  * Mandatory readback verify: returns true ONLY if write succeeded AND obsrvr readback == new_val! */
 bool
-wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out,
-                                  int32_t *apid_out, uint8_t *own_out)
+wuji_spmi_write_reboot_reason(uint8_t reason, uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out,
+                              int32_t *apid_out, uint8_t *own_out)
 {
 	if (old_out)  *old_out  = 0xFFU;
 	if (new_out)  *new_out  = 0xFFU;
@@ -1851,14 +2085,14 @@ wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *r
 	if (omap && cmap && ova && cva) {
 		uint8_t old_v = 0U, rb_v = 0xFFU;
 		if (spmi_obs_read1(ova, WUJI_PMK8850_RESTART_REG, &old_v)) {
-			uint8_t want_v = wuji_pmk8850_reboot_rmw(old_v, WUJI_PMK8850_REASON_BOOTLOADER);
+			uint8_t want_v = wuji_pmk8850_reboot_rmw(old_v, reason);
 			if (old_out) *old_out = old_v;
 			if (new_out) *new_out = want_v;
 			if (spmi_chnl_write1(cva, WUJI_PMK8850_RESTART_REG, want_v)) {
 				IODelay(100);
 				if (spmi_obs_read1(ova, WUJI_PMK8850_RESTART_REG, &rb_v)) {
 					if (rb_out) *rb_out = rb_v;
-					ok = wuji_pmk8850_reboot_verify(want_v, rb_v, WUJI_PMK8850_REASON_BOOTLOADER);
+					ok = wuji_pmk8850_reboot_verify(want_v, rb_v, reason);
 				}
 			}
 		}
@@ -1866,6 +2100,13 @@ wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *r
 	if (cmap) cmap->release();
 	if (omap) omap->release();
 	return ok;
+}
+
+bool
+wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out,
+                                  int32_t *apid_out, uint8_t *own_out)
+{
+	return wuji_spmi_write_reboot_reason(WUJI_PMK8850_REASON_BOOTLOADER, old_out, new_out, rb_out, apid_out, own_out);
 }
 
 }

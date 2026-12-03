@@ -1,0 +1,292 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SM8850 ARM SCMI Performance Protocol (0x13, v2/v3 & v4.0 0x40000) + Dual-Cluster CPU Auto Governor.
+ * Pure freestanding C (no libc/OS headers) for identical kernel + host ASan/UBSan execution. */
+#include "wuji_scmi_cpufreq_proto.h"
+
+#define WUJI_THERM_VALID     0x1U
+#define WUJI_THERM_LIMITED   0x2U
+#define WUJI_THERM_EMERGENCY 0x4U
+
+uint32_t
+wuji_scmi_perf_to_mhz(const struct wuji_scmi_domain *d, uint32_t perf)
+{
+	if (perf == 0U) return 0U;
+	if (d && d->sustained_freq_khz > 0U && d->sustained_perf > 0U) {
+		uint64_t khz = ((uint64_t)perf * (uint64_t)d->sustained_freq_khz + (d->sustained_perf / 2U))
+		               / (uint64_t)d->sustained_perf;
+		return (uint32_t)((khz + 500ULL) / 1000ULL);
+	}
+	if (perf > 100000U) return (perf + 500U) / 1000U;
+	return perf;
+}
+
+static uint32_t
+indicative_to_mhz(uint32_t freq_raw)
+{
+	if (freq_raw == 0U) return 0U;
+	/* SCMI v4 indicative_freq is in kHz (e.g. 384000..4608000) or MHz */
+	if (freq_raw > 100000U) return (freq_raw + 500U) / 1000U;
+	return freq_raw;
+}
+
+static uint32_t
+find_nearest_opp_idx(const struct wuji_scmi_domain *d, uint32_t perf_or_idx)
+{
+	if (!d || d->opp_count == 0U) return 0U;
+	uint32_t best = 0U;
+	uint32_t best_diff = 0xFFFFFFFFU;
+	for (uint32_t i = 0U; i < d->opp_count; i++) {
+		uint32_t p = d->opp_perf[i];
+		uint32_t diff = (p >= perf_or_idx) ? (p - perf_or_idx) : (perf_or_idx - p);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = i;
+		}
+	}
+	return best;
+}
+
+int
+wuji_scmi_perf_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                   uint32_t *perf_out, int32_t *scmi_status_out)
+{
+	if (!tr || !tr->xfer || !perf_out) return -1;
+	uint32_t tx[1] = { domain_id };
+	uint32_t rx[4] = { 0, 0, 0, 0 };
+	uint32_t rx_n = 0U;
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LEVEL_GET, WUJI_SCMI_PROTO_PERF, 0x10U);
+	int rc = tr->xfer(tr->ctx, hdr, tx, 1U, rx, 4U, &rx_n);
+	if (rc != 0 || rx_n < 2U) return -2;
+	int32_t st = (int32_t)rx[0];
+	if (scmi_status_out) *scmi_status_out = st;
+	if (st != 0) return -3;
+	*perf_out = rx[1];
+	return 0;
+}
+
+int
+wuji_scmi_perf_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                   uint32_t perf_level, int32_t *scmi_status_out)
+{
+	if (!tr || !tr->xfer) return -1;
+	uint32_t tx[2] = { domain_id, perf_level };
+	uint32_t rx[4] = { 0, 0, 0, 0 };
+	uint32_t rx_n = 0U;
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LEVEL_SET, WUJI_SCMI_PROTO_PERF, 0x11U);
+	int rc = tr->xfer(tr->ctx, hdr, tx, 2U, rx, 4U, &rx_n);
+	if (rc != 0 || rx_n < 1U) return -2;
+	int32_t st = (int32_t)rx[0];
+	if (scmi_status_out) *scmi_status_out = st;
+	return (st == 0) ? 0 : -3;
+}
+
+int
+wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
+                     uint32_t *proto_ver_out,
+                     uint32_t *num_domains_out,
+                     struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
+                     int32_t *last_scmi_status_out)
+{
+	if (!tr || !tr->xfer || !domains) return -1;
+	if (proto_ver_out) *proto_ver_out = 0U;
+	if (num_domains_out) *num_domains_out = 0U;
+	if (last_scmi_status_out) *last_scmi_status_out = 0;
+
+	uint32_t rx[26];
+	uint32_t rx_n = 0U;
+
+	/* 1. PERF_PROTOCOL_VERSION (0x00) */
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_VERSION, WUJI_SCMI_PROTO_PERF, 1U);
+	if (tr->xfer(tr->ctx, hdr, NULL, 0U, rx, 26U, &rx_n) != 0 || rx_n < 2U) return -10;
+	if (last_scmi_status_out) *last_scmi_status_out = (int32_t)rx[0];
+	if ((int32_t)rx[0] != 0) return -11;
+	uint32_t pver = rx[1];
+	if (proto_ver_out) *proto_ver_out = pver;
+	bool is_v4 = (pver >= 0x00040000U);
+
+	/* 2. PERF_PROTOCOL_ATTRIBUTES (0x01) */
+	hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_PROTO_ATTRS, WUJI_SCMI_PROTO_PERF, 2U);
+	if (tr->xfer(tr->ctx, hdr, NULL, 0U, rx, 26U, &rx_n) != 0 || rx_n < 2U) return -12;
+	if (last_scmi_status_out) *last_scmi_status_out = (int32_t)rx[0];
+	if ((int32_t)rx[0] != 0) return -13;
+	uint32_t ndom = rx[1] & 0xFFFFU;
+	if (ndom == 0U) return -14;
+	if (ndom > WUJI_SCMI_MAX_DOMAINS) ndom = WUJI_SCMI_MAX_DOMAINS;
+
+	for (uint32_t d = 0U; d < ndom; d++) {
+		struct wuji_scmi_domain *dom = &domains[d];
+		for (size_t z = 0; z < sizeof(*dom); z++) ((uint8_t *)dom)[z] = 0U;
+		dom->domain_id = d;
+
+		/* 3. PERF_DOMAIN_ATTRIBUTES (0x03) */
+		uint32_t tx1[1] = { d };
+		hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_DOMAIN_ATTRS, WUJI_SCMI_PROTO_PERF, (uint16_t)(10U + d));
+		if (tr->xfer(tr->ctx, hdr, tx1, 1U, rx, 26U, &rx_n) != 0 || rx_n < 5U) return -20;
+		if (last_scmi_status_out) *last_scmi_status_out = (int32_t)rx[0];
+		if ((int32_t)rx[0] != 0) return -21;
+		dom->domain_attrs       = rx[1];
+		dom->level_indexing     = is_v4 ? ((rx[1] >> 25) & 1U) : 0U;
+		dom->sustained_freq_khz = rx[3];
+		dom->sustained_perf     = rx[4];
+		if (rx_n >= 9U) {
+			for (uint32_t w = 0U; w < 4U; w++) {
+				uint32_t v = rx[5U + w];
+				dom->name[w * 4U + 0U] = (char)(v & 0xFFU);
+				dom->name[w * 4U + 1U] = (char)((v >> 8) & 0xFFU);
+				dom->name[w * 4U + 2U] = (char)((v >> 16) & 0xFFU);
+				dom->name[w * 4U + 3U] = (char)((v >> 24) & 0xFFU);
+			}
+			dom->name[15] = '\0';
+		}
+
+		/* 4. PERF_DESCRIBE_LEVELS (0x04): paginate until remaining == 0 */
+		uint32_t level_idx = 0U;
+		for (uint32_t iter = 0U; iter < 64U && dom->opp_count < WUJI_SCMI_MAX_OPPS; iter++) {
+			uint32_t tx2[2] = { d, level_idx };
+			hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_DESCRIBE_LEVELS, WUJI_SCMI_PROTO_PERF, (uint16_t)(30U + d * 16U + iter));
+			if (tr->xfer(tr->ctx, hdr, tx2, 2U, rx, 26U, &rx_n) != 0 || rx_n < 2U) break;
+			if (last_scmi_status_out) *last_scmi_status_out = (int32_t)rx[0];
+			if ((int32_t)rx[0] != 0) break;
+			uint32_t ret_cnt = rx[1] & 0xFFFFU;
+			uint32_t rem_cnt = (rx[1] >> 16) & 0xFFFFU;
+			if (ret_cnt == 0U) break;
+			uint32_t avail_words = (rx_n > 2U) ? (rx_n - 2U) : 0U;
+			uint32_t stride = (is_v4 && avail_words >= ret_cnt * 5U) ? 5U : 3U;
+			for (uint32_t k = 0U; k < ret_cnt && dom->opp_count < WUJI_SCMI_MAX_OPPS; k++) {
+				if (2U + k * stride + stride > rx_n) break;
+				uint32_t perf_val = rx[2U + k * stride + 0U];
+				uint32_t set_arg  = perf_val;
+				uint32_t mhz      = wuji_scmi_perf_to_mhz(dom, perf_val);
+				if (stride == 5U) {
+					uint32_t ind_f = rx[2U + k * stride + 3U];
+					uint32_t l_idx = rx[2U + k * stride + 4U];
+					if (ind_f > 0U) mhz = indicative_to_mhz(ind_f);
+					if (dom->level_indexing) set_arg = l_idx;
+				}
+				if (dom->opp_count > 0U && dom->opp_perf[dom->opp_count - 1U] == set_arg &&
+				    dom->opp_mhz[dom->opp_count - 1U] == mhz) continue;
+				dom->opp_perf[dom->opp_count] = set_arg;
+				dom->opp_mhz[dom->opp_count]  = mhz;
+				dom->opp_count++;
+			}
+			level_idx += ret_cnt;
+			if (rem_cnt == 0U) break;
+		}
+
+		/* Ensure OPPs are sorted ascending by MHz (or perf_level if MHz equal) */
+		for (uint32_t a = 0U; a < dom->opp_count; a++) {
+			for (uint32_t b = a + 1U; b < dom->opp_count; b++) {
+				if (dom->opp_mhz[b] < dom->opp_mhz[a] ||
+				    (dom->opp_mhz[b] == dom->opp_mhz[a] && dom->opp_perf[b] < dom->opp_perf[a])) {
+					uint32_t tp = dom->opp_perf[a]; dom->opp_perf[a] = dom->opp_perf[b]; dom->opp_perf[b] = tp;
+					uint32_t tm = dom->opp_mhz[a];  dom->opp_mhz[a]  = dom->opp_mhz[b];  dom->opp_mhz[b]  = tm;
+				}
+			}
+		}
+
+		/* 5. PERF_LEVEL_GET (0x08): capture current UEFI boot frequency */
+		uint32_t cur_p = 0U;
+		if (wuji_scmi_perf_get(tr, d, &cur_p, last_scmi_status_out) == 0) {
+			dom->cur_perf = cur_p;
+			if (dom->opp_count > 0U) {
+				dom->cur_idx = find_nearest_opp_idx(dom, cur_p);
+				dom->cur_mhz = dom->opp_mhz[dom->cur_idx];
+			} else {
+				dom->cur_mhz = wuji_scmi_perf_to_mhz(dom, cur_p);
+				dom->cur_idx = 0U;
+			}
+			dom->boot_mhz = dom->cur_mhz;
+			dom->target_idx = dom->cur_idx;
+		}
+	}
+
+	if (num_domains_out) *num_domains_out = ndom;
+	return 0;
+}
+
+void
+wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
+                      const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
+                      uint32_t num_domains)
+{
+	if (!g) return;
+	for (size_t z = 0; z < sizeof(*g); z++) ((uint8_t *)g)[z] = 0U;
+	g->mode = mode;
+	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
+	for (uint32_t d = 0U; d < num_domains; d++) {
+		uint32_t cnt = domains[d].opp_count;
+		g->max_idx[d] = (cnt > 0U) ? (cnt - 1U) : 0U;
+		g->min_idx[d] = (cnt >= 4U) ? (cnt / 3U) : 0U;
+		g->cur_idx[d] = domains[d].cur_idx;
+		if (g->cur_idx[d] > g->max_idx[d]) g->cur_idx[d] = g->max_idx[d];
+	}
+}
+
+void
+wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
+                      const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
+                      uint32_t num_domains,
+                      uint64_t now_ms,
+                      uint32_t touch_events,
+                      uint32_t gpu_submits,
+                      int32_t gpu_temp_dc,
+                      uint32_t thermal_flags,
+                      uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS])
+{
+	if (!g || !domains || !desired_idx_out) return;
+	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
+
+	if (touch_events != g->last_touch_ev) {
+		g->last_touch_ev = touch_events;
+		g->touch_hold_until_ms = now_ms + 350ULL;
+		g->boost_count++;
+	}
+	if (gpu_submits != g->last_gpu_hint) {
+		g->last_gpu_hint = gpu_submits;
+		g->gpu_hold_until_ms = now_ms + 160ULL;
+	}
+
+	bool touch_active = (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
+	bool gpu_active   = (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
+	bool therm_emerg  = ((thermal_flags & WUJI_THERM_EMERGENCY) != 0U) || (gpu_temp_dc >= 920);
+	bool therm_limit  = ((thermal_flags & WUJI_THERM_LIMITED) != 0U)   || (gpu_temp_dc >= 800);
+
+	for (uint32_t d = 0U; d < num_domains; d++) {
+		uint32_t top = g->max_idx[d];
+		uint32_t flr = g->min_idx[d];
+		uint32_t cur = g->cur_idx[d];
+		uint32_t want = cur;
+
+		if (g->mode == 0U) {
+			want = cur;
+		} else if (g->mode == 1U) {
+			want = top;
+		} else {
+			if (touch_active) {
+				want = top;
+			} else if (gpu_active) {
+				uint32_t hi = (top * 4U + 4U) / 5U;
+				want = (cur > hi) ? cur : hi;
+			} else {
+				if (now_ms >= g->last_step_down_ms + 100ULL && cur > flr) {
+					want = cur - 1U;
+				}
+			}
+		}
+
+		if (therm_emerg) {
+			uint32_t cap = (top * 55U) / 100U;
+			if (want > cap) want = cap;
+		} else if (therm_limit && !touch_active) {
+			uint32_t cap = (d == 0U) ? ((top * 78U) / 100U) : ((top * 72U) / 100U);
+			if (want > cap) want = cap;
+		}
+
+		if (want > top) want = top;
+		desired_idx_out[d] = want;
+	}
+
+	if (!touch_active && !gpu_active && now_ms >= g->last_step_down_ms + 100ULL) {
+		g->last_step_down_ms = now_ms;
+	}
+}

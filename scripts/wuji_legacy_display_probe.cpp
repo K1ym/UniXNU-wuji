@@ -10,6 +10,8 @@
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -23,10 +25,14 @@ extern "C" IOService *native_gop_presenter_create(void);
 extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *,
     uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+extern "C" void native_legacy_gpu_complete(void *display, int status);
+extern "C" uint32_t wuji_te_delay_us_for_phase(uint32_t phase_us, uint32_t window_us);
+extern "C" void wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks);
 extern "C" void native_keystore_probe(void);
 extern "C" void wuji_input_schedule_probe(void);
 extern "C" void wuji_usb_cdc_schedule_probe(void);
 extern "C" void wuji_gpu_boot_autostart(void);
+extern "C" void wuji_cpufreq_schedule_start(void);
 extern "C" volatile uint32_t native_keyevents_stage;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile uint32_t native_aks_opens;
@@ -292,12 +298,222 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 	}
 }
 
+/* --- r62: Zero-blocking 120 Hz Hardware TE-aligned GPU present pacing --- */
+static volatile uint32_t gTePhaseUs = 20000U;  /* r64: default 0-delay 120Hz; tune live via COM4 p <us> */
+static volatile uint32_t gTeWindowUs = 1800U;
+static volatile uint32_t gTeImmCount = 0U;
+static volatile uint32_t gTeDefCount = 0U;
+static volatile uint32_t gTePendFlag = 0U;
+static thread_call_t gTeOfferCall = nullptr;
+static struct {
+	void *display;
+	IOMemoryDescriptor *memory;
+	uint64_t stride;
+	uint32_t width;
+	uint32_t height;
+	uint32_t format;
+} gTeOfferSlot = {};
+
+static void
+wuji_te_deferred_offer_cb(thread_call_param_t, thread_call_param_t)
+{
+	void *display = gTeOfferSlot.display;
+	IOMemoryDescriptor *memory = gTeOfferSlot.memory;
+	uint64_t stride = gTeOfferSlot.stride;
+	uint32_t width = gTeOfferSlot.width;
+	uint32_t height = gTeOfferSlot.height;
+	uint32_t format = gTeOfferSlot.format;
+	gTeOfferSlot.memory = nullptr;
+	gTeOfferSlot.display = nullptr;
+	__atomic_store_n(&gTePendFlag, 0U, __ATOMIC_RELEASE);
+	if (!memory || !display) {
+		if (memory) memory->release();
+		return;
+	}
+	bool ok = gpuHandoffPresenter &&
+	    native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+	memory->release();
+	if (!ok) {
+		native_legacy_gpu_complete(display, kIOReturnBusy);
+	}
+}
+
+extern "C" void
+wuji_te_set_phase_us(uint32_t phase_us)
+{
+	__atomic_store_n(&gTePhaseUs, phase_us, __ATOMIC_RELEASE);
+}
+
+
+/* --- r64: Live 120Hz FPS, GPU handoff latency, CPU MHz, and read-only MDSS DPU snapshot --- */
+static volatile uint64_t gOfferStartAbs = 0ULL;
+static volatile uint32_t gHandoffCount  = 0U;
+static volatile uint32_t gHandoffLastUs = 0U;
+static volatile uint32_t gHandoffMaxUs  = 0U;
+static volatile uint64_t gHandoffSumUs  = 0ULL;
+static volatile uint64_t gFpsWinStartNs = 0ULL;
+static volatile uint32_t gFpsWinFrames  = 0U;
+static volatile uint32_t gFpsLive       = 0U;
+static volatile uint32_t gFpsPeak       = 0U;
+static volatile uint32_t gCpuMhzSample  = 0U;
+static char gDpuSnap[160] = "unprobed";
+static volatile uint32_t gDpuProbed = 0U;
+
+static uint32_t
+wuji_measure_cpu_mhz(void)
+{
+	uint64_t best_ns = ~0ULL;
+	const uint64_t kIters = 1000000ULL;
+	for (int s = 0; s < 3; s++) {
+		uint64_t acc = 0;
+		uint64_t t0 = mach_absolute_time();
+		__asm__ volatile(
+			"mov x9, %1\n"
+			"1: add %0, %0, #1\n"
+			"   subs x9, x9, #1\n"
+			"   b.ne 1b\n"
+			: "+r"(acc) : "r"(kIters) : "x9", "cc"
+		);
+		uint64_t t1 = mach_absolute_time();
+		if (t1 > t0) {
+			uint64_t ns = 0ULL;
+			absolutetime_to_nanoseconds(t1 - t0, &ns);
+			if (ns > 0ULL && ns < best_ns) best_ns = ns;
+		}
+	}
+	if (!best_ns || best_ns == ~0ULL) return 0U;
+	return (uint32_t)((kIters * 1000ULL) / best_ns);
+}
+
+static void
+wuji_probe_mdss_dpu_readonly(void)
+{
+	if (__atomic_exchange_n(&gDpuProbed, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+	gCpuMhzSample = wuji_measure_cpu_mhz();
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+	    (IOPhysicalAddress)0x09800000ULL, 0x100000U, kIODirectionInOut);
+	if (!md) { snprintf(gDpuSnap, sizeof(gDpuSnap), "md_fail"); return; }
+	IOMemoryMap *mm = md->map(kIOMapInhibitCache);
+	if (!mm) { md->release(); snprintf(gDpuSnap, sizeof(gDpuSnap), "map_fail"); return; }
+	volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress());
+	uint32_t mdss_ver = base[0];
+	uint32_t mdp_ver  = base[0x1000U / 4U];
+	size_t pos = 0;
+	int w = snprintf(gDpuSnap, sizeof(gDpuSnap), "mdss=0x%x mdp=0x%x", mdss_ver, mdp_ver);
+	if (w > 0) pos = (size_t)w;
+	if (mdss_ver != 0U && mdss_ver != 0xFFFFFFFFU) {
+		static const uint32_t sspp_off[10] = {
+			0x2c000U, 0x35000U, 0x3e000U, 0x47000U,
+			0x98000U, 0xa1000U, 0xaa000U, 0xb3000U, 0xbc000U, 0xc5000U
+		};
+		for (unsigned i = 0; i < 10U && pos + 36U < sizeof(gDpuSnap); i++) {
+			uint32_t o = 0x1000U + sspp_off[i];
+			uint32_t src0 = base[(o + 0x14U) / 4U];
+			if (src0 != 0U && src0 != 0xFFFFFFFFU) {
+				uint32_t str = base[(o + 0x24U) / 4U];
+				uint32_t fmt = base[(o + 0x30U) / 4U];
+				const char *nm = (i < 4U) ? "V" : "D";
+				unsigned idx = (i < 4U) ? i : (i - 4U);
+				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
+				    " %s%u=0x%x/s%x/f%x", nm, idx, src0, str & 0xFFFFU, fmt);
+				if (w > 0) pos += (size_t)w;
+			}
+		}
+		for (unsigned c = 0; c < 2U && pos + 24U < sizeof(gDpuSnap); c++) {
+			uint32_t co = 0x1000U + 0x20000U + c * 0x1000U;
+			uint32_t top = base[(co + 0x14U) / 4U];
+			uint32_t fl  = base[(co + 0x18U) / 4U];
+			uint32_t act = base[(co + 0xF4U) / 4U];
+			if (top || fl || act) {
+				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
+				    " C%u=%x/%x/%x", c, top, fl, act);
+				if (w > 0) pos += (size_t)w;
+			}
+		}
+	}
+	mm->release();
+	md->release();
+}
+
+extern "C" size_t
+wuji_perf_format_diag(char *buf, size_t cap)
+{
+	if (!buf || cap < 64U) return 0;
+	if (__atomic_load_n(&gDpuProbed, __ATOMIC_ACQUIRE) == 0U) {
+		wuji_probe_mdss_dpu_readonly();
+	}
+	uint32_t cnt = __atomic_load_n(&gHandoffCount, __ATOMIC_RELAXED);
+	uint32_t avg = cnt ? (uint32_t)(__atomic_load_n(&gHandoffSumUs, __ATOMIC_RELAXED) / cnt) : 0U;
+	int r = snprintf(buf, cap,
+	    "  VSYNC hz=%u start=%llu arm=%llu sent=%llu late=%llu attr=%llu\r\n"
+	    "  PERF fps=%u/%u handoff=%u/%u/%uus(n=%u) cpu=%uMHz\r\n"
+	    "  DPU %s\r\n",
+	    wuji_vsync_hz,
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[4], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[0], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[1], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[3], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[5], __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gFpsLive, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gFpsPeak, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gHandoffLastUs, __ATOMIC_RELAXED),
+	    (unsigned)avg,
+	    (unsigned)__atomic_load_n(&gHandoffMaxUs, __ATOMIC_RELAXED),
+	    (unsigned)cnt,
+	    (unsigned)__atomic_load_n(&gCpuMhzSample, __ATOMIC_RELAXED),
+	    gDpuSnap);
+	return (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
+}
+
+extern "C" void
+wuji_te_present_stats(uint32_t *imm, uint32_t *def, uint32_t *phase_us)
+{
+	if (imm)      *imm      = __atomic_load_n(&gTeImmCount, __ATOMIC_RELAXED);
+	if (def)      *def      = __atomic_load_n(&gTeDefCount, __ATOMIC_RELAXED);
+	if (phase_us) *phase_us = __atomic_load_n(&gTePhaseUs, __ATOMIC_RELAXED);
+}
+
 bool
 native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
     uint32_t width, uint32_t height, uint32_t format)
 {
-	return gpuHandoffPresenter &&
-	    native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+	if (!gpuHandoffPresenter || !memory || !display) {
+		return false;
+	}
+	static bool phase_parsed = false;
+	if (!phase_parsed) {
+		phase_parsed = true;
+		uint32_t arg = 0;
+		if (PE_parse_boot_argn("wuji-te-phase-us", &arg, sizeof(arg))) {
+			__atomic_store_n(&gTePhaseUs, arg, __ATOMIC_RELEASE);
+		}
+		if (!gTeOfferCall) {
+			gTeOfferCall = thread_call_allocate(wuji_te_deferred_offer_cb, nullptr);
+		}
+	}
+	uint32_t phase = __atomic_load_n(&gTePhaseUs, __ATOMIC_ACQUIRE);
+	uint32_t delay_us = (phase < 20000U && gTeOfferCall)
+	    ? wuji_te_delay_us_for_phase(phase, gTeWindowUs) : 0U;
+	if (delay_us >= 150U && delay_us <= 8500U) {
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(&gTePendFlag, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			memory->retain();
+			gTeOfferSlot.display = display;
+			gTeOfferSlot.memory  = memory;
+			gTeOfferSlot.stride  = stride;
+			gTeOfferSlot.width   = width;
+			gTeOfferSlot.height  = height;
+			gTeOfferSlot.format  = format;
+			uint64_t dl = 0;
+			clock_interval_to_deadline(delay_us, NSEC_PER_USEC, &dl);
+			thread_call_enter_delayed(gTeOfferCall, dl);
+			__atomic_fetch_add(&gTeDefCount, 1U, __ATOMIC_RELAXED);
+			return true;
+		}
+	}
+	__atomic_store_n(&gOfferStartAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gTeImmCount, 1U, __ATOMIC_RELAXED);
+	return native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
 }
 
 void
@@ -324,6 +540,36 @@ native_legacy_retirement_observed(IOService *display)
 	native_legacy_presented_generation = presented;
 	native_legacy_retired_frames = frames;
 	native_legacy_retirement_calls = native_legacy_retirement_calls + 1;
+	uint64_t now_abs = mach_absolute_time();
+	uint64_t offer_abs = __atomic_exchange_n(&gOfferStartAbs, 0ULL, __ATOMIC_ACQ_REL);
+	if (offer_abs && now_abs > offer_abs) {
+		uint64_t dt_ns = 0;
+		absolutetime_to_nanoseconds(now_abs - offer_abs, &dt_ns);
+		uint32_t dt_us = (uint32_t)(dt_ns / 1000ULL);
+		__atomic_store_n(&gHandoffLastUs, dt_us, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gHandoffSumUs, (uint64_t)dt_us, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gHandoffCount, 1U, __ATOMIC_RELAXED);
+		uint32_t mx = __atomic_load_n(&gHandoffMaxUs, __ATOMIC_RELAXED);
+		if (dt_us > mx) __atomic_store_n(&gHandoffMaxUs, dt_us, __ATOMIC_RELAXED);
+	}
+	uint64_t now_ns = 0;
+	absolutetime_to_nanoseconds(now_abs, &now_ns);
+	uint64_t w0 = gFpsWinStartNs;
+	if (!w0) {
+		gFpsWinStartNs = now_ns;
+		gFpsWinFrames = 1U;
+	} else {
+		uint32_t wf = __atomic_add_fetch(&gFpsWinFrames, 1U, __ATOMIC_RELAXED);
+		if (now_ns - w0 >= 1000000000ULL) {
+			uint32_t fps = (uint32_t)(((uint64_t)wf * 1000000000ULL) / (now_ns - w0));
+			__atomic_store_n(&gFpsLive, fps, __ATOMIC_RELAXED);
+			if (fps > __atomic_load_n(&gFpsPeak, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&gFpsPeak, fps, __ATOMIC_RELAXED);
+			}
+			gFpsWinStartNs = now_ns;
+			gFpsWinFrames = 0U;
+		}
+	}
 }
 
 void
@@ -495,6 +741,7 @@ native_legacy_display_late_probe(void)
 	wuji_input_schedule_probe();
 	wuji_usb_cdc_schedule_probe();
 	wuji_gpu_boot_autostart();
+	wuji_cpufreq_schedule_start();
 
 	IOService *display = pendingLegacyDisplay;
 	if (!display) {

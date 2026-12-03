@@ -29,6 +29,10 @@ extern "C" void wuji_input_set_axes(bool swap_xy, bool inv_x, bool inv_y);
 extern "C" void wuji_input_trigger_recal(void);
 extern "C" size_t wuji_input_format_matrix_diag(char *buf, size_t cap);
 extern "C" bool wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
+extern "C" bool wuji_spmi_write_reboot_reason(uint8_t reason, uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
+extern "C" void wuji_te_set_phase_us(uint32_t phase_us);
+extern "C" void wuji_te_present_stats(uint32_t *imm_out, uint32_t *def_out, uint32_t *phase_out);
+extern "C" void wuji_te_get_diag(uint32_t *hz_out, uint32_t *period_us_out, uint32_t *relocks_out);
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -705,6 +709,25 @@ usb_handle_console_cmd(char ch)
 		}
 		break;
 	}
+	case WUJI_CMD_BOOTOS: {
+		uint8_t old_v = 0xFFU, new_v = 0xFFU, rb_v = 0xFFU, own = 0xFFU;
+		int32_t apid = -1;
+		bool ok = wuji_spmi_write_reboot_reason(0x00U, &old_v, &new_v, &rb_v, &apid, &own);
+		if (!ok) {
+			snprintf(line, sizeof(line),
+			    "\r\n[wuji-usb] BOOTOS! REFUSED: sdam=0x7148 apid=%d own=%u old=0x%02x want=0x%02x rb=0x%02x (NO REBOOT!)\r\n",
+			    (int)apid, (unsigned)own, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
+			usb_ring_puts(line);
+		} else {
+			snprintf(line, sizeof(line),
+			    "\r\n[wuji-usb] clearing sdam=0x7148 & rebooting to Android (apid=%d old=0x%02x val=0x%02x rb=0x%02x ok)\r\n",
+			    (int)apid, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
+			usb_ring_puts(line);
+			usb_flush_before_reset(50U);
+			psci_system_reset();
+		}
+		break;
+	}
 	case WUJI_CMD_GPU_STATUS: {
 		static char gbuf[4096];
 		size_t n = wuji_gpu_format_status(gbuf, sizeof(gbuf));
@@ -730,6 +753,16 @@ usb_handle_console_cmd(char ch)
 	case WUJI_CMD_GPU_PROFILE: {
 		int rc = wuji_gpu_set_profile((uint32_t)cmd.arg0);
 		snprintf(line, sizeof(line), "\r\n[wuji-gpu] set profile=%d -> rc=%d\r\n", (int)cmd.arg0, rc);
+		usb_ring_puts(line);
+		break;
+	}
+	case WUJI_CMD_SET_TE_PHASE: {
+		wuji_te_set_phase_us((uint32_t)cmd.arg0);
+		uint32_t imm = 0, def = 0, ph = 0, hz = 0, pus = 0, lck = 0;
+		wuji_te_present_stats(&imm, &def, &ph);
+		wuji_te_get_diag(&hz, &pus, &lck);
+		snprintf(line, sizeof(line), "\r\n[wuji-te] phase=%uus hz=%u period=%uus locks=%u imm=%u def=%u\r\n",
+		    (unsigned)ph, (unsigned)hz, (unsigned)pus, (unsigned)lck, (unsigned)imm, (unsigned)def);
 		usb_ring_puts(line);
 		break;
 	}

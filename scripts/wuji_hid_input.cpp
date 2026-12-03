@@ -7,6 +7,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSArray.h>
 #include "OriginalHidDeviceABI.h"
 #include "wuji_goodix_proto.h"
 
@@ -222,6 +223,96 @@ WujiHidInput::getDiagnostics(uint32_t *desc_cnt, uint32_t *open_cnt,
 		it1->release();
 	}
 	snprintf(drv_buf, drv_len, "%s/%s/%s", c1, c2, openedBy[0] ? openedBy : "-");
+}
+
+
+/* --- r61: Native iPadOS kIOHIDDigitizerEventFromEdgeTip (0x800) hook ---
+ * Called via 1-instruction BL patch at IOHIDEventDriver::handleDigitizerCollectionReport (0xfffffff004af9c24)
+ * right before IOHIDEventService::dispatchEvent(collectionEvent, 0).
+ * Verified 21H461 IOHIDEvent vtable slots:
+ *   [23] (+184) getIntegerValue(uint32_t field, uint32_t options)
+ *   [24] (+192) setIntegerValue(uint32_t field, int32_t value, uint32_t options)
+ *   [25] (+200) getFixedValue(uint32_t field, uint32_t options)
+ * Verified IOHIDEvent fields: +0x10 _data (size u32, type u32 == 11 Digitizer), +0x18 _children (OSArray *).
+ * Verified IOHIDEventService vtable slot [198] (+1584): dispatchEvent(IOHIDEvent *, IOOptionBits). */
+static uint32_t gWujiEdgeTipActiveMask = 0U;
+static volatile uint32_t gWujiEdgeTipMarked = 0U;
+static volatile uint32_t gWujiEdgeHookCalls = 0U;
+
+extern "C" __attribute__((used, noinline)) void
+wuji_hid_dispatch_edge_hook(void *driver, void *collectionEvent, uint32_t options)
+{
+	__atomic_fetch_add(&gWujiEdgeHookCalls, 1U, __ATOMIC_RELAXED);
+	if (collectionEvent) {
+		typedef int32_t (*GetIntFn)(void *, uint32_t, uint32_t);
+		typedef void    (*SetIntFn)(void *, uint32_t, int32_t, uint32_t);
+		typedef int32_t (*GetFixFn)(void *, uint32_t, uint32_t);
+
+		uint32_t *pdata = *(uint32_t **)((uintptr_t)collectionEvent + 0x10U);
+		if (pdata && pdata[1] == 11U /* kIOHIDEventTypeDigitizer */) {
+			OSObject *rawKids = *(OSObject **)((uintptr_t)collectionEvent + 0x18U);
+			OSArray *kids = rawKids ? OSDynamicCast(OSArray, rawKids) : nullptr;
+			bool anyEdge = false;
+			if (kids) {
+				unsigned cnt = kids->getCount();
+				for (unsigned i = 0; i < cnt; i++) {
+					OSObject *obj = kids->getObject(i);
+					if (!obj) continue;
+					uint32_t *cdata = *(uint32_t **)((uintptr_t)obj + 0x10U);
+					if (!cdata || cdata[1] != 11U) continue;
+					void **cvtbl = *(void ***)obj;
+					GetIntFn cGetInt = (GetIntFn)cvtbl[23];
+					SetIntFn cSetInt = (SetIntFn)cvtbl[24];
+					GetFixFn cGetFix = (GetFixFn)cvtbl[25];
+					int32_t idx   = cGetInt(obj, 0x000b0005U /* Index */, 0U);
+					int32_t mask  = cGetInt(obj, 0x000b0007U /* EventMask */, 0U);
+					int32_t touch = cGetInt(obj, 0x000b0009U /* Touch */, 0U);
+					int32_t x_fix = cGetFix(obj, 0x000b0000U /* X: 0..0x10000 */, 0U);
+					int32_t y_fix = cGetFix(obj, 0x000b0001U /* Y: 0..0x10000 */, 0U);
+					if (idx >= 0 && idx < 16) {
+						uint32_t bit = 1U << (unsigned)idx;
+						/* r63: Touch-Down transition (kIOHIDDigitizerEventTouch=0x2, touch=1):
+						 * All 4 edges (Portrait + Landscape): bottom/right >= 0xEE00 (~6.9%), top/left <= 0x0E00 (~5.5%) */
+						if ((mask & 0x2) && touch != 0) {
+							if (y_fix >= 0xEE00 || y_fix <= 0x0E00 || x_fix <= 0x0E00 || x_fix >= 0xEE00) {
+								gWujiEdgeTipActiveMask |= bit;
+							} else {
+								gWujiEdgeTipActiveMask &= ~bit;
+							}
+						}
+						if (gWujiEdgeTipActiveMask & bit) {
+							cSetInt(obj, 0x000b0007U, mask | 0x800 /* FromEdgeTip */, 0U);
+							anyEdge = true;
+						}
+						if (touch == 0) {
+							gWujiEdgeTipActiveMask &= ~bit;
+						}
+					}
+				}
+			}
+			if (anyEdge) {
+				void **pvtbl = *(void ***)collectionEvent;
+				GetIntFn pGetInt = (GetIntFn)pvtbl[23];
+				SetIntFn pSetInt = (SetIntFn)pvtbl[24];
+				int32_t pmask = pGetInt(collectionEvent, 0x000b0007U, 0U);
+				pSetInt(collectionEvent, 0x000b0007U, pmask | 0x800, 0U);
+				__atomic_fetch_add(&gWujiEdgeTipMarked, 1U, __ATOMIC_RELAXED);
+			}
+		}
+	}
+	if (driver) {
+		typedef void (*DispatchFn)(void *, void *, uint32_t);
+		void **dvtbl = *(void ***)driver;
+		DispatchFn origDispatch = (DispatchFn)dvtbl[198];
+		origDispatch(driver, collectionEvent, options);
+	}
+}
+
+extern "C" void
+wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked)
+{
+	if (calls)  *calls  = __atomic_load_n(&gWujiEdgeHookCalls, __ATOMIC_RELAXED);
+	if (marked) *marked = __atomic_load_n(&gWujiEdgeTipMarked, __ATOMIC_RELAXED);
 }
 
 extern "C" {

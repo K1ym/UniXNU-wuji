@@ -1,20 +1,29 @@
 From: UniXNU-wuji
-Subject: Log backboardd/SpringBoard/MobileSafari fatal exceptions and exit reasons to console
+Subject: Log UI/Settings/GPU-client fatal exceptions and exit reasons to console and COM4 ring
 
 diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
 --- a/bsd/uxkern/ux_exception.c
 +++ b/bsd/uxkern/ux_exception.c
-@@ -127,6 +127,15 @@ handle_ux_exception(thread_t                    thread,
+@@ -127,6 +127,24 @@ handle_ux_exception(thread_t                    thread,
  	/* Translate exception and code to signal type */
  	int ux_signal = ux_exception(exception, code, subcode);
  
-+	if (strncmp(p->p_comm, "backboardd", 10) == 0 ||
-+	    strncmp(p->p_comm, "SpringBoard", 11) == 0 ||
-+	    strncmp(p->p_comm, "MobileSafari", 12) == 0 ||
-+	    strncmp(p->p_comm, "adrenoprobed", 12) == 0) {
-+		printf("wuji-exc: %s(%d) exc=%d sig=%d code=0x%llx sub=0x%llx\n",
++	if (ux_signal != 0 &&
++	    (strncmp(p->p_comm, "backboardd", 10) == 0 ||
++	     strncmp(p->p_comm, "SpringBoard", 11) == 0 ||
++	     strncmp(p->p_comm, "Preferences", 11) == 0 ||
++	     strncmp(p->p_comm, "MobileSafari", 12) == 0 ||
++	     strncmp(p->p_comm, "com.apple.WebKit", 16) == 0 ||
++	     strncmp(p->p_comm, "iconservicesagent", 17) == 0 ||
++	     strncmp(p->p_comm, "Spotlight", 9) == 0 ||
++	     strncmp(p->p_comm, "spaceattribution", 16) == 0 ||
++	     strncmp(p->p_comm, "Settings", 8) == 0)) {
++		extern void wuji_crash_ring_push(const char *msg);
++		char _wbuf[96];
++		snprintf(_wbuf, sizeof(_wbuf), "exc %s(%d) e=%d sig=%d c=0x%llx sub=0x%llx",
 +		    p->p_comm, proc_getpid(p), exception, ux_signal,
 +		    (unsigned long long)code, (unsigned long long)subcode);
++		wuji_crash_ring_push(_wbuf);
 +	}
 +
  	uthread_t ut = get_bsdthread_info(thread);
@@ -23,38 +32,43 @@ diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1512,6 +1512,16 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1490,6 +1490,17 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
+ }
+ 
++char wuji_crash_ring[16][96];
++volatile uint32_t wuji_crash_ring_count = 0;
++
++void
++wuji_crash_ring_push(const char *msg)
++{
++	uint32_t idx = os_atomic_inc_orig(&wuji_crash_ring_count, relaxed) & 15u;
++	strlcpy(wuji_crash_ring[idx], msg ? msg : "", sizeof(wuji_crash_ring[idx]));
++	printf("wuji-crash: %s\n", wuji_crash_ring[idx]);
++}
++
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
+@@ -1512,6 +1523,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	}
  #endif
  
-+	if (strncmp(p->p_comm, "backboardd", 10) == 0 ||
-+	    strncmp(p->p_comm, "SpringBoard", 11) == 0 ||
-+	    strncmp(p->p_comm, "MobileSafari", 12) == 0 ||
-+	    strncmp(p->p_comm, "adrenoprobed", 12) == 0) {
-+		printf("wuji-exit: %s(%d) rv=0x%x ns=%u code=0x%llx\n",
-+		    p->p_comm, proc_getpid(p), rv,
-+		    exit_reason ? (unsigned)exit_reason->osr_namespace : 0u,
-+		    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL);
++	{
++		uint32_t ns = exit_reason ? (uint32_t)exit_reason->osr_namespace : 0u;
++		uint64_t rc = exit_reason ? (uint64_t)exit_reason->osr_code : 0ULL;
++		int sig = WTERMSIG(rv);
++		if (sig != 0 || ns != 0u ||
++		    strncmp(p->p_comm, "Preferences", 11) == 0 ||
++		    strncmp(p->p_comm, "backboardd", 10) == 0 ||
++		    strncmp(p->p_comm, "SpringBoard", 11) == 0) {
++			char _wbuf[96];
++			snprintf(_wbuf, sizeof(_wbuf), "exit %s(%d) rv=0x%x sig=%d ns=%u c=0x%llx",
++			    p->p_comm, proc_getpid(p), rv, sig, ns, (unsigned long long)rc);
++			wuji_crash_ring_push(_wbuf);
++		}
 +	}
 +
  	/*
  	 * If a thread in this task has already
  	 * called exit(), then halt any others
-diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
---- a/bsd/vfs/vfs_vnops.c
-+++ b/bsd/vfs/vfs_vnops.c
-@@ -449,6 +449,14 @@ continue_create_lookup:
- 		dvp = ndp->ni_dvp;
- 		vp = ndp->ni_vp;
- 
-+		if (ndp->ni_cnd.cn_nameptr &&
-+		    strncmp(ndp->ni_cnd.cn_nameptr, "runtime-stderr.log", 18) == 0) {
-+			if (vp != NULL) vnode_put(vp);
-+			if (dvp != NULL) vnode_put(dvp);
-+			nameidone(ndp);
-+			return EACCES;
-+		}
-+
- 		batched = vnode_compound_open_available(dvp);
- 
- 		/* not found, create */

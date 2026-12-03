@@ -495,14 +495,14 @@ a840_cpp_files = [
         'A830Recovery.cpp', 'A830Dcvs.cpp',
         'NativeAdrenoClient.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoPublish.cpp',
     ]
-] + [scripts_dir / 'wuji_gpu_board.cpp']
+] + [scripts_dir / 'wuji_gpu_board.cpp', scripts_dir / 'wuji_scmi_cpufreq.cpp']
 
 a840_c_files = [
     a840_dir / 'platform/sm8750' / f for f in [
         'Sm8750GpuPower.c', 'Sm8750Rpmh.c', 'Sm8750Scm.c', 'Sm8750SocInfo.c',
         'Sm8750AossQmp.c', 'Sm8750Llcc.c', 'Sm8750Tsens.c',
     ]
-] + [pm4_kit / 'AdrenoPM4.c'] + sorted(p for p in smmu_kit.glob('ArmSmmu4K*.c'))
+] + [pm4_kit / 'AdrenoPM4.c', scripts_dir / 'wuji_scmi_cpufreq_proto.c'] + sorted(p for p in smmu_kit.glob('ArmSmmu4K*.c'))
 
 c_recipe_path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
 c_record = json.loads(c_recipe_path.read_text().strip().rstrip(','))

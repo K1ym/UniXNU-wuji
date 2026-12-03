@@ -79,7 +79,7 @@ loader = "firmware"
 title = "UniXNU"
 timeout = 3
 tools = true
-kernel_args = ["debug=0x14e", "-no_slto_panic", "dk=0", "smp=1", "smp-gic=1", "armcpu-self-ipi=1", "cpus=8", "armcpu-diagnostics=1", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0", "rd=wujiufs0", "wuji_ufs_dma=1", "no-lc=1", "-apfs_shared_datavolume", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "vsync=60", "vsync-fixed=1", "aks=1", "aks-sls=3"]
+kernel_args = ["debug=0x14e", "-no_slto_panic", "dk=0", "smp=1", "smp-gic=1", "armcpu-self-ipi=1", "cpus=8", "armcpu-diagnostics=1", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0", "rd=wujiufs0", "wuji_ufs_dma=1", "no-lc=1", "-apfs_shared_datavolume", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3", "pagani-idle-flush=0", "gpu-addon=1", "wuji-gpu-auto=1", "fb-gpu=1"]
 
 [package]
 unixnu = "../UniXNU"
@@ -90,7 +90,7 @@ unixnu = "../UniXNU"
 
 [payload.adt]
 chip_id = "207"
-owned_memory_size = "0x100000000"
+owned_memory_size = "0x180000000"
 unique_chip_id = "required"
 
 [adt.root.string]
@@ -108,7 +108,7 @@ effective-security-mode-ap = 1
 
 [adt.product.string]
 model = "lenovo,wuji"
-artwork-display-gamut = "P3"
+artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1

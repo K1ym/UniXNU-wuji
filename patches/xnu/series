@@ -6,3 +6,7 @@
 0005-wuji-gpu-addon-hook.patch
 0006-wuji-adreno-grant-all.patch
 0007-wuji-crash-log.patch
+0008-wuji-idle-flush.patch
+0009-wuji-vm-4k-limits.patch
+0010-wuji-compressor-thrashing.patch
+0011-wuji-gpu-client-memlimits.patch

@@ -186,7 +186,7 @@ void initBoardOnce()
     gBoard.cb_gpu   = 0u;
     gBoard.cb_gmu   = 2u;
     gBoard.smmu_actlr = 0x303u;
-    gBoard.pool_mib   = 256u; /* 128 MiB pool: plenty for S0..S8 without starving iPadOS */
+    gBoard.pool_mib   = 1024u; /* r63: 1024 MiB BO pool (6 GiB DRAM window, overrideable via pagani-gpu-pool) */
 
     gBoard.qfprom_speedbin_offset = WUJI_GPU_QFPROM_SPEEDBIN_OFFSET;
     gBoard.speedbin_shift         = WUJI_GPU_SPEEDBIN_BIT_OFFSET;
@@ -231,6 +231,12 @@ void initBoardOnce()
 
     Adreno830ParseKnobs(&gBoard, bootArgGetter, nullptr);
     gBoard.knobs.profile = gProfileOverride;
+    if (!(gBoard.flags & (1u << Adreno830KnobMaxLevel))) {
+        gBoard.knobs.maxlevel = 16u; /* Unlock full SM8850 OPP table under Auto DCVS (up to 726 MHz safe / 1.05+ GHz w/ ACD) */
+    }
+    if (!(gBoard.flags & (1u << Adreno830KnobIrq))) {
+        gBoard.knobs.irq = 1u; /* Attach GPU IRQ 332 for interrupt-driven fence wakeups */
+    }
     gBoard.knobs.trace   = 1u; /* Capture compact stage+register+SMC trace into COM4 ring */
     gBoard.knobs.status   = 3u;
     gBoard.knobs.cohtest  = 1u;
@@ -252,6 +258,11 @@ void gpuStepWorker(void *, wait_result_t)
 } /* namespace */
 
 /* Strong overrides for Adreno830Status.cpp's weak BootProgress trace hooks */
+extern "C" { extern char wuji_crash_ring[16][96]; extern volatile uint32_t wuji_crash_ring_count;
+  void wuji_te_present_stats(uint32_t *imm, uint32_t *def, uint32_t *phase_us);
+  void wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks);
+  size_t wuji_perf_format_diag(char *buf, size_t cap);
+  size_t wuji_cpufreq_format_diag(char *buf, size_t cap); }
 extern "C" int boot_progress_trace_enabled(void)
 {
     return 1;
@@ -372,6 +383,30 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
             }
         }
     }
+    if (n + 80u < max_len) {
+        uint32_t pm = 0, um = 0, imp = 0;
+        NativeAdrenoMemory::usage(&pm, &um, &imp);
+        r = snprintf(out + n, max_len - n,
+            "  MEM pool=%uM used=%uM imp=%u coh=%u maxlvl=%u irq=%u\r\n",
+            (unsigned)pm, (unsigned)um, (unsigned)imp,
+            (unsigned)gBoard.knobs.coherent, (unsigned)gBoard.knobs.maxlevel, (unsigned)gBoard.knobs.irq);
+        if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+    }
+    if (n + 80u < max_len) {
+        uint32_t imm = 0, def = 0, ph = 0, hz = 0, pus = 0, lck = 0;
+        wuji_te_present_stats(&imm, &def, &ph);
+        wuji_te_get_diag(&hz, &pus, &lck);
+        r = snprintf(out + n, max_len - n,
+            "  TE hz=%u period=%uus locks=%u phase=%uus imm=%u def=%u\r\n",
+            (unsigned)hz, (unsigned)pus, (unsigned)lck, (unsigned)ph, (unsigned)imm, (unsigned)def);
+        if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+    }
+    if (n + 260u < max_len) {
+        n += wuji_perf_format_diag(out + n, max_len - n);
+    }
+    if (n + 140u < max_len) {
+        n += wuji_cpufreq_format_diag(out + n, max_len - n);
+    }
     /* Live Metal plugin markers, IOCTL/view/NGP telemetry, and per-client failure text */
     if (n + 160u < max_len) {
         const auto &md = native_adreno_metal_diag;
@@ -446,6 +481,16 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
             c.name, (unsigned)c.opens, (unsigned)c.refused, (unsigned)c.closes,
             (unsigned)c.slot, (unsigned)c.peak_mib, (unsigned)c.last_refusal, (unsigned)c.hangs);
         if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+    }
+    const uint32_t ecnt = __atomic_load_n(&wuji_crash_ring_count, __ATOMIC_RELAXED);
+    if (ecnt > 0u && n + 100u < max_len) {
+        const uint32_t eshow = ecnt < 8u ? ecnt : 8u;
+        const uint32_t estart = ecnt - eshow;
+        for (uint32_t k = 0; k < eshow && n + 100u < max_len; ++k) {
+            r = snprintf(out + n, max_len - n, "  EXC[%u] %.90s\r\n",
+                (unsigned)(estart + k), wuji_crash_ring[(estart + k) & 15u]);
+            if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
+        }
     }
     return n;
 }

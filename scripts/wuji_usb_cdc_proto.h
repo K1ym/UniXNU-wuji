@@ -187,7 +187,9 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_GPU_STEP    = 11, /* g0..g8 or g <0..8>: step Adreno 840v2 to S<n> */
 	WUJI_CMD_GPU_TRACE   = 12, /* gl + CR/LF: drain GPU bring-up trace ring */
 	WUJI_CMD_GPU_PROFILE = 13, /* gp <0|1> + CR/LF: set profile (0=design, 1=annibale) */
-	WUJI_CMD_INVALID     = 14
+	WUJI_CMD_INVALID     = 14,
+	WUJI_CMD_SET_TE_PHASE = 15, /* p <phase_us>: tune hardware TE present phase */
+	WUJI_CMD_BOOTOS       = 16  /* strict "BOOTOS!" + CR/LF: clear PMK8850 0x7148 reason=0 & reboot to Android */
 };
 
 struct wuji_usb_cmd_result {
