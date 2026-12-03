@@ -105,13 +105,12 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 index 5a5574ea..b12c67b4 100644
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
-@@ -17,6 +17,9 @@
+@@ -17,6 +17,8 @@
  #define __ARM_COHERENT_CACHE__    1
  #define __ARM_DEBUG__             7
  #define __ARM64_PMAP_SUBPAGE_L1__ 1
-+/* SM8850 (6+2 Oryon Gen 3): two-cluster AMP with Edge scheduler + 16-bit hardware ASIDs. */
++/* SM8850 (6+2 Oryon Gen 3): two-cluster AMP with Edge scheduler. */
 +#define __ARM_AMP__               1
-+#define HAS_16BIT_ASID            1
  
  /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
  #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
