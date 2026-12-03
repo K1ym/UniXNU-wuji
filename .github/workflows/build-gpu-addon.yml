@@ -6,11 +6,11 @@ on:
       unixnu_rev:
         description: 'UniXNU core commit SHA'
         required: false
-        default: '47657585ad2b357de7d544e7bd94057d0cef6c13'
+        default: '137740473de6ce9026484f69eb3c5d1703cf77ee'
       target:
-        description: 'Apple target (ios = iPadOS 17.7.11 21H461)'
+        description: 'Apple target (ios27 = iPadOS 27.0.1 24A446, ios = iPadOS 17.7.11 21H461)'
         required: false
-        default: 'ios'
+        default: 'ios27'
         type: choice
         options:
           - ios
@@ -23,7 +23,7 @@ on:
 
 jobs:
   build-gpu-addon:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'

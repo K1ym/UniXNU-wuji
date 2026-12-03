@@ -1,6 +1,8 @@
-# SM8850 (canoe) XNU 12377 SoC patches in application order, mirroring UniXNU-sm8550-common.
-# native-smp-secondary boots secondary CPUs on non-Apple platforms; sheng-platform-power is the
-# compile-gated context the os-series zzz-boot-progress.patch needs at bsd_init.c. Both are the
-# sm8550-common xnu-12377 variants.
+# SM8850 (canoe) XNU 12377 SoC patches in application order.
+# native-smp-secondary preserves AFF2|AFF1|AFF0 for SM8850 6+2 Oryon secondary boot.
+# 0003 drops the Gunyah-trapping CNTP_CTL_EL0 write; 0004 preserves AFF2 in ml_get_cpu_number.
+# sheng-platform-power provides the bsd_init context expected by os-series zzz-boot-progress.patch.
 native-smp-secondary.patch
+0003-gunyah-virtual-timer-only.patch
+0004-sm8850-mpidr-aff2-cpu-number.patch
 sheng-platform-power.patch

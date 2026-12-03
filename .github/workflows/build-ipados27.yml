@@ -1,0 +1,112 @@
+name: Build Wuji iPadOS 27.0.1 (24A446, arm64e)
+
+# Aligned with upstream UniXNU .github/workflows/macos.yml (macos-26 + Xcode 26.6).
+# Builds production arm64e kernel (xnu-12377.121.6 + 24A446 prelink), AEA userdata-root.img,
+# and payload/logs without uploading proprietary blobs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_rev:
+        description: "Upstream UniXNU core commit SHA"
+        required: false
+        default: "137740473de6ce9026484f69eb3c5d1703cf77ee"
+      xcode:
+        description: "Xcode version on macos-26 (/Applications/Xcode_<version>.app)"
+        required: false
+        default: "26.6"
+      steps:
+        description: "UniXNU build steps to run"
+        type: choice
+        options:
+          - kernel
+          - kernel payload
+          - kernel userdata
+          - kernel userdata payload
+        default: kernel
+      ipsw_url:
+        description: "Optional IPSW URL override (empty uses profiles/os/ipados-27.0.1-24A446)"
+        required: false
+        default: ""
+      skip_setup:
+        description: "Mark Setup as done in the Data seed"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wuji-ipados27-${{ github.ref }}-${{ inputs.steps }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      UNIXNU_IPSW: ${{ inputs.ipsw_url }}
+    steps:
+      - name: Checkout UniXNU-wuji (device repo)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout upstream UniXNU (1377404)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch --depth=1 origin "${{ inputs.unixnu_rev }}"
+          git -C UniXNU checkout --detach FETCH_HEAD
+          git -C UniXNU submodule update --init --depth=1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install macOS build tools (dtc, mtools, ipsw)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install dtc mtools blacktop/tap/ipsw
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          command -v aea ipsw dtc mformat mcopy
+
+      - name: Configure and inspect iPadOS 27.0.1 (24A446) plan
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig wuji_ipados27_defconfig -D ../device
+          ./unixnu status --json -D ../device | tee ../status-ipados27.json
+          ./unixnu fetch -D ../device
+
+      - name: Run build steps (${{ inputs.steps }})
+        working-directory: UniXNU
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./unixnu build ${{ inputs.steps }} -D ../device
+
+      - name: Upload build logs & manifest (no proprietary blobs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wuji-ipados27-logs-${{ github.run_id }}
+          retention-days: 7
+          path: |
+            status-ipados27.json
+            UniXNU/out/wuji/ipados-27.0.1-24A446/*/logs/**
+            UniXNU/out/wuji/ipados-27.0.1-24A446/*/userdata/userdata-root.json
+          if-no-files-found: warn
