@@ -143,8 +143,12 @@ jobs:
           if [ "${{ inputs.publish }}" = "true" ]; then
             pub_flag="--publish"
           fi
-          cp build/adreno-metal-plugin/trust.json build/wuji-out/trust.json
-          python3 scripts/make-gpu-addon.py $pub_flag build/wuji-out/wuji-gpu-addon.bin
+          plugin_dir="build/adreno-metal-plugin"
+          if [ "${{ inputs.target }}" = "ios27" ]; then
+            plugin_dir="build/adreno-metal-plugin27"
+          fi
+          cp "$plugin_dir/trust.json" build/wuji-out/trust.json
+          ADRENO_PLUGIN_DIR="$PWD/$plugin_dir" python3 scripts/make-gpu-addon.py $pub_flag build/wuji-out/wuji-gpu-addon.bin
 
           # Extract CDHashes of all Mach-O binaries inside the addon for trustcache appending
           python3 - <<'PY'
@@ -175,5 +179,5 @@ jobs:
             UniXNU/build/wuji-out/wuji-gpu-addon.bin
             UniXNU/build/wuji-out/cdhashes.txt
             UniXNU/build/wuji-out/SHA256SUMS
-            UniXNU/build/adreno-metal-plugin/build-report.json
+            UniXNU/build/adreno-metal-plugin*/build-report.json
           if-no-files-found: error
