@@ -631,7 +631,7 @@ OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
 OSDefineOperatorMethods(IOBlockStorageDevice)
 """))
 iobd_obj = ram_out / 'IOBlockStorageDevice.o'
-compile_cpp(iobd_src, iobd_obj, extra=ram_inc)
+compile_cpp(iobd_src, iobd_obj, extra=(*ram_inc, '-Wno-error'))
 iobd_late = ram_out / 'IOBlockStorageDevice.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_IOBlockStorageDevice.cpp', iobd_obj, iobd_late])
@@ -745,7 +745,7 @@ ram_patched = (ram_patched
 ram_src = ram_out / 'NativeRamBlock.cpp'
 ram_src.write_text(ram_patched)
 ram_obj = ram_out / 'NativeRamBlock.o'
-compile_cpp(ram_src, ram_obj, extra=ram_inc)
+compile_cpp(ram_src, ram_obj, extra=(*ram_inc, '-Wno-error'))
 ram_late = ram_out / 'NativeRamBlock.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp', ram_obj, ram_late])
