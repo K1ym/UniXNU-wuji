@@ -607,6 +607,154 @@ fw_obj = gpu_out / 'wuji_gpu_firmware.o'
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj])
 board_objs.append(fw_obj)
 
+
+# ==============================================================================
+# 5b. NativeRamBlock + IOBlockStorageDevice (24A446 Data DBRDISK1 + Persist)
+# ==============================================================================
+storage_hdrs = ROOT / 'build/storage-abi/include'
+storage_src_dir = ROOT / 'refer/IOStorageFamily'
+ram_block_dir = ROOT / 'drivers/RamBlock'
+ram_out = OUT / 'ram-block'
+ram_out.mkdir(exist_ok=True)
+ram_inc = ('-I', str(storage_hdrs), '-I', str(ram_block_dir))
+
+iobd_orig = (storage_src_dir / 'IOBlockStorageDevice.cpp').read_text()
+iobd_macro = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+require(iobd_orig.count(iobd_macro) == 1, 'IOBlockStorageDevice macro anchor missing')
+iobd_src = ram_out / 'IOBlockStorageDevice.cpp'
+iobd_src.write_text(iobd_orig.replace(iobd_macro, """
+extern "C" const OSMetaClass *native_source_storage_parent(void);
+OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )
+IOBlockStorageDevice::MetaClass::MetaClass()
+    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}
+OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
+OSDefineOperatorMethods(IOBlockStorageDevice)
+"""))
+iobd_obj = ram_out / 'IOBlockStorageDevice.o'
+compile_cpp(iobd_src, iobd_obj, extra=ram_inc)
+iobd_late = ram_out / 'IOBlockStorageDevice.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_IOBlockStorageDevice.cpp', iobd_obj, iobd_late])
+board_objs.append(iobd_late)
+
+ram_orig = (ram_block_dir / 'NativeRamBlock.cpp').read_text()
+# Remove weak_import so ld64 links strong local symbols without chained imports.
+ram_patched = ram_orig.replace(' __attribute__((weak_import))', '')
+old_select_guard = '  if (!uuid || strlen(uuid) != 36 || !device || !path || size < 6) return 0;'
+new_select_guard = (
+    '  const bool wildcard = uuid && strcmp(uuid, "*") == 0;\n'
+    '  if (!uuid || (!wildcard && strlen(uuid) != 36) || !device || !path || size < 6) return 0;'
+)
+old_select_match = (
+    '  OSDictionary *matching = IOService::serviceMatching("IOMedia");\n'
+    '  OSDictionary *properties = OSDictionary::withCapacity(1);\n'
+    '  OSString *wanted = OSString::withCString(uuid);\n'
+    '  if (!matching || !properties || !wanted) {\n'
+    '    OSSafeReleaseNULL(wanted); OSSafeReleaseNULL(properties); OSSafeReleaseNULL(matching);\n'
+    '    return 0;\n'
+    '  }\n'
+    '  bool ready = properties->setObject("UUID", wanted) && matching->setObject("IOPropertyMatch", properties);\n'
+    '  wanted->release(); properties->release();'
+)
+new_select_match = (
+    '  for (unsigned attempt = 0; attempt < 300; ++attempt) {\n'
+    '  OSDictionary *matching = IOService::serviceMatching("IOMedia");\n'
+    '  OSDictionary *properties = wildcard ? nullptr : OSDictionary::withCapacity(1);\n'
+    '  OSString *wanted = wildcard ? nullptr : OSString::withCString(uuid);\n'
+    '  if (!matching || (!wildcard && (!properties || !wanted))) {\n'
+    '    OSSafeReleaseNULL(wanted); OSSafeReleaseNULL(properties); OSSafeReleaseNULL(matching);\n'
+    '    return 0;\n'
+    '  }\n'
+    '  bool ready = wildcard ? true : (properties->setObject("UUID", wanted) && matching->setObject("IOPropertyMatch", properties));\n'
+    '  OSSafeReleaseNULL(wanted); OSSafeReleaseNULL(properties);'
+)
+old_select_cmp = (
+    '    if (!identity || strcmp(identity->getCStringNoCopy(), uuid) || !name || !mjr || !mnr ||'
+)
+new_select_cmp = (
+    '    OSBoolean *whole = OSDynamicCast(OSBoolean, media->getProperty("Whole"));\n'
+    '    const bool wantMatch = wildcard\n'
+    '        ? (whole != kOSBooleanTrue && identity && identity->getLength() == 36 &&\n'
+    '           media->getName() && strcmp(media->getName(), "Data") == 0)\n'
+    '        : (identity && strcmp(identity->getCStringNoCopy(), uuid) == 0);\n'
+    '    if (!wantMatch || !name || !mjr || !mnr ||'
+)
+old_select_end = (
+    '  iterator->release();\n'
+    '  if (!selected || matches != 1) return 0;'
+)
+new_select_end = (
+    '  iterator->release();\n'
+    '  if (selected && (matches == 1 || wildcard)) {\n'
+    '    *device = candidate;\n'
+    '    strlcpy(path, candidatePath, size);\n'
+    '    if (seedBase) *seedBase = base;\n'
+    '    if (seedBytes) *seedBytes = bytes;\n'
+    '    if (seedDigest) memcpy(seedDigest, hash, 32);\n'
+    '    return 1;\n'
+    '  }\n'
+    '  if (!native_ram_block_ready || matches > 0) return 0;\n'
+    '  IOSleep(10);\n'
+    '  }\n'
+    '  return 0;\n'
+    '  if (false) {'
+)
+# Cleaner rewrite: avoid dead `if (false) {` by matching up to `return 1;\n}`
+old_select_tail = (
+    '  iterator->release();\n'
+    '  if (!selected || matches != 1) return 0;\n'
+    '  *device = candidate;\n'
+    '  strlcpy(path, candidatePath, size);\n'
+    '  if(seedBase)*seedBase=base;\n'
+    '  if(seedBytes)*seedBytes=bytes;\n'
+    '  if(seedDigest)memcpy(seedDigest,hash,32);\n'
+    '  return 1;\n'
+    '}'
+)
+new_select_tail = (
+    '  iterator->release();\n'
+    '  if (selected && matches == 1) {\n'
+    '    *device = candidate;\n'
+    '    strlcpy(path, candidatePath, size);\n'
+    '    if (seedBase) *seedBase = base;\n'
+    '    if (seedBytes) *seedBytes = bytes;\n'
+    '    if (seedDigest) memcpy(seedDigest, hash, 32);\n'
+    '    return 1;\n'
+    '  }\n'
+    '  if (!native_ram_block_ready) break;\n'
+    '  IOSleep(10);\n'
+    '  }\n'
+    '  return 0;\n'
+    '}'
+)
+# Also in wildcard mode allow scanning multiple IOMedia nodes (container whole-disk + Data leaf)
+old_loop_cnt = '    if (++matches != 1) { selected = false; break; }'
+new_loop_cnt = '    if (!wildcard && ++matches != 1) { selected = false; break; }'
+old_loop_pick = '      selected = true;\n      break;'
+new_loop_pick = '      if (wildcard && ++matches != 1) { selected = false; break; }\n      selected = true;\n      break;'
+
+for pat in (old_select_guard, old_select_match, old_select_cmp, old_select_tail, old_loop_cnt, old_loop_pick):
+    require(ram_patched.count(pat) == 1, f'NativeRamBlock patch anchor missing: {pat[:60]}')
+ram_patched = (ram_patched
+               .replace(old_select_guard, new_select_guard, 1)
+               .replace(old_select_match, new_select_match, 1)
+               .replace(old_select_cmp, new_select_cmp, 1)
+               .replace(old_loop_cnt, new_loop_cnt, 1)
+               .replace(old_loop_pick, new_loop_pick, 1)
+               .replace(old_select_tail, new_select_tail, 1))
+ram_src = ram_out / 'NativeRamBlock.cpp'
+ram_src.write_text(ram_patched)
+ram_obj = ram_out / 'NativeRamBlock.o'
+compile_cpp(ram_src, ram_obj, extra=ram_inc)
+ram_late = ram_out / 'NativeRamBlock.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp', ram_obj, ram_late])
+board_objs.append(ram_late)
+
+ram_sup_obj = ram_out / 'wuji_ram_block_support.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_ram_block_support.cpp', ram_sup_obj, extra=ram_inc)
+board_objs.append(ram_sup_obj)
+
 # ==============================================================================
 # 6. Archive into libNativeLegacyDisplay.late.a & libNativeLegacyDisplay.a
 # ==============================================================================
