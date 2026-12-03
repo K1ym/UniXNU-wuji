@@ -27,6 +27,7 @@ archives = [
   "build-libpthread-kernel.py",
   "component:SoftwareAES",
   "component:AppleKeyStoreState",
+  "build-gop-legacy-display-27.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 

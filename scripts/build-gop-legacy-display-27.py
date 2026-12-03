@@ -348,7 +348,7 @@ def compile_cpp(src, dst, extra=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
             '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-            '-Wno-missing-designated-field-initializers',
+            '-Wno-missing-designated-field-initializers', '-Wno-deprecated-volatile', '-Wno-unused-function', '-Wno-overloaded-virtual',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
     run(cmd, cwd=rec_cpp['directory'])
 
@@ -369,7 +369,7 @@ def compile_c(src, dst, extra=()):
             cmd.append(v)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-Wno-unused-parameter',
-            '-Wno-missing-designated-field-initializers',
+            '-Wno-missing-designated-field-initializers', '-Wno-deprecated-volatile', '-Wno-unused-function', '-Wno-overloaded-virtual',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
     run(cmd, cwd=rec_c['directory'])
 
@@ -419,6 +419,21 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
     return memory?memory->getLength():0;
 }
+extern "C" {
+    __attribute__((weak)) volatile int wuji_r11_union_rc = 0;
+    __attribute__((weak)) volatile int wuji_r11_libobjc_rc = 0;
+    __attribute__((weak)) volatile int wuji_r11_dyld_rc = 0;
+    __attribute__((weak)) volatile int wuji_r11_webext_rc = 0;
+    __attribute__((weak)) volatile uint32_t wuji_var_copy_dirs = 0;
+    __attribute__((weak)) volatile uint32_t wuji_var_copy_files = 0;
+    __attribute__((weak)) volatile uint32_t wuji_var_copy_links = 0;
+    __attribute__((weak)) void wuji_print_proc_snapshot(void) {}
+    __attribute__((weak)) char boot_progress_ext[8][48];
+    __attribute__((weak)) int boot_progress_prepare_scanout(void) { return 1; }
+    __attribute__((weak)) void boot_progress_cancel_scanout(void) {}
+    __attribute__((weak)) void boot_progress_stage(const char *) {}
+    __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
+}
 ''')
 compile_cpp(support_src, OUT / 'LegacyDisplaySupport27.o')
 
@@ -465,8 +480,16 @@ hid_abi = json.loads(HID_ABI_PATH.read_text())
 hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
 hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
 # Compile wuji_hid_input.cpp against public IOHIDFamily-2238.120.5 headers so Clang emits exact 24A446 PAC diversities!
-iohid_inc = ROOT / 'refer/IOHIDFamily'
-require(iohid_inc.is_dir(), f'Missing pinned IOHIDFamily headers at {iohid_inc}')
+iohid_repo = ROOT / 'refer/IOHIDFamily'
+require(iohid_repo.is_dir(), f'Missing pinned IOHIDFamily headers at {iohid_repo}')
+iohid_inc = OUT / 'iohid-inc'
+(iohid_inc / 'IOKit').mkdir(parents=True, exist_ok=True)
+for src_sub, dst_rel in ((iohid_repo / 'IOHIDFamily', 'IOKit/hid'),
+                         (iohid_repo / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+    dst_link = iohid_inc / dst_rel
+    if dst_link.is_symlink() or dst_link.exists():
+        dst_link.unlink()
+    dst_link.symlink_to(src_sub.resolve())
 hid_obj = OUT / 'wuji_hid_input.o'
 compile_cpp(SCRIPTS_DIR / 'wuji_hid_input.cpp', hid_obj, extra=('-I', str(iohid_inc), '-DWUJI_HID_USE_PUBLIC_IOHID=1'))
 hid_raw = hid_obj.read_bytes()
