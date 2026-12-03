@@ -13,10 +13,10 @@ index 60d8aa6..dd8919b 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..50c8129
+index 0000000..d0634ab
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2815 @@
+@@ -0,0 +1,2832 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -58,6 +58,7 @@ index 0000000..50c8129
 +#include <kern/locks.h>
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
 +#include <libkern/libkern.h>
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
@@ -67,6 +68,12 @@ index 0000000..50c8129
 +#include <kern/clock.h>
 +
 +#include <libkern/crypto/sha2.h>
++
++extern void wuji_fbcon_mark(const char *s);
++extern void wuji_panic_snapshot_append_to_log(void);
++extern int wuji_owner_crypto_ready(void);
++extern int wuji_ufs_rootdev(dev_t *dev);
++extern boolean_t wuji_mockfs_skip(vnode_t vp);
 +
 +/* SM8850 (canoe) UFS host controller, from the live device tree. */
 +#define WUJI_UFS_HC_PA       0x1D84000ULL
@@ -1014,6 +1021,10 @@ index 0000000..50c8129
 +static LCK_MTX_DECLARE(wuji_log_lock, &wuji_log_lock_grp);
 +
 +/* A WRITE(10) is allowed only inside one mapped extent of the pinned log tail. */
++
++static int ufs_write_blocks_mode(uint64_t lba, uint32_t blocks, const void *src,
++    boolean_t command_locked, boolean_t command_try);
++static int ufs_sync_cache_mode(boolean_t command_locked, boolean_t command_try);
 +
 +/*
 + * Persistent Data overlay window (`NativeRamBlock` PersistOverlay.h) placed
@@ -2804,6 +2815,12 @@ index 0000000..50c8129
 + * /System/Cryptexes/OS symlink points, so dyld finds the cache at the path it
 + * expects.
 + */
++/*
++ * WUJI: mockfs never validates the device it is handed, so it would happily
++ * mount our APFS container as a single executable file.  Let the real
++ * filesystem (APFS) have the device instead.
++ */
++boolean_t
 +wuji_mockfs_skip(vnode_t vp)
 +{
 +	if (!wuji_ufs.ready) {
@@ -2932,10 +2949,24 @@ index 0000000..3c762b8
 +	return 1;
 +}
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bad58ea..53ffe7d 100644
+index bad58ea..b7370cf 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -794,6 +794,12 @@ bsd_init(void)
+@@ -143,6 +143,13 @@
+ #include <net/iptap.h>                  /* for iptap_init() */
+ #include <sys/socketvar.h>              /* for socketinit() */
+ #include <sys/protosw.h>                /* for domaininit() */
++
++#if (DEVELOPMENT || DEBUG) && !XNU_TARGET_OS_OSX
++#undef XNU_OWNER_ROOT_AUDIT
++#define XNU_OWNER_ROOT_AUDIT 1
++#undef XNU_OWNER_ROOT_TRUST
++#define XNU_OWNER_ROOT_TRUST 1
++#endif
+ #include <kern/sched_prim.h>            /* for thread_wakeup() */
+ #include <net/if_ether.h>               /* for ether_family_init() */
+ #include <net/if_gif.h>                 /* for gif_init() */
+@@ -794,6 +801,12 @@ bsd_init(void)
  	/* Initialize the file systems. */
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
@@ -2948,19 +2979,6 @@ index bad58ea..53ffe7d 100644
  #if DEVELOPMENT || DEBUG
  	native_apfs_load_probe();
  	native_mobile_graphics_load_probe();
-@@ -1074,6 +1080,12 @@ bsd_init(void)
- 		require_rootauth = TRUE;
- #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
- 
-+#if (DEVELOPMENT || DEBUG) && !XNU_TARGET_OS_OSX
-+#undef XNU_OWNER_ROOT_AUDIT
-+#define XNU_OWNER_ROOT_AUDIT 1
-+#undef XNU_OWNER_ROOT_TRUST
-+#define XNU_OWNER_ROOT_TRUST 1
-+#endif
- 		if (require_rootauth) {
- 			/* enforce sealedness */
- 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 5a7f6fe..8267aed 100644
 --- a/bsd/kern/kern_exec.c
