@@ -526,10 +526,23 @@ for vt in hid_vtables:
     for i, ent in enumerate(object_vtable(hid_raw, hid_syms, vt, len(hid_slots))):
         if ent and '11IOHIDDevice' in ent[0]:
             slot_of[ent[0]] = i
+# Ensure base IOHIDDevice::handleOpen (slot 91, immediately preceding slot 92 handleClose) is always
+# bound into hid-bindings.o for prelink-regression.json, even when WujiHidInput overrides handleOpen
+# (-fapple-kext dispatches super::handleOpen via __ZTV11IOHIDDevice rather than a direct symbol ref).
+require(slot_of.get('__ZN11IOHIDDevice11handleCloseEP9IOServicej') == 92, 'IOHIDDevice::handleClose must be slot 92')
+require(hid_slots[91][1] == 0x55eb, 'IOHIDDevice::handleOpen slot 91 diversity mismatch')
+hid_bindings.setdefault('__ZN11IOHIDDevice10handleOpenEP9IOServicejPv', hid_slots[91][0] + slide)
+
 for name in sorted({n for n, _, k in hid_syms if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
     slot = slot_of[name] if name in slot_of else by_div[discriminator(name[1:])][0]
-    require(slot not in hid_pure, f'{name} resolves to abstract IOHIDDevice slot {slot}')
+    require(slot not in hid_pure, f'{name}: not an abstract original slot')
     hid_bindings[name] = hid_slots[slot][0] + slide
+for vt in hid_vtables:
+    entries = object_vtable(hid_raw, hid_syms, vt, len(hid_slots))
+    require(all(entries), f'{vt}: expected {len(hid_slots)} IOHIDDevice slots')
+    for i, (ename, word) in enumerate(entries):
+        require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3 == 0) and (((word >> 32) & 0xffff) == hid_slots[i][1]),
+                f'{vt} slot {i} ({ename}) PAC diversity mismatch (want {hid_slots[i][1]:#x})')
 hid_bind_objs = emit_pac_bindings('hid', hid_bindings, {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}, sdk)
 hid_late = OUT / 'wuji_hid_input.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
