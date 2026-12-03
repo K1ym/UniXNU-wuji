@@ -13,7 +13,7 @@ kit = "wuji"
 
 [components]
 # iPadOS 27.0.1 (24A446, arm64e) core + connectivity components registered in UniXNU components.toml.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi", "ArmSmmu4K", "AdrenoPM4", "AdrenoMetal", "RamBlock"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi", "ArmSmmu4K", "AdrenoPM4"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
@@ -27,7 +27,6 @@ archives = [
   "build-libpthread-kernel.py",
   "component:SoftwareAES",
   "component:AppleKeyStoreState",
-  "component:RamBlock",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 

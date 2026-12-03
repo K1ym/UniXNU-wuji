@@ -1,6 +1,5 @@
 # Board XNU 12377 patches for production macos-26 + Xcode 26.6 builds, in application order.
-# (Linux-only workarounds 0002-linux-ptrauth-null-workaround and 0005-linux-no-pgo-validation
-#  are intentionally excluded on upstream macos-26 host.)
 0001-arm64-platform-sleep-hook.patch
 0003-owner-root-inert-globals.patch
 0006-unixnu-kernel-stack-shift.patch
+0007-darwin26-posix-spawnattr.patch

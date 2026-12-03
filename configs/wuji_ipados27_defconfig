@@ -1,5 +1,6 @@
 # Kernel configuration for Lenovo Legion Y700 Wuji (TB324ZC, SM8850) on iPadOS 27.0.1 (24A446, arm64e, xnu-12377).
-# Aligned with upstream UniXNU-sheng sheng_ipados27_defconfig plus SM8850 Gunyah arch-timer requirement.
+# M0 baseline: verifies production macos-26 + Xcode 26.6 arm64e XNU build, fileset-reference, and 24A446 prelink.
+# P1 enables CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y once build-gop-legacy-display-27.py lands.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_SOURCE_CORECRYPTO14=y
 CONFIG_XNU_SOURCE_PTHREAD=y
@@ -13,10 +14,8 @@ CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 
-# Display & GPU (M0 bring-up: GopFramebuffer 24A446 legacy display + Adreno 840v2 board driver).
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+# Display / GPU / RamBlock staged for P1 once build-gop-legacy-display-27.py lands.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
 CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
 # CONFIG_XNU_NATIVE_ADRENO is not set
-
-# Ramdisk / Data / VerifiedRoot stages (enable as 24A446 userdata-root + Data seed land).
-CONFIG_XNU_NATIVE_RAM_BLOCK=y
+# CONFIG_XNU_NATIVE_RAM_BLOCK is not set
