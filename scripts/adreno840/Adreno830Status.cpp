@@ -8,13 +8,10 @@ Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830
 /* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
  * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
  * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */
-__attribute__((weak)) void boot_progress_gpu_rows(const char (*)[Adreno830StatusRowBytes],unsigned) {}
-__attribute__((weak)) void boot_progress_display_status(const char *,uint64_t) {}
-__attribute__((weak)) void boot_progress_trace(const char *) {}
-__attribute__((weak)) int boot_progress_trace_enabled(void) {return 0;}
-__attribute__((weak)) void native_adreno_publish_status(const Adreno830Status *) {}
-__attribute__((weak)) unsigned native_adreno_report_rows(char (*)[Adreno830StatusRowBytes]) {return 0;}
-__attribute__((weak)) unsigned native_adreno_client_tick(Adreno830StatusClients *) {return 0;}
+/* boot_progress_trace{,_enabled} are strongly defined by wuji_gpu_board.cpp;
+ * native_adreno_{publish_status,report_rows,client_tick} are strongly defined by NativeAdrenoPublish.cpp. */
+void boot_progress_gpu_rows(const char (*)[Adreno830StatusRowBytes],unsigned) {}
+void boot_progress_display_status(const char *,uint64_t) {}
 }
 
 namespace {

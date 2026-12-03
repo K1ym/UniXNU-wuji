@@ -8,11 +8,11 @@
  *   native_adreno_aqe_firmware_image  gen80000_aqe.fw
  *   native_adreno_zap_image           gen80000_zap.mbn */
 #include <stdint.h>
-extern "C" __attribute__((weak)) const uint8_t native_adreno_firmware_image[1]={0};
-extern "C" __attribute__((weak)) const uint64_t native_adreno_firmware_image_size=0;
-extern "C" __attribute__((weak)) const uint8_t native_adreno_sqe_firmware_image[1]={0};
-extern "C" __attribute__((weak)) const uint64_t native_adreno_sqe_firmware_image_size=0;
-extern "C" __attribute__((weak)) const uint8_t native_adreno_aqe_firmware_image[1]={0};
-extern "C" __attribute__((weak)) const uint64_t native_adreno_aqe_firmware_image_size=0;
-extern "C" __attribute__((weak)) const uint8_t native_adreno_zap_image[1]={0};
-extern "C" __attribute__((weak)) const uint64_t native_adreno_zap_image_size=0;
+extern "C" const uint8_t native_adreno_firmware_image[1]={0};
+extern "C" const uint64_t native_adreno_firmware_image_size=0;
+extern "C" const uint8_t native_adreno_sqe_firmware_image[1]={0};
+extern "C" const uint64_t native_adreno_sqe_firmware_image_size=0;
+extern "C" const uint8_t native_adreno_aqe_firmware_image[1]={0};
+extern "C" const uint64_t native_adreno_aqe_firmware_image_size=0;
+extern "C" const uint8_t native_adreno_zap_image[1]={0};
+extern "C" const uint64_t native_adreno_zap_image_size=0;

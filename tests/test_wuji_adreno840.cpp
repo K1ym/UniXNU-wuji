@@ -42,6 +42,7 @@ static std::vector<uint8_t> loadFile(const char *p) {
     return b;
 }
 
+extern "C" volatile uint32_t adreno830_profile_value = A830ProfileAnnibale;
 IOReturn NativeAdrenoMemory::allocate(size_t, unsigned, bool, size_t, bool) { return kIOReturnUnsupported; }
 IOReturn NativeAdrenoMemory::makeWriteCombined() { return kIOReturnUnsupported; }
 IOReturn NativeAdrenoMemory::release() { return kIOReturnSuccess; }

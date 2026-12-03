@@ -153,7 +153,10 @@ struct Adreno830Device {
     bool power_bound;
 };
 
-extern "C" {__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;}
+extern "C" {
+volatile uint32_t sm8750_aoss_qmp_owner = 0;
+volatile uint32_t adreno830_profile_value = A830ProfileAnnibale;
+}
 namespace {
 Adreno830Device g830;
 /* The cmd-db snapshot: 128 KiB, static storage (never a stack object: XNU kernel stacks are 16 KiB, ARCHITECTURE 4.1.1). */

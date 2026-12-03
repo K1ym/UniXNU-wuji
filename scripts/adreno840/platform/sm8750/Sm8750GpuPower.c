@@ -82,7 +82,7 @@ static Sm8750GpuPowerStatus update(Ctx *c, unsigned block, uint32_t offset, uint
 /* GCC_APCS_CLOCK_BRANCH_ENA_VOTE 0x52000 also holds PCIe0's branch votes (PaganiWifi): the two read-modify-writes must not interleave.
  * The weak lock word of SOC kits/Sm8750Platform/PeripheralIO.h, the protocol its 0x52008 users follow: 0 free, else the holder's tag,
  * tried every 10 us for at most 50 ms; a holder that never gives it back does not stop the power sequence, the update then goes ahead. */
-__attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+volatile uint32_t sm8750_gcc_vote_owner = 0;
 enum {GccVoteOwner = 0x41383330, GccVoteSteps = 5000};
 
 static Sm8750GpuPowerStatus gcc_gpll0_vote(Ctx *c, uint32_t value)

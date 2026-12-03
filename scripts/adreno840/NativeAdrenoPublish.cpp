@@ -76,31 +76,11 @@ volatile uint32_t native_adreno_prob_log_count;
  * numbers are forwarded unchanged, without any GPU lock (a wait sleeps); memory type NativeAdrenoScanoutType is the writable scanout.
  * Nothing here touches the GPU. Weak defaults for boards without the presenter (the statically linked kernel refuses undefined weak
  * references, so they are definitions). */
-extern "C" __attribute__((weak)) IOReturn native_gop_handoff_call(uint32_t,task_t,const void *,size_t,void *,size_t)
-{
-    return kIOReturnUnsupported;
-}
-extern "C" __attribute__((weak)) IOMemoryDescriptor *native_gop_handoff_memory(void)
-{
-    return nullptr;
-}
-/* The connection through which task called the hand-off methods closed (the task died or closed it): the presenter treats it as its own
- * user client's stop, abandoning a frame it delivered to that task and dropping its mappings in that task. Without this, a render server
- * that died between WAIT_SWAP and COMPLETE_SWAP left the frame delivered for good: the presenter refused every later offer (the display
- * copied each frame with the CPU) and kept the dead task and its mappings referenced. A weak no-op until the presenter defines it. */
-extern "C" __attribute__((weak)) void native_gop_handoff_closed(task_t)
-{
-}
-/* Export (int-147): method NativeAdrenoExportMethod hands one in-order piece of a blob to the board's UFS log, which writes the newest
- * complete blob to its export area. The render server sends its pipeline caches this way. Input: {generation, total, offset, bytes}
- * then the bytes. No GPU state is touched; any connection of the render server may send it. */
-extern "C" __attribute__((weak)) int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t)
-{
-    return -1;
-}
-/* DCVS (A830Dcvs.cpp, ARCHITECTURE 4.16): one call per accepted submission, lock-free (the wake boost and the idle detection). A weak
- * empty default keeps the shell linkable without the governor; A830Dcvs.cpp's definition replaces it. */
-extern "C" __attribute__((weak)) void adreno830_dcvs_submit(void) {}
+/* native_gop_handoff_call / native_gop_handoff_memory are strongly defined by NativeGOPPresenter.cpp;
+ * adreno830_dcvs_submit is strongly defined by A830Dcvs.cpp. */
+extern "C" void adreno830_dcvs_submit(void);
+extern "C" void native_gop_handoff_closed(task_t) {}
+extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) { return -1; }
 enum : uint32_t {NativeAdrenoTunnelMagic=0x4e544e4c /* 'NTNL' */,NativeAdrenoExportMethod=0x7100,NativeAdrenoExportMaxPiece=3968,
                  NativeAdrenoMarkerDoorbell=0x7db0};
 extern "C" {volatile uint32_t native_adreno_export_stats[4];}   /* [0] pieces taken, [1] refused, [2] last generation, [3] its total bytes */

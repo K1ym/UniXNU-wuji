@@ -14,8 +14,8 @@ enum {A830ProfileDesign = 0, A830ProfileAnnibale = 1, A830ProfileCount = 2};
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Weak so that every translation unit may define it; the linker keeps one. */
-__attribute__((weak)) volatile uint32_t adreno830_profile_value = A830ProfileAnnibale;
+/* Strong definition lives in Adreno830Start.cpp (no N_WEAK_DEF chained imports). */
+extern volatile uint32_t adreno830_profile_value;
 #ifdef __cplusplus
 }
 #endif

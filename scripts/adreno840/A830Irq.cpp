@@ -6,13 +6,9 @@
 
 /* The PaganiArmCpu exports, as weak defaults: the static kernel link refuses an undefined weak reference, and a board whose
  * ArmCpu lacks an export must still link (ARCHITECTURE 4.12.1). Unsupported reads as "missing". */
-extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *)
-{
-    return kIOReturnUnsupported;
-}
-extern "C" __attribute__((weak)) uint64_t armcpu_spi_count(uint32_t) {return 0;}
-extern "C" __attribute__((weak)) IOReturn armcpu_spi_disable(uint32_t) {return kIOReturnUnsupported;}
-extern "C" __attribute__((weak)) IOReturn armcpu_spi_enable(uint32_t) {return kIOReturnUnsupported;}
+/* armcpu_spi_attach / armcpu_spi_count are strongly defined by ArmCpu.cpp (declared in A830Irq.h). */
+extern "C" IOReturn armcpu_spi_disable(uint32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn armcpu_spi_enable(uint32_t) {return kIOReturnUnsupported;}
 
 extern "C" A830FaultReport a830_fault_last;
 A830FaultReport a830_fault_last;

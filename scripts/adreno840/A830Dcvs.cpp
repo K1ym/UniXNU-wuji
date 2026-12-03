@@ -8,10 +8,8 @@ extern "C" {
 /* PaganiInput's touch frame counter. A weak zero definition here keeps the archive linkable without the input driver
  * (the statically linked kernel refuses undefined weak references); PaganiInput's own weak definition coalesces with it
  * into one word. */
-__attribute__((weak)) volatile uint32_t pagani_input_touch_events;
-/* The display's power as PaganiPanel publishes it from the display's power callback (bit 0: off; the count of changes above
- * it), read by the screen rule of A830PowerState (pagani-screenoff bit 1) only. Weak and zero (on) without the panel driver. */
-__attribute__((weak)) volatile uint32_t pagani_screen_state;
+/* pagani_input_touch_events is strongly defined by wuji_input_hw.cpp (declared in A830Dcvs.h). */
+volatile uint32_t pagani_screen_state = 0;
 }
 
 namespace {

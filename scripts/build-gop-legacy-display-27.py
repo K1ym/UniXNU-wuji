@@ -449,6 +449,8 @@ extern "C" {
     volatile uint32_t native_ufs_dpu_state = 0;
     int native_gpu_trace_enabled(void) { return 0; }
     void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+    /* Override NativeLegacyDisplay.cpp weak refresh rate (Y700 RM693A0 120 Hz) to eliminate N_WEAK_DEF. */
+    unsigned native_legacy_refresh_hz(void) { return 120U; }
 }
 ''')
 compile_cpp(support_src, OUT / 'LegacyDisplaySupport27.o')

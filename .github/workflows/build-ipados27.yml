@@ -153,6 +153,51 @@ jobs:
           if [ "${{ inputs.skip_setup }}" = "true" ]; then args+=(--skip-setup); fi
           ./unixnu build payload -D "$UNIXNU_DEVICE" "${args[@]}"
 
+      - name: Diagnose chained fixup imports on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import struct, subprocess
+          from pathlib import Path
+          out_log = Path('UniXNU/out/chained-imports-diag.log')
+          lines = []
+          for p in sorted(Path('UniXNU/out').rglob('mach.development.*.unstripped.noctf')):
+              data = p.read_bytes()
+              lines.append(f'=== {p} ({len(data)} bytes) ===')
+              ncmds, = struct.unpack_from('<I', data, 16)
+              off = 32
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from('<II', data, off)
+                  if cmd == 0x80000034:  # LC_DYLD_CHAINED_FIXUPS
+                      doff, dsize = struct.unpack_from('<II', data, off + 8)
+                      ver, soff, ioff, syoff, icnt, ifmt, sfmt = struct.unpack_from('<7I', data, doff)
+                      lines.append(f'LC_DYLD_CHAINED_FIXUPS: ver={ver} imports={icnt} fmt={ifmt} syms_fmt={sfmt}')
+                      for i in range(min(icnt, 200)):
+                          if ifmt == 1:  # DYLD_CHAINED_IMPORT
+                              val, = struct.unpack_from('<I', data, doff + ioff + 4 * i)
+                              ord_ = val & 0xff
+                              weak = (val >> 8) & 1
+                              name_off = val >> 9
+                          elif ifmt == 2:  # DYLD_CHAINED_IMPORT_ADDEND
+                              val, add = struct.unpack_from('<Ii', data, doff + ioff + 8 * i)
+                              ord_, weak, name_off = val & 0xff, (val >> 8) & 1, val >> 9
+                          else:  # DYLD_CHAINED_IMPORT_ADDEND64
+                              val, add = struct.unpack_from('<Qq', data, doff + ioff + 16 * i)
+                              ord_, weak, name_off = val & 0xffff, (val >> 16) & 1, val >> 32
+                          s = doff + syoff + name_off
+                          e = data.index(0, s)
+                          sym = data[s:e].decode('utf-8', 'replace')
+                          lines.append(f'  import[{i}]: ord={ord_} weak={weak} name={sym}')
+                  off += cmdsize
+              nm = subprocess.run(['nm', '-m', str(p)], capture_output=True, text=True)
+              weak_lines = [l for l in nm.stdout.splitlines() if 'weak ' in l or '(undefined)' in l]
+              lines.append(f'nm -m weak/undefined lines ({len(weak_lines)}):')
+              lines.extend('  ' + l for l in weak_lines[:150])
+          out_log.parent.mkdir(parents=True, exist_ok=True)
+          out_log.write_text('\n'.join(lines) + '\n')
+          print('\n'.join(lines[:60]))
+          PY
+
       - name: Collect sanitized text logs
         id: logs
         if: always()

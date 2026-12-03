@@ -5,7 +5,7 @@
 /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
  * name and type; the static kernel link coalesces the definitions into one word. */
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-__attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
+volatile uint32_t sm8750_rpmh_drv2_owner = 0;
 
 /* DRV-2 registers outside the TCSes */
 enum {
