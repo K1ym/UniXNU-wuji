@@ -636,6 +636,27 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_INVALID;
 			return true;
 		}
+		/* bl <0..4095>: RM693A0 AMOLED DSI0 DCS 0x51 brightness */
+		if ((buf[0] == 'b' || buf[0] == 'B') && (buf[1] == 'l' || buf[1] == 'L') &&
+		    (buf[2] == ' ' || buf[2] == '\t')) {
+			const char *s = buf + 2;
+			int32_t lvl = -1;
+			if (parse_next_int(&s, &lvl)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && lvl >= 0 && lvl <= 4095) {
+					out->kind = WUJI_CMD_SET_BACKLIGHT;
+					out->arg0 = lvl;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* hw: read-only SM8850 full-subsystem probe */
+		if (n == 5U && (buf[0] == 'p' || buf[0] == 'P') && (buf[1] == 'r' || buf[1] == 'R') && (buf[2] == 'o' || buf[2] == 'O') && (buf[3] == 'b' || buf[3] == 'B') && (buf[4] == 'e' || buf[4] == 'E')) {
+			out->kind = WUJI_CMD_HW_PROBE;
+			return true;
+		}
 		out->kind = WUJI_CMD_INVALID;
 		return true;
 	}

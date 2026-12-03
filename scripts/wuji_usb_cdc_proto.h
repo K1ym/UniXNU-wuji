@@ -189,7 +189,9 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_GPU_PROFILE = 13, /* gp <0|1> + CR/LF: set profile (0=design, 1=annibale) */
 	WUJI_CMD_INVALID     = 14,
 	WUJI_CMD_SET_TE_PHASE = 15, /* p <phase_us>: tune hardware TE present phase */
-	WUJI_CMD_BOOTOS       = 16  /* strict "BOOTOS!" + CR/LF: clear PMK8850 0x7148 reason=0 & reboot to Android */
+	WUJI_CMD_BOOTOS       = 16, /* strict "BOOTOS!" + CR/LF: clear PMK8850 0x7148 reason=0 & reboot to Android */
+	WUJI_CMD_SET_BACKLIGHT = 17, /* bl <0..4095>: RM693A0 AMOLED DSI0 DCS 0x51 brightness probe */
+	WUJI_CMD_HW_PROBE      = 18  /* probe: read-only SM8850 full-subsystem probe (SOCCP/DPU/SMMU/BT/WiFi/Audio) */
 };
 
 struct wuji_usb_cmd_result {

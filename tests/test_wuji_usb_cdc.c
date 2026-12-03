@@ -227,6 +227,36 @@ test_console_cmds_and_bootfb(void)
 	assert(!wuji_pmk8850_reboot_verify(0x04U, 0xFFU, WUJI_PMK8850_REASON_BOOTLOADER));
 }
 
+static void
+test_hw_probe_cmds(void)
+{
+	struct wuji_usb_cmd_parser cp;
+	struct wuji_usb_cmd_result cr;
+	wuji_usb_cmd_parser_init(&cp);
+	assert(!wuji_usb_cmd_parser_feed(&cp, 'b', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, 'l', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, ' ', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '9', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '1', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '5', &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\r', &cr));
+	assert(cr.kind == WUJI_CMD_SET_BACKLIGHT && cr.arg0 == 915);
+
+	assert(!wuji_usb_cmd_parser_feed(&cp, 'b', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, 'l', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, ' ', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '5', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '0', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '0', &cr));
+	assert(!wuji_usb_cmd_parser_feed(&cp, '0', &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr));
+	assert(cr.kind == WUJI_CMD_INVALID);
+
+	for (const char *s = "probe"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr));
+	assert(cr.kind == WUJI_CMD_HW_PROBE);
+}
+
 int
 main(void)
 {
@@ -235,6 +265,7 @@ main(void)
 	test_log_ring();
 	test_smmu_and_trb();
 	test_console_cmds_and_bootfb();
+	test_hw_probe_cmds();
 	printf("wuji usb dwc3 cdc-acm + 64k ring + smmu sid=0x40 + cmds + BOOTFB! tests: ALL PASS\n");
 	return 0;
 }
