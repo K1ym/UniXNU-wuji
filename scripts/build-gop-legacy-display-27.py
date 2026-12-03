@@ -233,20 +233,20 @@ public:
   memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
   return true;
  }}
+ void installBootDimensions(uint32_t width,uint32_t height) {{
+  memcpy(reinterpret_cast<unsigned char *>(this)+{D['width']},&width,4);
+  memcpy(reinterpret_cast<unsigned char *>(this)+{D['height']},&height,4);
+ }}
  const OriginalLegacySwapRequest *pendingSwapRequest() const {{
   const OriginalLegacySwapRequest *request=nullptr;
-  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},8);
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));
   return request;
  }}
  const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
   const OriginalLegacySwapRequest *next=nullptr;
-  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+{R['next']},8);
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));
   return next;
- }}
- uint32_t requestId(const OriginalLegacySwapRequest *request) const {{
-  uint32_t id=0;
-  if(request)memcpy(&id,reinterpret_cast<const unsigned char *>(request)+{R['id']},4);
-  return id;
  }}
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
