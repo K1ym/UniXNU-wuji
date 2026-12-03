@@ -193,6 +193,34 @@ jobs:
               weak_lines = [l for l in nm.stdout.splitlines() if 'weak ' in l or '(undefined)' in l]
               lines.append(f'nm -m weak/undefined lines ({len(weak_lines)}):')
               lines.extend('  ' + l for l in weak_lines[:150])
+          import json, bisect
+          for fp in sorted(Path('UniXNU/out').rglob('kernel.failed.json')):
+              rec = json.loads(fp.read_text())
+              mp = fp.with_name('kernel.map.json')
+              lines.append(f'=== PRELINK FAILURE SUMMARY: {fp} ===')
+              slide = int(rec.get('collection_slide', '0x0'), 16)
+              stubs = set()
+              for owner, tmap in rec.get('stubbed', {}).items():
+                  for t, cnt in tmap.items():
+                      orig = (int(t, 16) - slide) & ((1 << 64) - 1)
+                      stubs.add(orig)
+              lines.append(f'unique stubbed original addrs ({len(stubs)}): {[hex(x) for x in sorted(stubs)]}')
+              if mp.is_file():
+                  km = json.loads(mp.read_text())
+                  fns = km.get('functions', {})
+                  keys = sorted(int(k, 16) for k in fns)
+                  for orig in sorted(stubs):
+                      idx = bisect.bisect_left(keys, orig)
+                      nb = []
+                      for j in range(max(0, idx - 2), min(len(keys), idx + 2)):
+                          k = hex(keys[j])
+                          v = fns[k]
+                          nb.append(f'{k}={v.get("symbol") or v.get("native")}({v.get("how")})')
+                      lines.append(f'  stub {hex(orig)} neighbors: ' + ', '.join(nb))
+                  for c in km.get('conflicts', []):
+                      co = int(c.get('orig', '0x0'), 16)
+                      if co in stubs:
+                          lines.append(f'  conflict for {hex(co)}: {c}')
           out_log.parent.mkdir(parents=True, exist_ok=True)
           out_log.write_text('\n'.join(lines) + '\n')
           print('\n'.join(lines[:60]))

@@ -3,3 +3,4 @@
 0003-owner-root-inert-globals.patch
 0006-unixnu-kernel-stack-shift.patch
 0007-darwin26-posix-spawnattr.patch
+0008-sm8850-amp-edge-scheduler.patch
