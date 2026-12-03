@@ -1,3 +1,4 @@
+#include <stdarg.h>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // WUJI (SM8850 / TB324ZC) DWC3 High-Speed USB CDC-ACM Kernel Serial Console (r40-usb).
 // Hardware addresses & bitfields verified against stock TB324ZC gcc-canoe.ko, dwc3-msm.ko,
@@ -1146,6 +1147,18 @@ wuji_usb_cdc_schedule_probe(void)
 		clock_interval_to_deadline(delay_ms, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gUsbProbeCall, dl);
 	}
+}
+
+void
+wuji_usb_log(const char *fmt, ...)
+{
+	if (!fmt) return;
+	char buf[256];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	usb_ring_puts(buf);
 }
 
 void

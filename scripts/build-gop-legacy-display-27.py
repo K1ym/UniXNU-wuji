@@ -428,6 +428,9 @@ extern "C" {
     __attribute__((weak)) volatile uint32_t wuji_var_copy_files = 0;
     __attribute__((weak)) volatile uint32_t wuji_var_copy_links = 0;
     __attribute__((weak)) void wuji_print_proc_snapshot(void) {}
+    __attribute__((weak)) void wuji_hb_arm(void) {}
+    __attribute__((weak)) char wuji_crash_ring[16][96];
+    __attribute__((weak)) volatile uint32_t wuji_crash_ring_count = 0;
     __attribute__((weak)) char boot_progress_ext[8][48];
     __attribute__((weak)) int boot_progress_prepare_scanout(void) { return 1; }
     __attribute__((weak)) void boot_progress_cancel_scanout(void) {}
