@@ -10,8 +10,10 @@
 #include <libkern/c++/OSArray.h>
 #if defined(WUJI_HID_USE_PUBLIC_IOHID)
 #include <IOKit/hid/IOHIDDevice.h>
+#define WUJI_HID_RPT_INPUT kIOHIDReportTypeInput
 #else
 #include "OriginalHidDeviceABI.h"
+#define WUJI_HID_RPT_INPUT 0
 #endif
 #include "wuji_goodix_proto.h"
 
@@ -166,7 +168,7 @@ WujiHidInput::publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
 	}
 	memcpy(dst, report, WUJI_HID_TOUCH_RPT_LEN);
 	touchBuf->setLength(WUJI_HID_TOUCH_RPT_LEN);
-	IOReturn rc = handleReport(touchBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	IOReturn rc = handleReport(touchBuf, WUJI_HID_RPT_INPUT, 0);
 	if (rc == kIOReturnSuccess) {
 		__atomic_fetch_add(&repOkCount, 1U, __ATOMIC_RELAXED);
 	} else {
@@ -187,7 +189,7 @@ WujiHidInput::publishButtonReport(const uint8_t report[WUJI_HID_BUTTON_RPT_LEN])
 	}
 	memcpy(dst, report, WUJI_HID_BUTTON_RPT_LEN);
 	btnBuf->setLength(WUJI_HID_BUTTON_RPT_LEN);
-	IOReturn rc = handleReport(btnBuf, 0 /* kIOHIDReportTypeInput */, 0);
+	IOReturn rc = handleReport(btnBuf, WUJI_HID_RPT_INPUT, 0);
 	if (rc == kIOReturnSuccess) {
 		__atomic_fetch_add(&repOkCount, 1U, __ATOMIC_RELAXED);
 	} else {

@@ -490,8 +490,12 @@ for src_sub, dst_rel in ((iohid_repo / 'IOHIDFamily', 'IOKit/hid'),
     if dst_link.is_symlink() or dst_link.exists():
         dst_link.unlink()
     dst_link.symlink_to(src_sub.resolve())
+mac_sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+(iohid_inc / 'TargetConditionals.h').write_bytes((mac_sdk / 'usr/include/TargetConditionals.h').read_bytes())
+mac_kern_hdrs = mac_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
 hid_obj = OUT / 'wuji_hid_input.o'
-compile_cpp(SCRIPTS_DIR / 'wuji_hid_input.cpp', hid_obj, extra=('-I', str(iohid_inc), '-DWUJI_HID_USE_PUBLIC_IOHID=1'))
+compile_cpp(SCRIPTS_DIR / 'wuji_hid_input.cpp', hid_obj,
+            extra=('-I', str(iohid_inc), '-idirafter', str(mac_kern_hdrs), '-DWUJI_HID_USE_PUBLIC_IOHID=1'))
 hid_raw = hid_obj.read_bytes()
 hid_syms = object_symbols(hid_raw)
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
