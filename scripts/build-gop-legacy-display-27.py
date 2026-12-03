@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Build Lenovo Legion Y700 Wuji (SM8850) board display/GPU/HID/SCMI/COM4 stack for iPadOS 27.0.1 (24A446, arm64e).
+
+Combines audited 24A446 arm64e PAC bindings (IOMobileFramebufferLegacy via legacy-display-24A446.json,
+IOHIDDevice via hid-device-24A446.json, IOAcceleratorES via scripts/data/ioaccelerator-base-abi-24A446.json)
+with Wuji's verified SM8850 board drivers:
+  - GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter) + wuji_legacy_display_probe.cpp (120 Hz + PERF)
+  - AppleKeyStoreState (NativeKeyStoreEvents + wuji_keystore.cpp)
+  - Goodix GT9976N SPI DMA touch + physical buttons (wuji_hid_input.cpp + wuji_input_hw.cpp + wuji_goodix_proto.c)
+  - Adreno 840v2 (adreno840/*.cpp + wuji_gpu_board.cpp + AdrenoPM4 + ArmSmmu4K)
+  - SM8850 PDP-SCMI CPU auto-governor (wuji_scmi_cpufreq.cpp + wuji_scmi_cpufreq_proto.c)
+  - DWC3 USB CDC-ACM COM4 console + SM8850 read-only hardware probes (wuji_usb_cdc* + wuji_hw_probes*)
+
+Produces build/native-legacy-display/libNativeLegacyDisplay.late.a (and libNativeLegacyDisplay.a).
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
+MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
+if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446' or MACOS:
+    raise SystemExit(
+        f'build-gop-legacy-display-27.py targets arm64e iPadOS 27 (24A446); '
+        f'got arch={ARCH} ios={IOS_VERSION} build={BUILD} macos={MACOS}'
+    )
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+OUT = ROOT / 'build/native-legacy-display'
+OUT.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
+
+ABI_PATH = SCRIPTS_DIR / f'legacy-display-{BUILD}.json'
+HID_ABI_PATH = SCRIPTS_DIR / f'hid-device-{BUILD}.json'
+ACCEL_ABI_PATH = ROOT / f'scripts/data/ioaccelerator-base-abi-{BUILD}.json'
+
+
+def run(cmd, **kw):
+    return subprocess.check_output([str(x) for x in cmd], timeout=300, **kw)
+
+
+def require(v, why):
+    if not v:
+        raise SystemExit(why)
+
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def find_up(rel):
+    """Locate a device-side path relative to UNIXNU_DEVICE or the script directory."""
+    env_dev = os.environ.get('UNIXNU_DEVICE')
+    candidates = []
+    if env_dev:
+        candidates.append(Path(env_dev) / rel)
+    candidates.append(SCRIPTS_DIR.parent / rel)
+    candidates.append(ROOT / rel)
+    for c in candidates:
+        if c.exists():
+            return c
+    raise SystemExit(f'Missing required wuji path: {rel} (searched {[str(c) for c in candidates]})')
+
+
+def discriminator(name):
+    """clang ptrauth_string_discriminator: SipHash-2-4 with the fixed key, modulo 0xffff, plus one."""
+    mask = (1 << 64) - 1
+    rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask  # noqa: E731
+    key = bytes([0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79,
+                 0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4])
+    k0, k1 = struct.unpack('<2Q', key)
+    v = [0x736f6d6570736575 ^ k0, 0x646f72616e646f6d ^ k1,
+         0x6c7967656e657261 ^ k0, 0x7465646279746573 ^ k1]
+
+    def rounds(n):
+        for _ in range(n):
+            v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
+            v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
+            v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
+            v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
+
+    data = name.encode()
+    full = len(data) & ~7
+    for i in range(0, full, 8):
+        m = struct.unpack_from('<Q', data, i)[0]
+        v[3] ^= m; rounds(2); v[0] ^= m
+    b = (len(data) << 56) & mask
+    for i, c in enumerate(data[full:]):
+        b |= c << (8 * i)
+    v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xff; rounds(4)
+    return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xffff + 1
+
+
+def macho(data):
+    """Load commands, segments and sections of an arm64e relocatable object."""
+    magic, cpu, _, _, count = struct.unpack_from('<5I', data)
+    require(magic == 0xfeedfacf and cpu == 0x100000c, 'arm64e Mach-O object expected')
+    commands, segments, offset = [], [], 32
+    for _ in range(count):
+        command, size = struct.unpack_from('<2I', data, offset)
+        commands.append((command, offset, size))
+        if command == 0x19:
+            nsects = struct.unpack_from('<I', data, offset + 64)[0]
+            sections = []
+            for i in range(nsects):
+                at = offset + 72 + 80 * i
+                va, length, fileoff = struct.unpack_from('<QQI', data, at + 32)
+                sections.append({
+                    'name': data[at:at + 16].rstrip(b'\0').decode(),
+                    'va': va, 'size': length, 'fileoff': fileoff, 'command_offset': at,
+                })
+            segments.append({'sections': sections})
+        offset += size
+    return {'commands': commands, 'segments': segments}
+
+
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, vt_name, count):
+    im = macho(data)
+    vt_va = next(va for name, va, _ in found if name == vt_name)
+    entries = {}
+    for seg in im['segments']:
+        for sec in seg['sections']:
+            if sec['va'] <= vt_va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        word = struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0]
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0], word)
+    return [entries.get(vt_va + 16 + i * 8) for i in range(count)]
+
+
+def emit_pac_bindings(prefix, bindings, data_syms, sdk):
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(bindings.items()):
+        if name in data_syms:
+            addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    bind_s = OUT / f'{prefix}-bindings.S'
+    addr_s = OUT / f'{prefix}-addresses.S'
+    bind_o = OUT / f'{prefix}-bindings.o'
+    addr_o = OUT / f'{prefix}-addresses.o'
+    bind_s.write_text(text)
+    addr_s.write_text(addresses)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', bind_s, '-o', bind_o])
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', addr_s, '-o', addr_o])
+    return [bind_o, addr_o]
+
+
+# ==============================================================================
+# 1. IOMobileFramebufferLegacy (24A446 arm64e PAC ABI) + NativeLegacyDisplay
+# ==============================================================================
+abi = json.loads(ABI_PATH.read_text())
+BASE = abi.get('base_slots', 168)
+slide = int(abi['collection_slide'], 16)
+slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
+D, R = abi['display'], abi['request']
+
+PROTOTYPES = abi.get('prototypes', {
+    'isMainDisplay': 'bool isMainDisplay()',
+    'getDotPitch': 'IOReturn getDotPitch(uint32_t *)',
+    'supportedFrameInfo': 'IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0',
+    'getDisplayDimensions': 'void getDisplayDimensions(uint32_t *,uint32_t *)',
+    'startHardware': 'bool startHardware()',
+    'kickSwapQueue': 'void kickSwapQueue()',
+    'completeCurrentSwap': 'void completeCurrentSwap()',
+    'validateSwap': 'bool validateSwap(const OriginalLegacySwapRequest *)',
+    'getRefreshAttributes': 'bool getRefreshAttributes(uint64_t *,bool)',
+    'collectCompletionReports': 'IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0',
+    'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
+    'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
+    'create_default_fb_surface': 'void create_default_fb_surface()',
+})
+by_slot = {slot: name for name, slot in abi['methods'].items()}
+PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
+pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
+
+renames = []
+for base_name, (name, suffix) in abi['names'].items():
+    mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+    slot = abi['methods'].get(base_name) or int(base_name[len('opaque'):])
+    require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} diversity mismatch at slot {slot}')
+    renames.append(f'#define {base_name} {name}\n')
+
+leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
+header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated by wuji build-gop-legacy-display-27.py from {ABI_PATH.name}.
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
+struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
+static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
+static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
+#define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
+#define NATIVE_LEGACY_DEFAULT_SURFACE 1
+#define NATIVE_LEGACY_CANCEL_SWAPS 1
+static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
+ OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+ unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
+public:
+ bool installDefaultSurface(uint32_t width,uint32_t height) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  OSObject *root=nullptr,*surface=nullptr;
+  memcpy(&surface,self+kLegacyDefaultSurface,sizeof(surface));
+  if(surface)return true;
+  memcpy(&root,self+{D['surface_root']},sizeof(root));
+  if(!root)return false;
+  surface=native_legacy_default_surface_create(root,width,height);
+  if(!surface)return false;
+  memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
+  return true;
+ }}
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {{
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},8);
+  return request;
+ }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  const OriginalLegacySwapRequest *next=nullptr;
+  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+{R['next']},8);
+  return next;
+ }}
+ uint32_t requestId(const OriginalLegacySwapRequest *request) const {{
+  uint32_t id=0;
+  if(request)memcpy(&id,reinterpret_cast<const unsigned char *>(request)+{R['id']},4);
+  return id;
+ }}
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
+  if(previous!=self+{D['head']})return false;
+  if(next) {{
+   const void *link=self+{D['head']};
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
+  }} else if(tail!=bytes+{R['next']})return false;
+  memcpy(self+{D['current']},&request,8);
+  if(next) {{memcpy(self+{D['head']},&next,8);}}
+  else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
+  return true;
+ }}
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ IOService *probe(IOService *,SInt32 *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn newUserClient(task_t,void *,UInt32,IOUserClient **) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+'''
+for i in range(BASE, len(slots)):
+    if i in by_slot:
+        header += f' virtual {PROTOTYPES[by_slot[i]]};\n'
+    elif i in pure:
+        header += f' virtual __attribute__((noreturn)) void opaque{i}()=0;\n'
+    else:
+        header += f' virtual __attribute__((deprecated("Unclassified ABI"))) void opaque{i}();\n'
+header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Original 24A446 instance size");\n'
+(OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+obj = OUT / 'NativeLegacyDisplay.o'
+raw = obj.read_bytes()
+symbols = object_symbols(raw)
+compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots))
+require(all(compiled), f'Exact owned {len(slots)}-entry NativeLegacyDisplay vtable')
+for i, (name, word) in enumerate(compiled):
+    require(word >> 63 and (word >> 48) & 1 and (word >> 49) & 3 == 0 and ((word >> 32) & 0xffff) == slots[i][1],
+            f'Slot {i} ({name}) PAC diversity mismatch (want {slots[i][1]:#x})')
+
+family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
+bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
+owned = []
+for i, (name, _) in enumerate(compiled):
+    if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
+        owned.append(i)
+    elif '25IOMobileFramebufferLegacy' in name:
+        require(i not in pure, f'Unresolved abstract display slot {i}')
+        bindings[name] = slots[i][0] + slide
+    else:
+        require(i < BASE and slots[i][0] not in family, f'Slot {i} ({name}) not inherited unchanged')
+require(pure <= set(owned), 'Every abstract IOMobileFramebufferLegacy slot must be implemented')
+undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
+require(undefined <= set(bindings), 'Unbound display imports: ' + ', '.join(sorted(undefined - set(bindings))))
+
+sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+
+disp_bind_objs = emit_pac_bindings(
+    'display', bindings,
+    {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}, sdk
+)
+late_disp = OUT / 'NativeLegacyDisplay.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late_disp])
+
+
+# ==============================================================================
+# 2. Compiler helpers matching XNU's arm64e kernel build record
+# ==============================================================================
+rec_cpp = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+rec_c = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+
+
+def compile_cpp(src, dst, extra=()):
+    cmd, args, i = [], rec_cpp['arguments'], 0
+    while i < len(args):
+        v = args[i]
+        if v == rec_cpp['file']:
+            cmd.append(str(src))
+        elif v == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif v in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif v == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not v.startswith('-W'):
+            cmd.append(v)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-Wno-missing-designated-field-initializers',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
+    run(cmd, cwd=rec_cpp['directory'])
+
+
+def compile_c(src, dst, extra=()):
+    cmd, args, i = [], rec_c['arguments'], 0
+    while i < len(args):
+        v = args[i]
+        if v == rec_c['file']:
+            cmd.append(str(src))
+        elif v in ('-o', '-MF', '-MT', '-MJ'):
+            if v == '-o':
+                cmd += ['-o', str(dst)]
+            i += 1
+        elif v == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not v.startswith('-W'):
+            cmd.append(v)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-Wno-unused-parameter',
+            '-Wno-missing-designated-field-initializers',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
+    run(cmd, cwd=rec_c['directory'])
+
+
+# ==============================================================================
+# 3. 24A446 Default Surface Factory + GopFramebuffer / AppleKeyStoreState / Wuji Probes
+# ==============================================================================
+support_src = OUT / 'LegacyDisplaySupport27.cpp'
+support_src.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
+extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
+extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
+    if(!root || !width || !height || width>16384 || height>16384)return nullptr;
+    const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
+    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    OSDictionary *properties=OSDictionary::withCapacity(6);
+    if(!properties)return nullptr;
+    const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
+                        "IOSurfaceBytesPerElement","IOSurfacePixelFormat","IOSurfaceAllocSize"};
+    const uint64_t values[]={width,height,stride,4,0x42475241,bytes};
+    bool valid=true;
+    for(unsigned i=0;i<6 && valid;++i) {
+        OSNumber *number=OSNumber::withNumber(values[i],64);
+        valid=number && properties->setObject(keys[i],number);
+        if(number)number->release();
+    }
+    OSObject *surface=valid?native_legacy_surface_create(root,nullptr,properties):nullptr;
+    properties->release();
+    if(!surface)return nullptr;
+    IOReturn status=native_legacy_surface_allocate(surface);
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    valid=status==kIOReturnSuccess && memory && memory->getLength()>=bytes &&
+          native_legacy_surface_width(surface)==width && native_legacy_surface_height(surface)==height &&
+          native_legacy_surface_stride(surface)==stride && native_legacy_surface_format(surface)==0x42475241 &&
+          native_legacy_surface_planes(surface)==0;
+    if(!valid){surface->release();return nullptr;}
+    return surface;
+}
+extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    return memory?memory->getLength():0;
+}
+''')
+compile_cpp(support_src, OUT / 'LegacyDisplaySupport27.o')
+
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
+ks_dir = ROOT / 'build/apple-key-store-state'
+ks_late = ks_dir / 'NativeKeyStoreEvents.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp', ks_dir / 'NativeKeyStoreEvents.o', ks_late])
+
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
+gop_dir = ROOT / 'build/native-gop-presenter'
+gop_late = gop_dir / 'NativeGOPPresenter.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp', gop_dir / 'NativeGOPPresenter.o', gop_late])
+
+board_objs = [
+    late_disp, *disp_bind_objs, OUT / 'LegacyDisplaySupport27.o',
+    ks_late, gop_late,
+]
+
+for stem in ('wuji_legacy_display_probe', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io'):
+    dst = OUT / f'{stem}.o'
+    compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
+    board_objs.append(dst)
+
+for stem in ('wuji_display_stubs', 'wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes'):
+    dst = OUT / f'{stem}.o'
+    compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
+    board_objs.append(dst)
+
+# ==============================================================================
+# 4. Goodix GT9976N SPI DMA Touch + 24A446 IOHIDDevice PAC ABI
+# ==============================================================================
+geni_src = ROOT / 'drivers/QcomGeniSpi/GeniSpi.c'
+geni_obj = OUT / 'GeniSpi.o'
+compile_c(geni_src, geni_obj, extra=('-I', str(geni_src.parent)))
+board_objs.append(geni_obj)
+
+input_hw_obj = OUT / 'wuji_input_hw.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_input_hw.cpp', input_hw_obj, extra=('-I', str(geni_src.parent)))
+board_objs.append(input_hw_obj)
+
+hid_abi = json.loads(HID_ABI_PATH.read_text())
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+# Compile wuji_hid_input.cpp against public IOHIDFamily-2238.120.5 headers so Clang emits exact 24A446 PAC diversities!
+iohid_inc = ROOT / 'refer/IOHIDFamily'
+require(iohid_inc.is_dir(), f'Missing pinned IOHIDFamily headers at {iohid_inc}')
+hid_obj = OUT / 'wuji_hid_input.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_hid_input.cpp', hid_obj, extra=('-I', str(iohid_inc), '-DWUJI_HID_USE_PUBLIC_IOHID=1'))
+hid_raw = hid_obj.read_bytes()
+hid_syms = object_symbols(hid_raw)
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+by_div = {}
+for i, (_, d) in enumerate(hid_slots):
+    by_div.setdefault(d, []).append(i)
+slot_of = {}
+hid_vtables = [n for n, _, k in hid_syms if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+for vt in hid_vtables:
+    for i, ent in enumerate(object_vtable(hid_raw, hid_syms, vt, len(hid_slots))):
+        if ent and '11IOHIDDevice' in ent[0]:
+            slot_of[ent[0]] = i
+for name in sorted({n for n, _, k in hid_syms if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    slot = slot_of[name] if name in slot_of else by_div[discriminator(name[1:])][0]
+    require(slot not in hid_pure, f'{name} resolves to abstract IOHIDDevice slot {slot}')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+hid_bind_objs = emit_pac_bindings('hid', hid_bindings, {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}, sdk)
+hid_late = OUT / 'wuji_hid_input.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_wuji_hid_input.cpp', hid_obj, hid_late])
+board_objs += [hid_late, *hid_bind_objs]
+
+# ==============================================================================
+# 5. Adreno 840v2 Kernel Driver + 24A446 IOAcceleratorES PAC ABI
+# ==============================================================================
+a840_dir = find_up('scripts/adreno840')
+gpu_out = OUT / 'adreno840'
+gpu_out.mkdir(exist_ok=True)
+pm4_kit = ROOT / 'kits/AdrenoPM4'
+smmu_kit = ROOT / 'kits/ArmSmmu4K'
+gpu_inc = ('-I', str(a840_dir), '-I', str(a840_dir / 'platform/sm8750'),
+           '-I', str(pm4_kit), '-I', str(smmu_kit), '-I', str(ROOT / 'drivers/GopFramebuffer'))
+
+accel_late = None
+for cpp in sorted(a840_dir.glob('*.cpp')) + [SCRIPTS_DIR / 'wuji_gpu_board.cpp']:
+    dst = gpu_out / (cpp.stem + '.o')
+    compile_cpp(cpp, dst, extra=gpu_inc)
+    if cpp.name == 'NativeAdrenoAccelerator.cpp':
+        accel_late = gpu_out / 'NativeAdrenoAccelerator.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', dst, accel_late])
+        board_objs.append(accel_late)
+    else:
+        board_objs.append(dst)
+
+for csrc in sorted((a840_dir / 'platform/sm8750').glob('*.c')) + [pm4_kit / 'AdrenoPM4.c'] + sorted(smmu_kit.glob('ArmSmmu4K*.c')):
+    dst = gpu_out / (csrc.stem + '.o')
+    compile_c(csrc, dst, extra=gpu_inc)
+    board_objs.append(dst)
+
+# Bind IOAcceleratorES against upstream scripts/data/ioaccelerator-base-abi-24A446.json
+accel_plan = json.loads(ACCEL_ABI_PATH.read_text())
+accel_slide = int(accel_plan['collection_slide'], 16)
+accel_bindings = {
+    '__ZN15IOAcceleratorESC2EPK11OSMetaClass': int(accel_plan['protected_compatible_constructor_aliases'][0], 16) + accel_slide,
+    '__ZN15IOAcceleratorESD2Ev': int(accel_plan['nondeleting_destructor'], 16) + accel_slide,
+    '__ZN15IOAcceleratorES10gMetaClassE': int(accel_plan['metaclass'], 16) + accel_slide,
+}
+board_objs += emit_pac_bindings('accel', accel_bindings, {'__ZN15IOAcceleratorES10gMetaClassE'}, sdk)
+
+# Optional GPU firmware embedding (present on local/private build; weak empty stubs on public CI)
+fw_asm = gpu_out / 'wuji_gpu_firmware.S'
+fw_lines = ['.section __DATA,__const\n.p2align 4\n']
+fw_root = Path(os.environ.get('UNIXNU_DEVICE') or SCRIPTS_DIR.parent) / '.cache/firmware/wuji-gpu'
+for sym, fname in [
+    ('wuji_gpu_fw_sqe', 'gen80200_sqe.fw'),
+    ('wuji_gpu_fw_gmu', 'gen80200_gmu.bin'),
+    ('wuji_gpu_fw_zap', 'gen80200_zap.mbn'),
+    ('wuji_gpu_fw_aqe', 'gen80200_aqe.fw'),
+]:
+    fp = fw_root / fname
+    fw_lines.append(f'.globl _{sym}_start\n.globl _{sym}_end\n_{sym}_start:\n')
+    if fp.is_file():
+        fw_lines.append(f'.incbin "{fp}"\n')
+    fw_lines.append(f'_{sym}_end:\n.p2align 4\n')
+fw_asm.write_text(''.join(fw_lines))
+fw_obj = gpu_out / 'wuji_gpu_firmware.o'
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj])
+board_objs.append(fw_obj)
+
+# ==============================================================================
+# 6. Archive into libNativeLegacyDisplay.late.a & libNativeLegacyDisplay.a
+# ==============================================================================
+archive = OUT / 'libNativeLegacyDisplay.late.a'
+early = OUT / 'libNativeLegacyDisplay.a'
+for a in (archive, early):
+    a.unlink(missing_ok=True)
+    run(['xcrun', 'ar', 'rcs', a, *board_objs])
+
+(OUT / 'build-report.json').write_text(json.dumps({
+    'target': 'ipados-27.0.1-24A446',
+    'arch': ARCH,
+    'archive_sha256': sha(archive),
+    'objects': len(board_objs),
+    'display_abi_sha256': sha(ABI_PATH),
+    'hid_abi_sha256': sha(HID_ABI_PATH),
+    'accel_abi_sha256': sha(ACCEL_ABI_PATH),
+    'gpu_fw_embedded': (fw_root / 'gen80200_sqe.fw').is_file(),
+}, indent=2) + '\n')
+print(f'PASS: wuji 24A446 arm64e stack archived ({len(board_objs)} objects -> {archive.name})')

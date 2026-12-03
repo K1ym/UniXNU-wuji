@@ -8,7 +8,11 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSArray.h>
+#if defined(WUJI_HID_USE_PUBLIC_IOHID)
+#include <IOKit/hid/IOHIDDevice.h>
+#else
 #include "OriginalHidDeviceABI.h"
+#endif
 #include "wuji_goodix_proto.h"
 
 class WujiHidInput : public IOHIDDevice {
