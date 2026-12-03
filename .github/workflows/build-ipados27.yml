@@ -225,8 +225,10 @@ jobs:
                   count += 1
           if Path('status-ipados27.json').is_file():
               shutil.copy2('status-ipados27.json', target / 'status-ipados27.json')
-          for p in Path('UniXNU/out').rglob('userdata-root.json'):
-              shutil.copy2(p, target / 'userdata-root.json')
+          for pat in ('userdata-root.json', 'kernel.macho.json', 'kernel.failed.json', 'build-report.json'):
+              for p in Path('UniXNU/out').rglob(pat):
+                  out_name = str(p.relative_to(Path('UniXNU/out'))).replace('/', '__')
+                  shutil.copy2(p, target / out_name)
           print(f'{count} text logs staged')
           PY
 
