@@ -31,8 +31,8 @@ extern "C" void wuji_input_trigger_recal(void);
 extern "C" size_t wuji_input_format_matrix_diag(char *buf, size_t cap);
 extern "C" bool wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
 extern "C" bool wuji_spmi_write_reboot_reason(uint8_t reason, uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
-extern "C" void wuji_hw_probe_run_all(void) __attribute__((weak));
-extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit) __attribute__((weak));
+extern "C" void wuji_hw_probe_run_all(void);
+extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit);
 extern "C" void wuji_te_set_phase_us(uint32_t phase_us);
 extern "C" void wuji_te_present_stats(uint32_t *imm_out, uint32_t *def_out, uint32_t *phase_out);
 extern "C" void wuji_te_get_diag(uint32_t *hz_out, uint32_t *period_us_out, uint32_t *relocks_out);
@@ -760,19 +760,11 @@ usb_handle_console_cmd(char ch)
 		break;
 	}
 	case WUJI_CMD_SET_BACKLIGHT: {
-		if (wuji_hw_probe_backlight_set) {
-			wuji_hw_probe_backlight_set((uint32_t)cmd.arg0);
-		} else {
-			usb_ring_puts("\r\n[wuji-hw] backlight probe not linked\r\n");
-		}
+		wuji_hw_probe_backlight_set((uint32_t)cmd.arg0);
 		break;
 	}
 	case WUJI_CMD_HW_PROBE: {
-		if (wuji_hw_probe_run_all) {
-			wuji_hw_probe_run_all();
-		} else {
-			usb_ring_puts("\r\n[wuji-hw] hw probe not linked\r\n");
-		}
+		wuji_hw_probe_run_all();
 		break;
 	}
 	case WUJI_CMD_SET_TE_PHASE: {

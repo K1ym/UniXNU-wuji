@@ -420,22 +420,35 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     return memory?memory->getLength():0;
 }
 extern "C" {
-    __attribute__((weak)) volatile int wuji_r11_union_rc = 0;
-    __attribute__((weak)) volatile int wuji_r11_libobjc_rc = 0;
-    __attribute__((weak)) volatile int wuji_r11_dyld_rc = 0;
-    __attribute__((weak)) volatile int wuji_r11_webext_rc = 0;
-    __attribute__((weak)) volatile uint32_t wuji_var_copy_dirs = 0;
-    __attribute__((weak)) volatile uint32_t wuji_var_copy_files = 0;
-    __attribute__((weak)) volatile uint32_t wuji_var_copy_links = 0;
-    __attribute__((weak)) void wuji_print_proc_snapshot(void) {}
-    __attribute__((weak)) void wuji_hb_arm(void) {}
-    __attribute__((weak)) char wuji_crash_ring[16][96];
-    __attribute__((weak)) volatile uint32_t wuji_crash_ring_count = 0;
-    __attribute__((weak)) char boot_progress_ext[8][48];
-    __attribute__((weak)) int boot_progress_prepare_scanout(void) { return 1; }
-    __attribute__((weak)) void boot_progress_cancel_scanout(void) {}
-    __attribute__((weak)) void boot_progress_stage(const char *) {}
-    __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
+    /* Strong definitions so ld64 emits ZERO dyld chained-fixup imports (required by XnuPrelink kc_image.py). */
+    volatile int wuji_r11_union_rc = 0;
+    volatile int wuji_r11_libobjc_rc = 0;
+    volatile int wuji_r11_dyld_rc = 0;
+    volatile int wuji_r11_webext_rc = 0;
+    volatile uint32_t wuji_var_copy_dirs = 0;
+    volatile uint32_t wuji_var_copy_files = 0;
+    volatile uint32_t wuji_var_copy_links = 0;
+    void wuji_print_proc_snapshot(void) {}
+    void wuji_hb_arm(void) {}
+    char wuji_crash_ring[16][96];
+    volatile uint32_t wuji_crash_ring_count = 0;
+    char boot_progress_ext[8][48];
+    int boot_progress_prepare_scanout(void) { return 1; }
+    void boot_progress_cancel_scanout(void) {}
+    void boot_progress_stage(const char *) {}
+    int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
+
+    /* Strong definitions for NativeLegacyDisplay.cpp weak_import optional GPU/DPU/trace hooks. */
+    bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+    bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+    bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return false; }
+    void native_adreno_register_display_wake(void (*)(void *), void *) {}
+    void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+    void native_adreno_disarm_display_watch(void) {}
+    uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+    volatile uint32_t native_ufs_dpu_state = 0;
+    int native_gpu_trace_enabled(void) { return 0; }
+    void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 }
 ''')
 compile_cpp(support_src, OUT / 'LegacyDisplaySupport27.o')
@@ -462,7 +475,7 @@ for stem in ('wuji_legacy_display_probe', 'wuji_keystore', 'wuji_scmi_cpufreq', 
     compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
     board_objs.append(dst)
 
-for stem in ('wuji_display_stubs', 'wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes'):
+for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes'):
     dst = OUT / f'{stem}.o'
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)

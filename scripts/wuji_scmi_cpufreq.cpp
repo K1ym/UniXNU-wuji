@@ -13,8 +13,8 @@
 
 extern "C" {
 extern volatile uint32_t pagani_input_touch_events;
-int32_t  adreno830_thermal_state(uint32_t *flags) __attribute__((weak_import));
-uint32_t adreno830_cpu_hint(void) __attribute__((weak_import));
+int32_t  adreno830_thermal_state(uint32_t *flags);
+uint32_t adreno830_cpu_hint(void);
 }
 
 namespace {
@@ -157,9 +157,9 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 	/* Periodic 20 ms governor step */
 	struct wuji_scmi_transport tr = { &gCf, sm8850_pdp_scmi_xfer };
 	uint32_t touch_ev = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
-	uint32_t gpu_hint = (&adreno830_cpu_hint) ? adreno830_cpu_hint() : 0U;
+	uint32_t gpu_hint = adreno830_cpu_hint();
 	uint32_t tflags = 0U;
-	int32_t  temp_dc = (&adreno830_thermal_state) ? adreno830_thermal_state(&tflags) : 0;
+	int32_t  temp_dc = adreno830_thermal_state(&tflags);
 
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
 	wuji_cpufreq_gov_step(&gCf.gov, gCf.domains, gCf.numDomains, now_ms(),
