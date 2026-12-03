@@ -1,8 +1,7 @@
 name: Build Wuji iPadOS 27.0.1 (24A446, arm64e)
 
-# Aligned with upstream UniXNU .github/workflows/macos.yml (macos-26 + Xcode 26.6).
-# Builds production arm64e kernel (xnu-12377.121.6 + 24A446 prelink), AEA userdata-root.img,
-# and payload/logs without uploading proprietary blobs.
+# 1:1 aligned with upstream UniXNU/.github/workflows/macos.yml (macos-26 + Xcode 26.6).
+# Only sanitized text logs and non-proprietary manifests are uploaded as artifacts.
 
 on:
   workflow_dispatch:
@@ -15,13 +14,17 @@ on:
         description: "Xcode version on macos-26 (/Applications/Xcode_<version>.app)"
         required: false
         default: "26.6"
+      defconfig:
+        description: "Defconfig name in configs/"
+        required: false
+        default: "wuji_ipados27_defconfig"
       steps:
-        description: "UniXNU build steps to run"
+        description: "Steps to build"
         type: choice
         options:
           - kernel
-          - kernel payload
           - kernel userdata
+          - kernel payload
           - kernel userdata payload
         default: kernel
       ipsw_url:
@@ -29,15 +32,15 @@ on:
         required: false
         default: ""
       skip_setup:
-        description: "Mark Setup as done in the Data seed"
+        description: "Mark Setup as done in the Data seed (payload step)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: wuji-ipados27-${{ github.ref }}-${{ inputs.steps }}
+  group: wuji-ipados27-${{ github.ref }}-${{ inputs.defconfig }}-${{ inputs.steps }}
   cancel-in-progress: false
 
 env:
@@ -45,13 +48,20 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 360
     env:
       DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      STEPS: ${{ inputs.steps }}
     steps:
       - name: Checkout UniXNU-wuji (device repo)
         uses: actions/checkout@v4
@@ -59,7 +69,6 @@ jobs:
           path: device
 
       - name: Checkout upstream UniXNU (1377404)
-        shell: bash
         run: |
           set -euo pipefail
           git init UniXNU
@@ -72,41 +81,120 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install macOS build tools (dtc, mtools, ipsw)
-        shell: bash
+      - name: Install host tools (matching upstream UniXNU macos.yml)
         run: |
           set -euo pipefail
-          brew install dtc mtools blacktop/tap/ipsw
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [[ "$STEPS" == *userdata* ]]; then
+            brew install blacktop/tap/ipsw
+          fi
+
+      - name: Report runner toolchain
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          [ -d "$DEVELOPER_DIR" ] || { echo "::error::Xcode not found at $DEVELOPER_DIR"; exit 1; }
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          command -v aea ipsw dtc mformat mcopy
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --find mig
+          clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          missing=0
+          for tool in git make clang cmake ninja unifdef ld.lld mformat mcopy dtc xcodebuild; do
+            path=$(command -v "$tool" || true)
+            printf '%-10s %s\n' "$tool" "${path:-MISSING}"
+            [ -n "$path" ] || missing=1
+          done
+          df -h "$GITHUB_WORKSPACE"
+          exit "$missing"
 
-      - name: Configure and inspect iPadOS 27.0.1 (24A446) plan
+      - name: Configure and inspect plan
+        id: check
         working-directory: UniXNU
-        shell: bash
         run: |
           set -euo pipefail
-          ./unixnu defconfig wuji_ipados27_defconfig -D ../device
-          ./unixnu status --json -D ../device | tee ../status-ipados27.json
-          ./unixnu fetch -D ../device
+          ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE"
+          ./unixnu status --json -D "$UNIXNU_DEVICE" | tee ../status-ipados27.json
+          work=$(python3 -c "import json; d=json.load(open('../status-ipados27.json')); print(d.get('work',''))")
+          echo "work=$work" >> "$GITHUB_OUTPUT"
 
-      - name: Run build steps (${{ inputs.steps }})
+      - name: Build kernel
+        id: kernel
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel -D "$UNIXNU_DEVICE"
+
+      - name: Build userdata
+        id: userdata
+        if: contains(inputs.steps, 'userdata')
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build userdata -D "$UNIXNU_DEVICE"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Build payload
+        id: payload
+        if: contains(inputs.steps, 'payload')
         working-directory: UniXNU
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-        shell: bash
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          ./unixnu build ${{ inputs.steps }} -D ../device
+          args=()
+          if [ "${{ inputs.skip_setup }}" = "true" ]; then args+=(--skip-setup); fi
+          ./unixnu build payload -D "$UNIXNU_DEVICE" "${args[@]}"
 
-      - name: Upload build logs & manifest (no proprietary blobs)
+      - name: Collect sanitized text logs
+        id: logs
+        if: always()
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil
+          from pathlib import Path
+          target = Path(os.environ['RUNNER_TEMP']) / 'public-logs'
+          shutil.rmtree(target, ignore_errors=True)
+          target.mkdir(parents=True)
+          secret = os.environ.get('UNIXNU_UNIQUE_CHIP_ID', '')
+          count = 0
+          for root_p in [Path('UniXNU/out')]:
+              if not root_p.is_dir(): continue
+              for path in sorted(root_p.rglob('*.log')):
+                  data = path.read_bytes()
+                  if b'\0' in data: continue
+                  text = data.decode('utf-8', 'replace')
+                  if secret: text = text.replace(secret, '***')
+                  text = re.sub(r'https?://[^\s"\x27]*[?&](?:token|sig|signature|key|X-Amz-Signature)=[^\s"\x27]*', '***', text, flags=re.I)
+                  out_name = str(path.relative_to(root_p)).replace('/', '__')
+                  (target / out_name).write_text(text)
+                  count += 1
+          if Path('status-ipados27.json').is_file():
+              shutil.copy2('status-ipados27.json', target / 'status-ipados27.json')
+          for p in Path('UniXNU/out').rglob('userdata-root.json'):
+              shutil.copy2(p, target / 'userdata-root.json')
+          print(f'{count} text logs staged')
+          PY
+
+      - name: Upload sanitized build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: wuji-ipados27-logs-${{ github.run_id }}
-          retention-days: 7
-          path: |
-            status-ipados27.json
-            UniXNU/out/wuji/ipados-27.0.1-24A446/*/logs/**
-            UniXNU/out/wuji/ipados-27.0.1-24A446/*/userdata/userdata-root.json
+          name: wuji-ipados27-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-logs/*
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: |
+          rm -rf UniXNU/out/ipsw UniXNU/out/feeds device/.cache/firmware UniXNU/out/*/tree/.cache/firmware UniXNU/out/*/*/*/tree/.cache/firmware

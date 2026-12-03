@@ -5,3 +5,11 @@ __pycache__/
 *.pyc
 .DS_Store
 /.cache/
+
+# Never commit compiled binaries, temp kernel dumps, or ADT blobs
+records/*.tmp
+records/**/*.adt
+tools/pinfile
+tests/test_wuji_*
+!tests/test_wuji_*.c
+!tests/test_wuji_*.cpp
