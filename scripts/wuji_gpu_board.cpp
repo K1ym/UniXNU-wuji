@@ -495,31 +495,6 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
     return n;
 }
 
-/* Provide /chosen/memory-map/GpuAddon to kern_exec.c native_gpu_addon_install()
- * (exact match to UniXNU/drivers/RamBlock/NativeRamBlock.cpp when RamBlock is not linked). */
-extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes)
-{
-    if (!data || !bytes) return 0;
-    *data = nullptr;
-    *bytes = 0;
-    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
-    if (!map) return 0;
-    OSData *range = OSDynamicCast(OSData, map->getProperty("GpuAddon"));
-    uint64_t physical = 0, size = 0;
-    if (range && range->getLength() == 16) {
-        memcpy(&physical, range->getBytesNoCopy(), 8);
-        memcpy(&size, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
-    }
-    map->release();
-    if (!size || size > (UINT64_C(64) << 20) || (physical & 4095) ||
-        physical < gPhysBase || size > gPhysSize || physical - gPhysBase > gPhysSize - size) {
-        return 0;
-    }
-    *data = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
-    if (!*data) return 0;
-    *bytes = size;
-    return 1;
-}
 
 extern "C" void wuji_gpu_boot_autostart(void)
 {

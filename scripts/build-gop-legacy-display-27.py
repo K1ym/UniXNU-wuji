@@ -421,10 +421,6 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 }
 extern "C" {
     /* Strong definitions so ld64 emits ZERO dyld chained-fixup imports (required by XnuPrelink kc_image.py). */
-    volatile int wuji_r11_union_rc = 0;
-    volatile int wuji_r11_libobjc_rc = 0;
-    volatile int wuji_r11_dyld_rc = 0;
-    volatile int wuji_r11_webext_rc = 0;
     volatile uint32_t wuji_var_copy_dirs = 0;
     volatile uint32_t wuji_var_copy_files = 0;
     volatile uint32_t wuji_var_copy_links = 0;
