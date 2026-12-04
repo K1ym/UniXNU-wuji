@@ -613,7 +613,14 @@ board_objs.append(fw_obj)
 # ==============================================================================
 storage_hdrs = ROOT / 'build/storage-abi/include'
 storage_src_dir = ROOT / 'refer/IOStorageFamily'
-ram_block_dir = ROOT / 'drivers/RamBlock'
+ram_block_dir = next((p / 'drivers/RamBlock' for p in (ROOT, *ROOT.parents[:6])
+                      if (p / 'drivers/RamBlock/NativeRamBlock.cpp').is_file()), None)
+if ram_block_dir is None:
+    ux_root = next((p for p in (ROOT, *ROOT.parents[:6]) if (p / '.gitmodules').is_file()), None)
+    require(ux_root is not None, 'Unable to locate upstream UniXNU root for drivers/RamBlock')
+    run(['git', '-C', str(ux_root), 'submodule', 'update', '--init', '--depth', '1', 'drivers/RamBlock'])
+    ram_block_dir = ux_root / 'drivers/RamBlock'
+require((ram_block_dir / 'NativeRamBlock.cpp').is_file(), f'Missing NativeRamBlock.cpp in {ram_block_dir}')
 ram_out = OUT / 'ram-block'
 ram_out.mkdir(exist_ok=True)
 ram_inc = ('-I', str(storage_hdrs), '-I', str(ram_block_dir))
