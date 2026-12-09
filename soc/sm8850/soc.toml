@@ -7,7 +7,7 @@ description = "Qualcomm SM8850 (canoe), local transition layer carried in UniXNU
 # vendor_boot_a.img DTB index 8 "Qualcomm Technologies, Inc. Canoe v2 SoC", msm-id <0x294 0x20000>,
 # firmware ZUXOS 2.0.10.262 (the live device selects dtb_idx 8).
 source_repository = "https://github.com/UniXNU/UniXNU"
-source_revision = "137740473de6ce9026484f69eb3c5d1703cf77ee"
+source_revision = "0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff"
 
 [components]
 include = ["ArmCpu", "ArmDTPlatform"]

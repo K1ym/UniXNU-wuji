@@ -6,7 +6,7 @@ on:
       unixnu_rev:
         description: 'UniXNU core commit SHA'
         required: false
-        default: '137740473de6ce9026484f69eb3c5d1703cf77ee'
+        default: '0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff'
       target:
         description: 'Apple target (ios27 = iPadOS 27.0.1 24A446, ios = iPadOS 17.7.11 21H461)'
         required: false

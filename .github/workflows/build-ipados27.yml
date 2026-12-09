@@ -9,7 +9,7 @@ on:
       unixnu_rev:
         description: "Upstream UniXNU core commit SHA"
         required: false
-        default: "137740473de6ce9026484f69eb3c5d1703cf77ee"
+        default: "0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff"
       xcode:
         description: "Xcode version on macos-26 (/Applications/Xcode_<version>.app)"
         required: false
@@ -68,7 +68,7 @@ jobs:
         with:
           path: device
 
-      - name: Checkout upstream UniXNU (1377404)
+      - name: Checkout upstream UniXNU (0ae5817)
         run: |
           set -euo pipefail
           git init UniXNU
