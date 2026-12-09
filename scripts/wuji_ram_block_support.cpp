@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLib.h>
 #include <sys/errno.h>
+#include <mach/kmod.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 
+extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void io_block_storage_device_static_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void native_ram_block_static_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
@@ -30,6 +32,23 @@ native_source_storage_parent(void)
 	return mc ? mc : IOService::metaClass;
 }
 
+static bool
+wuji_run_late_metaclass_init(void (*fn)(void), const char *tag)
+{
+	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+	if (!handle) {
+		IOLog("wuji: %s preModLoad failed\n", tag);
+		return false;
+	}
+	fn();
+	OSReturn st = OSMetaClass::postModLoad(handle);
+	if (st != kIOReturnSuccess) {
+		IOLog("wuji: %s postModLoad failed: %#x\n", tag, st);
+		return false;
+	}
+	return true;
+}
+
 extern "C" void
 wuji_storage_base_static_init_once(void)
 {
@@ -37,7 +56,7 @@ wuji_storage_base_static_init_once(void)
 	if (__atomic_exchange_n(&done, 1U, __ATOMIC_ACQ_REL) == 0U) {
 		(void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
 		(void)OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
-		io_block_storage_device_static_init();
+		(void)wuji_run_late_metaclass_init(io_block_storage_device_static_init, "IOBlockStorageDevice");
 	}
 }
 
@@ -53,7 +72,9 @@ native_ram_block_init(void)
 	initialized = true;
 
 	wuji_storage_base_static_init_once();
-	native_ram_block_static_init();
+	if (!wuji_run_late_metaclass_init(native_ram_block_static_init, "NativeRamBlock")) {
+		return ENXIO;
+	}
 
 	IOService *platform = IOService::getPlatform();
 	if (!platform) {
@@ -89,7 +110,9 @@ wuji_ufs_block_init(void)
 	static uint32_t meta_done;
 	wuji_storage_base_static_init_once();
 	if (__atomic_exchange_n(&meta_done, 1U, __ATOMIC_ACQ_REL) == 0U) {
-		wuji_ufs_block_static_init();
+		if (!wuji_run_late_metaclass_init(wuji_ufs_block_static_init, "WujiUfsBlockDevice")) {
+			return ENXIO;
+		}
 	}
 	return wuji_ufs_block_create_devices();
 }

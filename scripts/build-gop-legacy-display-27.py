@@ -554,10 +554,23 @@ gpu_out.mkdir(exist_ok=True)
 pm4_kit = ROOT / 'kits/AdrenoPM4'
 smmu_kit = ROOT / 'kits/ArmSmmu4K'
 gpu_inc = ('-I', str(a840_dir), '-I', str(a840_dir / 'platform/sm8750'),
-           '-I', str(pm4_kit), '-I', str(smmu_kit), '-I', str(ROOT / 'drivers/GopFramebuffer'))
+           '-I', str(pm4_kit), '-I', str(smmu_kit), '-I', str(ROOT / 'drivers/GopFramebuffer'),
+           '-DWUJI_ENABLE_S9_METAL=1')
+
+# Detect real pinned Adreno 840v2 firmware blobs (present on local/private builds; absent on public CI).
+fw_root = Path(os.environ.get('UNIXNU_DEVICE') or SCRIPTS_DIR.parent) / '.cache/firmware/wuji-gpu'
+fw_pins = [
+    ('gen80200_gmu.bin', 'native_adreno_firmware_image',     114231, '259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c'),
+    ('gen80200_sqe.fw',  'native_adreno_sqe_firmware_image', 121172, '1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d'),
+    ('gen80200_aqe.fw',  'native_adreno_aqe_firmware_image',  25880, 'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68'),
+    ('gen80200_zap.mbn', 'native_adreno_zap_image',           12288, '218140bf234184d45a03558793c863b5d66dde7a6c20d0d0d3c067d8ab8e425b'),
+]
+has_real_gpu_fw = all((fw_root / fname).is_file() for fname, _, _, _ in fw_pins)
 
 accel_late = None
 for cpp in sorted(a840_dir.glob('*.cpp')) + [SCRIPTS_DIR / 'wuji_gpu_board.cpp']:
+    if cpp.name == 'NativeAdrenoFirmwareDefaults.cpp' and has_real_gpu_fw:
+        continue
     dst = gpu_out / (cpp.stem + '.o')
     compile_cpp(cpp, dst, extra=gpu_inc)
     if cpp.name == 'NativeAdrenoAccelerator.cpp':
@@ -583,25 +596,25 @@ accel_bindings = {
 }
 board_objs += emit_pac_bindings('accel', accel_bindings, {'__ZN15IOAcceleratorES10gMetaClassE'}, sdk)
 
-# Optional GPU firmware embedding (present on local/private build; weak empty stubs on public CI)
-fw_asm = gpu_out / 'wuji_gpu_firmware.S'
-fw_lines = ['.section __DATA,__const\n.p2align 4\n']
-fw_root = Path(os.environ.get('UNIXNU_DEVICE') or SCRIPTS_DIR.parent) / '.cache/firmware/wuji-gpu'
-for sym, fname in [
-    ('wuji_gpu_fw_sqe', 'gen80200_sqe.fw'),
-    ('wuji_gpu_fw_gmu', 'gen80200_gmu.bin'),
-    ('wuji_gpu_fw_zap', 'gen80200_zap.mbn'),
-    ('wuji_gpu_fw_aqe', 'gen80200_aqe.fw'),
-]:
-    fp = fw_root / fname
-    fw_lines.append(f'.globl _{sym}_start\n.globl _{sym}_end\n_{sym}_start:\n')
-    if fp.is_file():
-        fw_lines.append(f'.incbin "{fp}"\n')
-    fw_lines.append(f'_{sym}_end:\n.p2align 4\n')
-fw_asm.write_text(''.join(fw_lines))
-fw_obj = gpu_out / 'wuji_gpu_firmware.o'
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj])
-board_objs.append(fw_obj)
+# Embed real pinned Adreno 840v2 firmware blobs under native_adreno_*_image/_size (page-aligned, SHA-256 verified)
+if has_real_gpu_fw:
+    fw_asm_lines = ['.section __DATA,__const']
+    for fname, sym, exp_len, exp_sha in fw_pins:
+        fp = fw_root / fname
+        raw_fw = fp.read_bytes()
+        require(len(raw_fw) == exp_len and hashlib.sha256(raw_fw).hexdigest() == exp_sha,
+                f'GPU firmware digest mismatch for {fp}: got len={len(raw_fw)} sha={hashlib.sha256(raw_fw).hexdigest()}')
+        lbl = '_' + sym
+        fw_asm_lines += [
+            '.p2align 12', f'.globl {lbl}', f'{lbl}:',
+            f'.incbin {json.dumps(str(fp.resolve()))}',
+            f'{lbl}_end:', '.p2align 3', f'.globl {lbl}_size', f'{lbl}_size:', f'.quad {lbl}_end-{lbl}',
+        ]
+    fw_asm = gpu_out / 'wuji_gpu_firmware.S'
+    fw_asm.write_text('\n'.join(fw_asm_lines) + '\n')
+    fw_obj = gpu_out / 'wuji_gpu_firmware.o'
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj])
+    board_objs.append(fw_obj)
 
 
 # ==============================================================================
@@ -785,6 +798,6 @@ for a in (archive, early):
     'display_abi_sha256': sha(ABI_PATH),
     'hid_abi_sha256': sha(HID_ABI_PATH),
     'accel_abi_sha256': sha(ACCEL_ABI_PATH),
-    'gpu_fw_embedded': (fw_root / 'gen80200_sqe.fw').is_file(),
+    'gpu_fw_embedded': has_real_gpu_fw,
 }, indent=2) + '\n')
 print(f'PASS: wuji 24A446 arm64e stack archived ({len(board_objs)} objects -> {archive.name})')
