@@ -236,7 +236,7 @@ install(IORegistryEntry *driver)
 	}
 	__asm__ volatile("dmb ish" ::: "memory");
 	*reinterpret_cast<void **>(driver) = ptrauth_sign_unauthenticated(
-	    gWrappedVtable,
+	    static_cast<void *>(gWrappedVtable),
 	    ptrauth_key_process_independent_data,
 	    ptrauth_blend_discriminator(driver, kVptrDiscriminator));
 	__atomic_store_n(&gInstallState, 3U, __ATOMIC_RELEASE);
