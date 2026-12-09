@@ -99,16 +99,16 @@ struct A830DcvsConfig {
     uint16_t targetBusyPermille=750;
     uint16_t upBusyPermille=900,upJump=2,upBoostPermille=1250,upMarginPermille=1100;
     uint16_t downMarginPermille=850,downWindows=4,downWindowsAfterUp=6;
-    uint32_t idleMs=64;
-    uint32_t wakeBoostKhz=525000,wakeBoostMs=50;
-    uint32_t touchBoostKhz=525000,touchHoldMs=300;
+    uint32_t idleMs=150;
+    uint32_t wakeBoostKhz=578000,wakeBoostMs=100;
+    uint32_t touchBoostKhz=578000,touchHoldMs=500;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
     uint32_t acdOffMaxKhz=734000;
     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
     uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
     /* thermal loop of the design profile (4.16) */
-    int32_t thermalTargetDeci=950;      /* pagani-gpu-ttarget (whole C on the command line, x 10 here) */
+    int32_t thermalTargetDeci=880;      /* pagani-gpu-ttarget (whole C on the command line, x 10 here) */
     int32_t thermalBandDeci=50;         /* up only this far below the target; thermal pressure from here up */
     uint32_t thermalTrendMs=500;        /* trend window; one down step at most per window */
     int32_t thermalTrendDeci=2;         /* filtered change over a trend window beyond +-this: rising / falling */

@@ -40,6 +40,7 @@ extern "C" {
 /* HID Report IDs & lengths */
 #define WUJI_HID_REPORT_TOUCH    1U
 #define WUJI_HID_REPORT_BUTTONS  2U
+#define WUJI_HID_REPORT_KEYBOARD 3U
 #define WUJI_HID_TOUCH_RPT_LEN   64U  /* 1B ID + 10*(1B flags + 1B id + 2B x + 2B y) + 1B count + 2B scan_time */
 #define WUJI_HID_BUTTON_RPT_LEN  2U   /* 1B ID + 1B bitmask (Power, Vol+, Vol-, AC Home) */
 
@@ -78,10 +79,11 @@ struct wuji_goodix_version {
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
 #define WUJI_THP_PRESS_PEAK       155
-#define WUJI_THP_RELEASE_PEAK     95
-#define WUJI_THP_INSTANT_PEAK     220  /* >=220 & >=3 cells -> 1-frame instant; 155..219 & >=2 cells -> 2-frame (~16 ms) */
+#define WUJI_THP_RELEASE_PEAK     105
+#define WUJI_THP_INSTANT_PEAK     185  /* >=185 & >=2 cells -> 1-frame instant tap; 155..184 -> 2-frame (~16 ms) */
 #define WUJI_THP_PRESS_SUM3X3     250
 #define WUJI_THP_RELEASE_SUM3X3   140
+#define WUJI_THP_IDLE_CELL_MAX    95   /* per-cell idle baseline update gate (isolated edge noise never freezes panel) */
 #define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 120 when computing trimmed common-mode background mean */
 #define WUJI_THP_ROW_CMR_CLAMP    140  /* per-RX-row CMR clamp (cancels horizontal OLED scan & bottom-bezel drift) */
 #define WUJI_THP_COL_CMR_CLAMP    140  /* per-TX-col CMR clamp (cancels vertical TX excitation ripples) */
@@ -89,7 +91,7 @@ struct wuji_goodix_version {
 #define WUJI_THP_REBAL_JUMP_CELL  120  /* >25% of cells with |net| > 120 triggers immediate recalibration */
 #define WUJI_THP_REBAL_FINGERS    5U   /* >=5 simultaneous contacts for >=15 frames triggers recalibration */
 #define WUJI_THP_REBAL_STREAK     15U
-#define WUJI_THP_PALM_MAX_CELLS   36U  /* connected component >36 cells filtered as palm */
+#define WUJI_THP_PALM_MAX_CELLS   48U  /* connected component >48 cells filtered as palm (allows wide thumb swipes) */
 #define WUJI_THP_STUCK_FRAMES     1200U /* >10s stationary <15px auto-lifts & locally re-converges */
 #define WUJI_THP_IDLE_DRIFT_MAX   120
 #define WUJI_THP_GLITCH_DELTA     2000
@@ -236,6 +238,8 @@ bool     wuji_btn_debouncer_update(struct wuji_btn_debouncer *d, uint8_t raw_mas
 
 /* Apple 21H461 IOHIDEventDriver report descriptor & report encoders. */
 const uint8_t *wuji_hid_get_report_descriptor(size_t *len_out);
+const uint8_t *wuji_hid_get_touch_report_descriptor(size_t *len_out);
+const uint8_t *wuji_hid_get_button_report_descriptor(size_t *len_out);
 void     wuji_hid_encode_touch_report_ex(const struct wuji_touch_frame *frame,
                                          const struct wuji_touch_frame *prev_frame,
                                          uint16_t scan_time,

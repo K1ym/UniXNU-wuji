@@ -178,3 +178,26 @@ uint32_t wuji_vadc_code_to_mv(uint16_t raw_code, uint32_t prescale_num, uint32_t
 	              (65535ULL * (uint64_t)prescale_num);
 	return (uint32_t)((uv + 500ULL) / 1000ULL);
 }
+
+uint32_t wuji_adc5_gen4_code_to_vph_mv(uint16_t raw_code) {
+	/* Stock SM8850 qcom-spmi-adc5-gen3.ko (PMK8850 vadc@9000, ch 0x18e pmh0101_vph_pwr):
+	 * 15-bit positive scale over 1875 mV Vref with 1:3 prescaler => 5625 mV / 32768 per LSB. */
+	return (uint32_t)(((uint64_t)raw_code * 5625ULL + 16384ULL) / 32768ULL);
+}
+
+uint8_t wuji_vbat_mv_to_percent(uint32_t mv) {
+	static const uint16_t kOcvMv[12]  = { 3400, 3550, 3650, 3720, 3770, 3810, 3860, 3920, 3990, 4080, 4190, 4320 };
+	static const uint8_t  kOcvPct[12] = {    1,    5,   10,   20,   30,   40,   50,   60,   70,   80,   90,  100 };
+	if (mv == 0U) return 0U;
+	if (mv <= kOcvMv[0])  return kOcvPct[0];
+	if (mv >= kOcvMv[11]) return kOcvPct[11];
+	for (unsigned i = 0; i < 11U; i++) {
+		if (mv <= kOcvMv[i + 1U]) {
+			uint32_t span_mv  = (uint32_t)(kOcvMv[i + 1U] - kOcvMv[i]);
+			uint32_t span_pct = (uint32_t)(kOcvPct[i + 1U] - kOcvPct[i]);
+			uint32_t pct = (uint32_t)kOcvPct[i] + ((mv - kOcvMv[i]) * span_pct + span_mv / 2U) / span_mv;
+			return (uint8_t)(pct > 100U ? 100U : (pct < 1U ? 1U : pct));
+		}
+	}
+	return 100U;
+}

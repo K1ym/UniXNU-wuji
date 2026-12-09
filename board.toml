@@ -80,7 +80,8 @@ kernel_args = [
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3",
-  "gpu-addon=1", "wuji-gpu-auto=1", "fb-gpu=1", "fb-bgra=1",
+  "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-dcvs-min=400", "fb-gpu=1", "fb-bgra=1",
+  "backlight=1", "battery=1",
   "disable-watchdogd=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1"
 ]
 

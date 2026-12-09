@@ -1,0 +1,51 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: silence repetitive iPadOS 27 host_statistics64 and DYLD unnest console spam
+
+24A446 (Darwin 26) userspace passes HOST_VM_INFO64_COUNT=39 into xnu-12377 (which
+expects 38) on every routine system daemon poll, and triggers frequent DYLD shared
+region unnest warnings under 4K non-Apple runtime. Rate-limit the host_statistics64
+mismatch warning to once per boot and default shared_region_unnest_logging to 0
+(remaining runtime-tunable via sysctl vm.shared_region_unnest_logging).
+
+---
+ bsd/vm/vm_unix.c  | 2 +-
+ osfmk/kern/host.c | 5 ++++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 1111111..2222222 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -742,7 +742,7 @@
+  * 2	- unthrottled logging of unexpected unnesting events
+  * 3+	- unthrottled logging of all unnesting events
+  */
+-int shared_region_unnest_logging = 1;
++int shared_region_unnest_logging = 0;
+ 
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -829,13 +829,16 @@ vm_stats(void *info, unsigned int *count)
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+ 	if (*count > HOST_VM_INFO64_COUNT) {
+-		vm_log_error("host_statistics64() count is larger than expected "
++		static uint32_t vm_stats_count_warned = 0;
++		if (__atomic_exchange_n(&vm_stats_count_warned, 1U, __ATOMIC_RELAXED) == 0U) {
++			vm_log_error("host_statistics64() count is larger than expected "
+ 		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+ 		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+ 		    "used as shorthand.\n",
+ 		    *count, HOST_VM_INFO64_COUNT,
+ 		    task_best_name(current_task()), task_pid(current_task()));
++		}
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+ 		    uint, HOST_VM_INFO64_COUNT);
+-- 
+2.43.0

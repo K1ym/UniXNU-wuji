@@ -60,7 +60,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     thermalFloor_=levelAtLeast(config.thermalFloorKhz);
     emergencyLevel_=levelAtMost(config.thermalEmergencyKhz);
     unreadableLevel_=levelAtMost(Sm8750ThermalUnreadableCapKhz);
-    thermalCeiling_=annibale_?table_.count:unreadableLevel_;
+    thermalCeiling_=table_.count;
     filtered16_=trendRef16_=0;filterValid_=emergency_=false;trend_=0;trendAt_=coolSince_=recoverAt_=0;
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
@@ -501,17 +501,12 @@ void A830Dcvs::sampleThermal(uint64_t now)
     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
     stats_.zone=uint8_t(thermal_.zone);
     const bool wasLimiting=thermalCeiling_<knobCeiling_;
-    if(annibale_) {
-        /* annibale (kernel-sequences 13, K90's processor rule applied to the GPU): hot at 70 C or without a usable reading
-         * (the zone keeps the last valid one through short VALID gaps), cool again only below 60 C; hot holds 160 MHz, down
-         * at once and back at once, as its speed rule does. */
-        if(thermal_.zone==Sm8750ThermalUnknown || thermal_.last_deci>=config_.annibaleHotDeci)hot_=true;
-        else if(thermal_.last_deci<config_.annibaleCoolDeci)hot_=false;
-        stats_.thermalHot=hot_;
-        thermalCeiling_=hot_?levelAtMost(config_.annibaleHotKhz):table_.count;
-    } else {
-        thermalLoop(now);
-    }
+    /* Smooth closed-loop thermal governor in BOTH profiles (eliminates 70C -> 160 MHz cliff on SM8850 Y700):
+     * holds full clock below target (88C), steps down gently only above target (floor 525 MHz),
+     * emergency 389 MHz only at >= 105C (Sm8750ThermalCritical). */
+    thermalLoop(now);
+    hot_=emergency_;
+    stats_.thermalHot=hot_;
     if(!wasLimiting && thermalCeiling_<knobCeiling_)++stats_.thermalCaps;
     stats_.filteredDeci=filterValid_?filtered16_/16:0;stats_.trend=trend_;stats_.emergency=emergency_;
     stats_.limiting=thermal_.zone!=Sm8750ThermalUnknown && thermalCeiling_<knobCeiling_;
@@ -581,7 +576,7 @@ void A830Dcvs::thermalLoop(uint64_t now)
 
 bool A830Dcvs::thermalPressure() const
 {
-    return !annibale_ && filterValid_ && filtered16_>=(config_.thermalTargetDeci-config_.thermalBandDeci)*16;
+    return filterValid_ && filtered16_>=(config_.thermalTargetDeci-config_.thermalBandDeci)*16;
 }
 
 void A830Dcvs::publishThermal(bool active)

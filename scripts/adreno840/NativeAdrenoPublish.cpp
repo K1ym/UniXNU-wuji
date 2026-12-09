@@ -1107,7 +1107,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         if(attach_state==1)connection->detach(provider);
         connection->release();
     };
-    const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
+    const bool is_kernel_opener=owningTask==kernel_task;
+    /* When NativeAdrenoSandboxGrantAll is enabled, skip the diagnostic mac_iokit_check_open() call for
+     * non-kernel opens (plugin opens are explicitly granted below via NativeSandboxGrant, and foreign opens
+     * are rejected immediately) so Apple Sandbox never spams deny(1) iokit-open-user-client into kmesg. */
+    const uint32_t macf=(NativeAdrenoSandboxGrantAll && !is_kernel_opener)
+        ? 1u : uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
     uint32_t resolver=0xfeedfeed;
     if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
         io_filter_policy_t policy=0;

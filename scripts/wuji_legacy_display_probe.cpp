@@ -33,6 +33,9 @@ extern "C" void wuji_input_schedule_probe(void);
 extern "C" void wuji_usb_cdc_schedule_probe(void);
 extern "C" void wuji_gpu_boot_autostart(void);
 extern "C" void wuji_cpufreq_schedule_start(void);
+extern "C" void wuji_backlight_schedule_start(void);
+extern "C" void wuji_battery_schedule_start(void);
+extern "C" void adreno830_dcvs_vsync(void);
 extern "C" volatile uint32_t native_keyevents_stage;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile uint32_t native_aks_opens;
@@ -511,6 +514,7 @@ native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stri
 			return true;
 		}
 	}
+	adreno830_dcvs_vsync();
 	__atomic_store_n(&gOfferStartAbs, mach_absolute_time(), __ATOMIC_RELEASE);
 	__atomic_fetch_add(&gTeImmCount, 1U, __ATOMIC_RELAXED);
 	return native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
@@ -742,6 +746,8 @@ native_legacy_display_late_probe(void)
 	wuji_usb_cdc_schedule_probe();
 	wuji_gpu_boot_autostart();
 	wuji_cpufreq_schedule_start();
+	wuji_backlight_schedule_start();
+	wuji_battery_schedule_start();
 
 	IOService *display = pendingLegacyDisplay;
 	if (!display) {

@@ -939,22 +939,20 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			int32_t jx = thp_i32_abs((int32_t)cands[ci].x - (int32_t)t->slots[s].smooth_x);
 			int32_t jy = thp_i32_abs((int32_t)cands[ci].y - (int32_t)t->slots[s].smooth_y);
 			int32_t dist = jx + jy;
-			/* r63: Liftoff peak-drop protection + stationary pause deadband (<=12px):
-			 * keeps held finger velocity at 0 pt/s for iPadOS App Switcher pause trigger
-			 * and stops shrinking-patch centroid drift from faking a downward flick on release. */
+			/* fix6: Crisp 120 Hz velocity-adaptive tracking (3 px deadband, low-latency drag & instant flicks) */
 			bool liftoff_drop = (prev_weight >= 180U &&
-			    (int32_t)cands[ci].peak * 10 < (int32_t)prev_weight * 6 && dist < 45);
-			if (liftoff_drop || dist <= 12) {
-				/* Hold steady */
-			} else if (dist > 90) {
+			    (int32_t)cands[ci].peak * 10 < (int32_t)prev_weight * 6 && dist < 40);
+			if (liftoff_drop || dist <= 3) {
+				/* Hold steady against micro-jitter & liftoff centroid shrink */
+			} else if (dist > 28) {
 				t->slots[s].smooth_x = cands[ci].x;
 				t->slots[s].smooth_y = cands[ci].y;
-			} else if (dist > 36) {
+			} else if (dist > 10) {
 				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 3U + (uint32_t)t->slots[s].smooth_x + 2U) / 4U);
 				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 3U + (uint32_t)t->slots[s].smooth_y + 2U) / 4U);
 			} else {
-				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 4U + (uint32_t)t->slots[s].smooth_x * 6U + 5U) / 10U);
-				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 4U + (uint32_t)t->slots[s].smooth_y * 6U + 5U) / 10U);
+				t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 11U + (uint32_t)t->slots[s].smooth_x * 9U + 10U) / 20U);
+				t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 11U + (uint32_t)t->slots[s].smooth_y * 9U + 10U) / 20U);
 			}
 			/* Stuck-slot protection: stationary <15 px for >10s (1200 frames) -> auto-lift & locally re-converge */
 			int32_t ax = thp_i32_abs((int32_t)t->slots[s].smooth_x - (int32_t)t->slots[s].anchor_x);
@@ -1041,7 +1039,7 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		bool edge_row = (cr == 0U || cr >= (uint8_t)(t->rows - 2U));
 		int32_t eff_press_sum = edge_row ? ((press_sum * 2) / 3) : press_sum;
 		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
-		bool instant_ok = (cands[ci].peak >= instant_peak && cands[ci].pos_cells >= 3U) ||
+		bool instant_ok = (cands[ci].peak >= instant_peak && cands[ci].pos_cells >= 2U) ||
 		                  (cr >= (uint8_t)(t->rows - 2U) && cands[ci].peak >= press_peak && cands[ci].pos_cells >= 2U);
 		for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 			if (t->slots[s].state == 0U) {
@@ -1095,10 +1093,10 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		t->last_touch_y = out->pts[0].y;
 		t->quiet_frames = 0U;
 	} else if (pending_cnt == 0U) {
-		/* Idle-only slow 1/32 fixed-point Q5 IIR baseline tracking (zero truncation drift!) */
+		/* Per-cell idle 1/32 Q5 IIR baseline tracking: localized edge noise never freezes the rest of the panel */
 		t->last_idle_maxd = max_abs_net;
-		if (max_abs_net < press_peak) {
-			for (size_t i = 0; i < n; i++) {
+		for (size_t i = 0; i < n; i++) {
+			if (thp_i32_abs(t->net_scratch[i]) < WUJI_THP_IDLE_CELL_MAX) {
 				int32_t q5 = t->base_q5[i];
 				q5 = q5 - ((q5 + 16) >> 5) + (int32_t)grid[i];
 				t->base_q5[i] = q5;
@@ -1258,6 +1256,64 @@ static const uint8_t kWujiHidReportDescriptor[] = {
 	0xC0               /* End Collection (Consumer Control) */
 };
 
+static const uint8_t kWujiHidTouchDescriptor[] = {
+	/* Dedicated 10-Finger Multi-Touch Digitizer (Report ID 1 only; zero Consumer buttons) */
+	0x05, 0x0D,        /* Usage Page (Digitizer) */
+	0x09, 0x04,        /* Usage (Touch Screen) */
+	0xA1, 0x01,        /* Collection (Application) */
+	0x85, WUJI_HID_REPORT_TOUCH,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	WUJI_FINGER_DESC,
+	0x05, 0x0D,        /* Usage Page (Digitizer) */
+	0x09, 0x54,        /* Usage (Contact Count) */
+	0x15, 0x00,        /* Logical Min (0) */
+	0x25, 0x0A,        /* Logical Max (10) */
+	0x75, 0x08,        /* Report Size (8) */
+	0x95, 0x01,        /* Report Count (1) */
+	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x09, 0x56,        /* Usage (Relative Scan Time) */
+	0x15, 0x00,        /* Logical Min (0) */
+	0x27, 0xFF, 0xFF, 0x00, 0x00, /* Logical Max (65535) */
+	0x75, 0x10,        /* Report Size (16) */
+	0x95, 0x01,        /* Report Count (1) */
+	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0xC0               /* End Collection (Touch Screen) */
+};
+
+static const uint8_t kWujiHidButtonDescriptor[] = {
+	/* Dedicated Keyboard + Consumer Control Buttons (matches IOHIDEventDriver generic keyboard personality;
+	 * keeps Report ID 2 completely separate from the 10-finger digitizer so zero 'null event' errors occur!) */
+	0x05, 0x01,        /* Usage Page (Generic Desktop) */
+	0x09, 0x06,        /* Usage (Keyboard) */
+	0xA1, 0x01,        /* Collection (Application) */
+	0x85, WUJI_HID_REPORT_KEYBOARD,
+	0x05, 0x07,        /* Usage Page (Keyboard/Keypad) */
+	0x19, 0xE0, 0x29, 0xE7, /* Modifiers */
+	0x15, 0x00, 0x25, 0x01,
+	0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+	0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
+	0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65,
+	0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+	0x85, WUJI_HID_REPORT_BUTTONS,
+	0x05, 0x0C,        /* Usage Page (Consumer) */
+	0x09, 0x30,        /* Bit 0: Power */
+	0x09, 0xE9,        /* Bit 1: Volume Increment */
+	0x09, 0xEA,        /* Bit 2: Volume Decrement */
+	0x09, 0x40,        /* Bit 3: Menu (Home) */
+	0x15, 0x00, 0x25, 0x01,
+	0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
+	0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+	0xC0               /* End Collection */
+};
+
 const uint8_t *
 wuji_hid_get_report_descriptor(size_t *len_out)
 {
@@ -1265,6 +1321,24 @@ wuji_hid_get_report_descriptor(size_t *len_out)
 		*len_out = sizeof(kWujiHidReportDescriptor);
 	}
 	return kWujiHidReportDescriptor;
+}
+
+const uint8_t *
+wuji_hid_get_touch_report_descriptor(size_t *len_out)
+{
+	if (len_out) {
+		*len_out = sizeof(kWujiHidTouchDescriptor);
+	}
+	return kWujiHidTouchDescriptor;
+}
+
+const uint8_t *
+wuji_hid_get_button_report_descriptor(size_t *len_out)
+{
+	if (len_out) {
+		*len_out = sizeof(kWujiHidButtonDescriptor);
+	}
+	return kWujiHidButtonDescriptor;
 }
 
 void

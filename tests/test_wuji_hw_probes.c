@@ -89,6 +89,23 @@ int main(void) {
 	assert(mv >= 4198U && mv <= 4202U);
 	assert(wuji_vadc_code_to_mv(48933U, 0U, 3U) == 0U);
 
-	printf("test_wuji_hw_probes: ALL PASS (bl_mid=%u, vph=%u mV)\n", mid, mv);
+	/* 7. fix6: Verified SM8850 TLMM 0x0F100000, DSI0 SW trigger 0x0090, ADC5 Gen4 VPH_PWR & Li-Ion OCV */
+	assert(WUJI_PA_TLMM_BASE == 0x0F100000ULL);
+	assert(WUJI_DSI_TRIG_DMA == 0x0090U);
+	uint32_t vph42 = wuji_adc5_gen4_code_to_vph_mv(24467U);
+	assert(vph42 >= 4199U && vph42 <= 4201U);
+	uint32_t vph38 = wuji_adc5_gen4_code_to_vph_mv(22136U);
+	assert(vph38 >= 3799U && vph38 <= 3801U);
+	assert(wuji_vbat_mv_to_percent(0U) == 0U);
+	assert(wuji_vbat_mv_to_percent(3350U) == 1U);
+	assert(wuji_vbat_mv_to_percent(3860U) == 50U);
+	assert(wuji_vbat_mv_to_percent(4350U) == 100U);
+	uint8_t prev_pct = 0;
+	for (uint32_t m = 3400U; m <= 4350U; m += 10U) {
+		uint8_t p = wuji_vbat_mv_to_percent(m);
+		assert(p >= prev_pct && p >= 1U && p <= 100U);
+		prev_pct = p;
+	}
+	printf("test_wuji_hw_probes: ALL PASS (bl_mid=%u, vph=%u mV, gen4=%u/%u mV)\n", mid, mv, vph42, vph38);
 	return 0;
 }

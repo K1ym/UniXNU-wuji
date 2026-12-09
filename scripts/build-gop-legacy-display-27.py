@@ -478,6 +478,14 @@ for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)
 
+for late_stem in ('wuji_backlight', 'wuji_battery'):
+    raw_obj = OUT / f'{late_stem}.o'
+    late_obj = OUT / f'{late_stem}.late.o'
+    compile_cpp(SCRIPTS_DIR / f'{late_stem}.cpp', raw_obj)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         f'--globalize-symbol=__GLOBAL__sub_I_{late_stem}.cpp', raw_obj, late_obj])
+    board_objs.append(late_obj)
+
 # ==============================================================================
 # 4. Goodix GT9976N SPI DMA Touch + 24A446 IOHIDDevice PAC ABI
 # ==============================================================================

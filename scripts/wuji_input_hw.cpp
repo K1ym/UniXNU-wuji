@@ -21,10 +21,12 @@ extern "C" {
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void wuji_hid_input_static_init(void) __asm__("__GLOBAL__sub_I_wuji_hid_input.cpp");
 extern "C" IOService *wuji_hid_input_allocate(void);
+extern "C" IOService *wuji_hid_buttons_allocate(void);
 extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
+extern "C" void wuji_hid_get_edge_install(uint32_t *outcome, uint32_t *copied, uint32_t *bad_slot);
 extern "C" void wuji_hid_dispatch_edge_hook(void *, void *, uint32_t);
 extern "C" void wuji_hid_input_get_diag(IOService *svc, uint32_t *desc_cnt, uint32_t *open_cnt, uint32_t *rep_ok, int32_t *rep_err, char *drv_buf, size_t drv_len);
 
@@ -131,7 +133,8 @@ struct WujiInputState {
 	struct wuji_btn_debouncer btnDeb;
 	struct wuji_cmd_db_info cmdDbInfo;
 
-	IOService *hidSvc; /* Published with __ATOMIC_RELEASE in S1 */
+	IOService *hidSvc;    /* Touch-only IOHIDDevice, published with __ATOMIC_RELEASE in S1 */
+	IOService *btnHidSvc; /* Buttons-only IOHIDDevice, published with __ATOMIC_RELEASE in S1 */
 	thread_call_t pollCall;
 	uint16_t scanTime;
 	uint8_t prevTouchCnt;
@@ -1109,7 +1112,8 @@ wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks)
 static void
 wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 {
-	IOService *hid = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
+	IOService *hid    = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
+	IOService *btnHid = __atomic_load_n(&gIn.btnHidSvc, __ATOMIC_ACQUIRE);
 
 	uint64_t poll_now_ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &poll_now_ns);
@@ -1117,18 +1121,17 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	if (wuji_btn_debouncer_update(&gIn.btnDeb, sample_raw_buttons(), &btn_out)) {
 		gIn.lastPhysBtn = btn_out;
 		__atomic_fetch_add(&gIn.btnEvents, 1U, __ATOMIC_RELAXED);
-		if (hid) {
+		if (btnHid) {
 			uint8_t rpt[WUJI_HID_BUTTON_RPT_LEN];
 			uint8_t vmask = btn_out | ((gIn.homePulseStep == 1U || gIn.homePulseStep == 3U) ? WUJI_BTN_HOME : 0U);
 			wuji_hid_encode_button_report(vmask, rpt);
-			(void)wuji_hid_input_send_buttons(hid, rpt);
+			(void)wuji_hid_input_send_buttons(btnHid, rpt);
 		}
 	}
 	/* Drive non-blocking virtual Home (Consumer Menu 0x40) single/double click state machine */
 	if (gIn.homePulseStep != 0U && poll_now_ns >= gIn.homePulseNextNs) {
 		uint8_t send_home = 0U;
 		if (gIn.homePulseStep == 1U) {
-			/* Release click 1 */
 			if (gIn.homeDoubleClick) {
 				gIn.homePulseStep = 2U;
 				gIn.homePulseNextNs = poll_now_ns + 70000000ULL;
@@ -1136,18 +1139,16 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				gIn.homePulseStep = 0U;
 			}
 		} else if (gIn.homePulseStep == 2U) {
-			/* Press click 2 (App Switcher) */
 			send_home = WUJI_BTN_HOME;
 			gIn.homePulseStep = 3U;
 			gIn.homePulseNextNs = poll_now_ns + 55000000ULL;
 		} else {
-			/* Release click 2 */
 			gIn.homePulseStep = 0U;
 		}
-		if (hid) {
+		if (btnHid) {
 			uint8_t rpt[WUJI_HID_BUTTON_RPT_LEN];
 			wuji_hid_encode_button_report(gIn.lastPhysBtn | send_home, rpt);
-			(void)wuji_hid_input_send_buttons(hid, rpt);
+			(void)wuji_hid_input_send_buttons(btnHid, rpt);
 		}
 	}
 
@@ -1288,9 +1289,9 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 			if (frame.count > 0U || gIn.hadTouch) {
 				uint64_t now_ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-				/* r40 stopgap: always emit Down/Up transitions immediately; cap sustained Move <= 120 Hz (>= 8 ms)
-				 * and remain 100% silent while idle so backboardd never floods! */
-				bool allow = transition || (now_ns - gIn.lastHidSendNs >= 8000000ULL);
+				/* fix6: Deliver full native 120 Hz THP stream (head_seq already deduplicates frames; 2 ms guard
+				 * prevents beat-frequency drops that previously halved 120 Hz into jagged 60 Hz!). */
+				bool allow = transition || (now_ns - gIn.lastHidSendNs >= 2000000ULL);
 				if (allow) {
 					uint16_t st = (uint16_t)((now_ns / 100000ULL) & 0xFFFFU);
 					if (gIn.hasScanTime && st == gIn.scanTime) {
@@ -1342,7 +1343,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 								__atomic_fetch_add(&gIn.homeSwipeCount, 1U, __ATOMIC_RELAXED);
 								uint8_t brpt[WUJI_HID_BUTTON_RPT_LEN];
 								wuji_hid_encode_button_report(gIn.lastPhysBtn | WUJI_BTN_HOME, brpt);
-								(void)wuji_hid_input_send_buttons(hid, brpt);
+								if (btnHid) (void)wuji_hid_input_send_buttons(btnHid, brpt);
 							}
 						}
 					} else if (frame.count == 0U && gIn.homeSwipeArmed) {
@@ -1355,7 +1356,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 							__atomic_fetch_add(&gIn.homeSwipeCount, 1U, __ATOMIC_RELAXED);
 							uint8_t brpt[WUJI_HID_BUTTON_RPT_LEN];
 							wuji_hid_encode_button_report(gIn.lastPhysBtn | WUJI_BTN_HOME, brpt);
-							(void)wuji_hid_input_send_buttons(hid, brpt);
+							if (btnHid) (void)wuji_hid_input_send_buttons(btnHid, brpt);
 						}
 						gIn.homeSwipeArmed = false;
 					}
@@ -1451,11 +1452,19 @@ stage_s1_tlmm_hid(void)
 				IOService *svc = wuji_hid_input_allocate();
 				if (svc && svc->init() && svc->attach(provider) && svc->start(provider)) {
 					__atomic_store_n(&gIn.hidSvc, svc, __ATOMIC_RELEASE);
-					printf("wuji: hid: started (Transport=FIFO, 10-touch %ux%u + buttons vol+/vol-/pwr/home)\n",
+					printf("wuji: hid: touch started (Transport=FIFO, 10-touch %ux%u, 24A446 FromEdgeTip ready)\n",
 					    WUJI_DISP_WIDTH, WUJI_DISP_HEIGHT);
 				} else {
-					printf("wuji: hid: WujiHidInput start failed\n");
+					printf("wuji: hid: touch WujiHidInput start failed\n");
 					if (svc) { svc->detach(provider); svc->release(); }
+				}
+				IOService *bsvc = wuji_hid_buttons_allocate();
+				if (bsvc && bsvc->init() && bsvc->attach(provider) && bsvc->start(provider)) {
+					__atomic_store_n(&gIn.btnHidSvc, bsvc, __ATOMIC_RELEASE);
+					printf("wuji: hid: buttons started (Transport=Virtual, vol+/vol-/pwr/home)\n");
+				} else {
+					printf("wuji: hid: buttons WujiHidInput start failed\n");
+					if (bsvc) { bsvc->detach(provider); bsvc->release(); }
 				}
 			} else {
 				printf("wuji: hid: postModLoad failed rc=0x%x\n", pmrc);
@@ -1683,7 +1692,10 @@ wuji_input_dump_summary(void)
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
-	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u etip=%u/%u te(0x%x,%uHz,%uus)\n",
+	uint32_t _ec = 0U, _em = 0U, _est = 0U, _ecop = 0U, _ebad = 0U;
+	wuji_hid_get_edge_stats(&_ec, &_em);
+	wuji_hid_get_edge_install(&_est, &_ecop, &_ebad);
+	printf("wuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u etip=%u/%u(st=%u,%u,%u) te(0x%x,%uHz,%uus)\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
@@ -1704,8 +1716,7 @@ wuji_input_dump_summary(void)
 	    (int)gIn.thp.last_cm_offset,
 	    (unsigned)gIn.thp.rebal_count,
 	    (unsigned)gIn.thp.palm_drops,
-	    (unsigned)({ uint32_t _ec=0,_em=0; wuji_hid_get_edge_stats(&_ec,&_em); _em; }),
-	    (unsigned)({ uint32_t _ec=0,_em=0; wuji_hid_get_edge_stats(&_ec,&_em); _ec; }),
+	    (unsigned)_em, (unsigned)_ec, (unsigned)_est, (unsigned)_ecop, (unsigned)_ebad,
 	    (unsigned)gIn.teCfg, (unsigned)gIn.teHz, (unsigned)gIn.teHighUs);
 	if (gIn.s3Addr == 0U && gIn.cmdDbInfo.l_sample_count > 0U) {
 		printf("wuji: in-summary-vrm:");
@@ -2107,6 +2118,77 @@ wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new_out, uint8_t *r
                                   int32_t *apid_out, uint8_t *own_out)
 {
 	return wuji_spmi_write_reboot_reason(WUJI_PMK8850_REASON_BOOTLOADER, old_out, new_out, rb_out, apid_out, own_out);
+}
+
+/* Exported safe SPMI Arbiter v8/v7 helpers for WujiBattery (PMK8850 vadc@9000) and COM4 probes. */
+bool
+wuji_spmi_find_periph(uint8_t sid, uint8_t pid, int32_t *apid_out, uint8_t *owner_out)
+{
+	uint8_t own = 0xFFU;
+	int32_t apid = spmi_find_apid(sid, pid, &own);
+	if (apid_out)  *apid_out  = apid;
+	if (owner_out) *owner_out = own;
+	return apid >= 0;
+}
+
+bool
+wuji_spmi_read_bytes(uint8_t sid, uint8_t pid, uint8_t reg_off, uint8_t *buf, size_t len)
+{
+	if (!buf || len == 0U || len > 32U) return false;
+	uint8_t own = 0xFFU;
+	int32_t apid = spmi_find_apid(sid, pid, &own);
+	if (apid < 0) return false;
+	uint32_t obs_off = 0U;
+	if (!wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                               true /* obsrvr */, own, kSpmiObsrvrSize, &obs_off)) {
+		return false;
+	}
+	uint32_t obs_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x20U : 0x1000U;
+	volatile uint8_t *ova = nullptr;
+	IOMemoryMap *omap = map_phys_slot_nc(kSpmiObsrvrBase + (uint64_t)obs_off, obs_sz, &ova);
+	if (!omap || !ova) {
+		if (omap) omap->release();
+		return false;
+	}
+	bool ok = true;
+	for (size_t i = 0; i < len; i++) {
+		if (!spmi_obs_read1(ova, (uint8_t)(reg_off + (uint8_t)i), &buf[i])) {
+			ok = false;
+			break;
+		}
+	}
+	omap->release();
+	return ok;
+}
+
+bool
+wuji_spmi_write_bytes(uint8_t sid, uint8_t pid, uint8_t reg_off, const uint8_t *buf, size_t len)
+{
+	if (!buf || len == 0U || len > 32U) return false;
+	uint8_t own = 0xFFU;
+	int32_t apid = spmi_find_apid(sid, pid, &own);
+	if (apid < 0 || own != kSpmiAppsEe) return false;
+	uint32_t chnl_off = 0U;
+	if (!wuji_spmi_arb_slot_offset(gIn.spmiVer, (uint32_t)apid, kSpmiAppsEe,
+	                               false /* chnls */, own, kSpmiChnlsSize, &chnl_off)) {
+		return false;
+	}
+	uint32_t chnl_sz = wuji_spmi_arb_is_v8(gIn.spmiVer) ? 0x200U : 0x1000U;
+	volatile uint8_t *cva = nullptr;
+	IOMemoryMap *cmap = map_phys_slot_nc(kSpmiChnlsBase + (uint64_t)chnl_off, chnl_sz, &cva);
+	if (!cmap || !cva) {
+		if (cmap) cmap->release();
+		return false;
+	}
+	bool ok = true;
+	for (size_t i = 0; i < len; i++) {
+		if (!spmi_chnl_write1(cva, (uint8_t)(reg_off + (uint8_t)i), buf[i])) {
+			ok = false;
+			break;
+		}
+	}
+	cmap->release();
+	return ok;
 }
 
 }

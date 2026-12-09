@@ -26,7 +26,15 @@ extern "C" {
 /* --- Verified SM8850 Physical Bases --- */
 #define WUJI_PA_DPU_BASE        0x09800000ULL
 #define WUJI_PA_DSI0_CTRL       0x09AC0000ULL
-#define WUJI_PA_TLMM_BASE       0x0F000000ULL
+#define WUJI_PA_TLMM_BASE       0x0F100000ULL /* Live-verified SM8850 TLMM; NEVER 0x0F000000! */
+#define WUJI_PA_GCC_BASE        0x00100000ULL
+#define WUJI_GCC_MAP_SIZE       0x000B0000ULL
+#define WUJI_GCC_QUP1_S4_CBCR   0x000183CCU   /* Audio PA I2C4 (gcc-canoe.ko verified) */
+#define WUJI_GCC_QUP1_CORE_CBCR 0x00023148U
+#define WUJI_GCC_QUP3_S5_CBCR   0x000A8630U   /* BT HSUART0 (gcc-canoe.ko verified) */
+#define WUJI_GCC_QUP3_CORE_CBCR 0x000233F8U
+#define WUJI_GCC_PCIE0_CFG_CBCR 0x0006B040U   /* PCIe0 PARF (gcc-canoe.ko verified) */
+#define WUJI_GCC_PCIE0_SLV_CBCR 0x0006B020U
 #define WUJI_PA_APPS_SMMU       0x15000000ULL
 #define WUJI_PA_SMEM_BASE       0x81D00000ULL
 #define WUJI_SMEM_SIZE          0x00200000U
@@ -63,8 +71,11 @@ extern "C" {
 #define WUJI_DSI_CMD_MODE_DMA_CTRL   0x003CU
 #define WUJI_DSI_DMA_CMD_OFFSET      0x0048U
 #define WUJI_DSI_DMA_CMD_LENGTH      0x004CU
-#define WUJI_DSI_TRIG_DMA            0x0080U
+#define WUJI_DSI_TRIG_DMA            0x0090U /* DSI_CMD_MODE_DMA_SW_TRIGGER (msm_drm.ko verified!) */
 #define WUJI_DSI_INT_CTRL            0x0110U
+#define WUJI_DSI_DMA_FIFO_CTRL       0x015CU /* DSI_TPG_DMA_FIFO_CTRL */
+#define WUJI_DSI_DMA_FIFO_DATA       0x017CU /* DSI_TPG_DMA_FIFO_CMD_DATA */
+#define WUJI_DSI_CMD_DMA_MISC        0x0390U
 
 uint16_t wuji_bl_nits_to_dbv(int32_t fixed_nits_16_16, uint32_t max_nits);
 size_t   wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]);
@@ -128,6 +139,8 @@ void wuji_tlmm_decode_pin(uint32_t cfg_reg, uint32_t io_reg, struct wuji_tlmm_pi
 /* --- PMK8850 SPMI ADC5-Gen4 VPH_PWR / Battery Voltage Helper --- */
 #define WUJI_VADC_CH_PMH0101_VPH_PWR  0x018EU
 uint32_t wuji_vadc_code_to_mv(uint16_t raw_code, uint32_t prescale_num, uint32_t prescale_den);
+uint32_t wuji_adc5_gen4_code_to_vph_mv(uint16_t raw_code);
+uint8_t  wuji_vbat_mv_to_percent(uint32_t mv);
 
 #ifdef __cplusplus
 }

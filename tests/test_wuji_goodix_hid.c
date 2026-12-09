@@ -525,14 +525,14 @@ main(void)
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(tr.last_idle_maxd == 109);
 
-		/* Light quick tap at (row=30, col=7): peak=210 (<260) -> frame 1 pending (blocks EMI), frame 2 Down! */
+		/* Light quick tap at (row=30, col=7): peak=170 (155..184) -> frame 1 pending (blocks EMI), frame 2 Down! */
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
-		g[30U * 28U + 7U] = 9970 - 210;
+		g[30U * 28U + 7U] = 9970 - 170;
 		g[30U * 28U + 6U] = 9970 - 80;
 		g[30U * 28U + 8U] = 9970 - 80;
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
-		assert(tr.max_peak_diff >= 210);
+		assert(tr.max_peak_diff >= 170);
 		uint16_t tap_x = cur.pts[0].x, tap_y = cur.pts[0].y;
 		uint8_t tap_id = cur.pts[0].id;
 		uint8_t rpt_down[WUJI_HID_TOUCH_RPT_LEN], rpt_up[WUJI_HID_TOUCH_RPT_LEN];
@@ -597,8 +597,8 @@ main(void)
 		for (size_t i = 0; i < 44U * 28U; i++) { g41[i] = 9980; t41.baseline[i] = 9980; t41.base_q5[i] = 9980 << 5; }
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
 
-		/* 15b. Single-frame EMI light spike (peak=210, 2 cells) -> blocked by 2-tier debounce (0 ghosts!) */
-		g41[10U * 28U + 10U] = 9980 - 210;
+		/* 15b. Single-frame EMI light spike (peak=170, 2 cells) -> blocked by 2-tier debounce (0 ghosts!) */
+		g41[10U * 28U + 10U] = 9980 - 170;
 		g41[10U * 28U + 11U] = 9980 - 120;
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
 		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980;
@@ -721,6 +721,48 @@ main(void)
 		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
 		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
 		assert(f42.pts[0].y >= 2520U && t42.palm_drops == palm_before);
+	}
+	/* 17. fix6: Split HID descriptors (zero null-event spam) + 1-frame 2-cell instant tap + per-cell idle tracking */
+	{
+		size_t tlen = 0, blen = 0;
+		const uint8_t *td = wuji_hid_get_touch_report_descriptor(&tlen);
+		const uint8_t *bd = wuji_hid_get_button_report_descriptor(&blen);
+		assert(td != NULL && tlen > 500U);
+		assert(bd != NULL && blen > 40U && blen < 120U);
+		/* Touch-only descriptor: starts with Digitizer/Touch Screen and contains NO Consumer page (0x05 0x0C) */
+		assert(td[0] == 0x05U && td[1] == 0x0DU && td[2] == 0x09U && td[3] == 0x04U);
+		for (size_t i = 0; i + 1U < tlen; i++) {
+			assert(!(td[i] == 0x05U && td[i + 1U] == 0x0CU));
+		}
+		/* Buttons-only descriptor: starts with Generic Desktop/Keyboard and contains Report ID 2 + Consumer page */
+		assert(bd[0] == 0x05U && bd[1] == 0x01U && bd[2] == 0x09U && bd[3] == 0x06U);
+		bool has_cons = false;
+		for (size_t i = 0; i + 1U < blen; i++) {
+			if (bd[i] == 0x05U && bd[i + 1U] == 0x0CU) has_cons = true;
+			assert(!(bd[i] == 0x05U && bd[i + 1U] == 0x0DU));
+		}
+		assert(has_cons);
+
+		/* 1-frame instant confirm on peak=195 with 2 cells */
+		static struct wuji_thp_tracker t6;
+		static int16_t g6[44U * 28U];
+		struct wuji_touch_frame f6;
+		wuji_thp_tracker_init(&t6, 44U, 28U);
+		for (size_t i = 0; i < 44U * 28U; i++) g6[i] = 9900;
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0);
+		g6[20U * 28U + 14U] = 9900 - 195;
+		g6[20U * 28U + 15U] = 9900 - 100;
+		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 1 && f6.count == 1U);
+
+		/* Per-cell idle baseline tracking: 1 noisy edge cell (net=140) must NOT freeze cell (5,5) drifting by +32 */
+		for (size_t i = 0; i < 44U * 28U; i++) g6[i] = 9900;
+		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0);
+		int16_t base_before = t6.baseline[5U * 28U + 5U];
+		g6[43U * 28U + 0U] = 9900 - 140;
+		g6[5U * 28U + 5U]  = 9900 + 32;
+		for (int k = 0; k < 20; k++) assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0);
+		assert(t6.baseline[5U * 28U + 5U] > base_before);
+		assert(t6.baseline[43U * 28U + 0U] == 9900); /* noisy cell >95 NOT baked into baseline */
 	}
 	printf("goodix gt9976n + buttons + apple hid tests: 100/100 PASS\n");
 	return 0;
