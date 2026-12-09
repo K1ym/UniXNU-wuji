@@ -93,14 +93,14 @@
 };
 
 // All 8 cores (vendor DTB cpu-map: 6 + 2, PSCI over SMC).
-&cpu0 { status = "okay"; };
-&cpu1 { status = "okay"; };
-&cpu2 { status = "okay"; };
-&cpu3 { status = "okay"; };
-&cpu4 { status = "okay"; };
-&cpu5 { status = "okay"; };
-&cpu6 { status = "okay"; };
-&cpu7 { status = "okay"; };
+&cpu0 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu1 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu2 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu3 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu4 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu5 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu6 { status = "okay"; unixnu,cluster-type = "P"; };
+&cpu7 { status = "okay"; unixnu,cluster-type = "P"; };
 
 // --- Pending stages (enable when a selected component consumes them) ---
 // Storage: &ufs / &ufsphy / &apps_smmu; UFS stream ID 0x60 on apps_smmu.

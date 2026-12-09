@@ -72,10 +72,10 @@ tools = true
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
 kernel_args = [
   "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
-  "dk=0", "smp=1", "smp-gic=1", "armcpu-self-ipi=1", "cpus=8",
+  "dk=0", "smp=1", "smp-gic=1", "armcpu-self-ipi=1", "armcpu-edge=1", "cpus=8",
   "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0",
   "rd=wujiufs0", "wuji_ufs_dma=1", "offline-apfs-load=1", "data-persist=2", "no-lc=1",
-  "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1",
+  "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2",
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",

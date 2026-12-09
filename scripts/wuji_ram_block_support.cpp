@@ -9,6 +9,8 @@
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void io_block_storage_device_static_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void native_ram_block_static_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
+extern "C" void wuji_ufs_block_static_init(void) __asm__("__GLOBAL__sub_I_wuji_ufs_block.cpp");
+extern "C" int  wuji_ufs_block_create_devices(void);
 
 /* Strong definition so ld64 never emits a chained-fixups weak import. */
 extern "C" bool
@@ -28,6 +30,17 @@ native_source_storage_parent(void)
 	return mc ? mc : IOService::metaClass;
 }
 
+extern "C" void
+wuji_storage_base_static_init_once(void)
+{
+	static uint32_t done;
+	if (__atomic_exchange_n(&done, 1U, __ATOMIC_ACQ_REL) == 0U) {
+		(void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
+		(void)OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
+		io_block_storage_device_static_init();
+	}
+}
+
 extern "C" int
 native_ram_block_init(void)
 {
@@ -39,10 +52,7 @@ native_ram_block_init(void)
 	}
 	initialized = true;
 
-	(void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
-	(void)OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
-
-	io_block_storage_device_static_init();
+	wuji_storage_base_static_init_once();
 	native_ram_block_static_init();
 
 	IOService *platform = IOService::getPlatform();
@@ -71,4 +81,15 @@ native_ram_block_init(void)
 	}
 	active_ram_block = dev;
 	return 0;
+}
+
+extern "C" int
+wuji_ufs_block_init(void)
+{
+	static uint32_t meta_done;
+	wuji_storage_base_static_init_once();
+	if (__atomic_exchange_n(&meta_done, 1U, __ATOMIC_ACQ_REL) == 0U) {
+		wuji_ufs_block_static_init();
+	}
+	return wuji_ufs_block_create_devices();
 }

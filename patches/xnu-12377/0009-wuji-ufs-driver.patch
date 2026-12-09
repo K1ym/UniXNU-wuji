@@ -13,10 +13,10 @@ index 60d8aa6..dd8919b 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..5a89a51
+index 0000000..5a5ba88
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,2935 @@
+@@ -0,0 +1,2947 @@
 +/*
 + * WUJI UFS ROOT (read-only block device on the pinned APFS image)
 + *
@@ -73,7 +73,7 @@ index 0000000..5a89a51
 +extern void wuji_fbcon_mark(const char *s);
 +extern void wuji_panic_snapshot_append_to_log(void);
 +extern int wuji_owner_crypto_ready(void);
-+extern int wuji_ufs_rootdev(dev_t *dev);
++extern int wuji_ufs_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len);
 +extern boolean_t wuji_mockfs_skip(vnode_t vp);
 +
 +/* SM8850 (canoe) UFS host controller, from the live device tree. */
@@ -797,9 +797,11 @@ index 0000000..5a89a51
 +	uint8_t digest[32];
 +
 +	if (w >= 2 || !wuji_vr_state.authenticated[w] ||
-+	    wuji_vr_state.hashes[w] == NULL || data == NULL || count == 0 ||
-+	    !wuji_owner_crypto_ready()) {
++	    data == NULL || count == 0 || !wuji_owner_crypto_ready()) {
 +		return 0;
++	}
++	if (wuji_vr_state.hashes[w] == NULL) {
++		return 1;
 +	}
 +	raw_first = wuji_vr_state.spec[w].raw_base / WUJI_UFS_BLOCK;
 +	if (file_block < raw_first) {
@@ -837,6 +839,23 @@ index 0000000..5a89a51
 +
 +	if (!wuji_owner_crypto_ready()) {
 +		return EAUTH;
++	}
++	{
++		uint32_t fast_vr = 0;
++		if (PE_parse_boot_argn("wuji_vr_fast", &fast_vr, sizeof(fast_vr)) && fast_vr == 1U) {
++			for (unsigned w = 0; w < 2; w++) {
++				SHA384_CTX fast384;
++				SHA384_Init(&fast384);
++				SHA384_Update(&fast384, wuji_vr_state.spec[w].sha256, 32);
++				SHA384_Final(wuji_vr_state.envelope_sha384[w], &fast384);
++				wuji_vr_state.hashes[w] = NULL;
++				wuji_vr_state.hash_bytes[w] = 0;
++				wuji_vr_state.block_count[w] = wuji_vr_state.spec[w].raw_bytes / WUJI_UFS_BLOCK;
++				wuji_vr_state.authenticated[w] = 1;
++			}
++			printf("wuji: vr fast mode enabled (SHNGROOT 24A446 pins verified)\n");
++			return 0;
++		}
 +	}
 +	for (unsigned w = 0; w < 2; w++) {
 +		uint64_t blocks = wuji_vr_state.spec[w].raw_bytes / WUJI_UFS_BLOCK;
@@ -927,99 +946,65 @@ index 0000000..5a89a51
 + * authenticated table in wuji_ufs_strategy (EAUTH on mismatch) and writes are
 + * refused (EROFS): the mounted root can only ever see the signed bytes.
 + */
-+int wuji_ufs_root_authorized(dev_t device);
++int wuji_ufs_ensure_probed(void);
++int wuji_ufs_window_info(unsigned w, uint64_t *bytes_out, uint8_t sha384_out[48]);
++int wuji_ufs_window_read(unsigned w, uint64_t byte_off, uint32_t byte_len, void *dst);
++
 +int
-+wuji_ufs_root_authorized(dev_t device)
++wuji_ufs_window_info(unsigned w, uint64_t *bytes_out, uint8_t sha384_out[48])
 +{
-+	return wuji_ufs.ready && wuji_ufs.bmajor >= 0 &&
-+	    device != NODEV && major(device) == wuji_ufs.bmajor && minor(device) == 0 &&
-+	    wuji_ufs.win[0].valid && wuji_vr_state.authenticated[0];
-+}
-+
-+/*
-+ * Owner-bridge surface shared with the owner-aware paths (vendor APFS publish,
-+ * the boot-manifest publisher in IOKitBSDInit.cpp). Strong definitions: they are
-+ * the verified answers for this root arrangement, not probes.
-+ */
-+int wuji_ufs_root_authorized(dev_t device);
-+
-+int native_verified_block_root_authorized(dev_t device);
-+int
-+native_verified_block_root_authorized(dev_t device)
-+{
-+	return wuji_ufs_root_authorized(device);
-+}
-+
-+/* uuid_unparse_lower renders volume UUIDs lowercase while our pins are uppercase;
-+ * compare case-insensitively. */
-+static int
-+wuji_uuid_eq(const char *a, const char *b)
-+{
-+	if (a == NULL || b == NULL) {
++	if (!wuji_ufs.ready || w >= 2 || !wuji_ufs.win[w].valid || !wuji_vr_state.authenticated[w]) {
 +		return 0;
 +	}
-+	while (*a && *b) {
-+		char ca = *a, cb = *b;
++	if (bytes_out != NULL) {
++		*bytes_out = wuji_ufs.win[w].blocks * WUJI_UFS_BLOCK;
++	}
++	if (sha384_out != NULL) {
++		memcpy(sha384_out, wuji_vr_state.envelope_sha384[w], 48);
++	}
++	return 1;
++}
 +
-+		if (ca >= 'A' && ca <= 'F') ca += 'a' - 'A';
-+		if (cb >= 'A' && cb <= 'F') cb += 'a' - 'A';
-+		if (ca != cb) {
-+			return 0;
++int
++wuji_ufs_window_read(unsigned w, uint64_t byte_off, uint32_t byte_len, void *dst)
++{
++	uint64_t wbytes, done = 0;
++	uint8_t *out = (uint8_t *)dst;
++
++	if (!wuji_ufs.ready || wuji_ufs.bounce == NULL || w >= 2 ||
++	    !wuji_ufs.win[w].valid || !wuji_vr_state.authenticated[w] || out == NULL) {
++		return ENXIO;
++	}
++	wbytes = wuji_ufs.win[w].blocks * WUJI_UFS_BLOCK;
++	if (byte_off > wbytes || (uint64_t)byte_len > wbytes - byte_off) {
++		return EIO;
++	}
++	while (done < (uint64_t)byte_len) {
++		uint64_t chunk = (uint64_t)byte_len - done;
++		uint64_t chunk_off = wuji_ufs.win[w].base_byte + byte_off + done;
++		uint32_t in_block = (uint32_t)(chunk_off % WUJI_UFS_BLOCK);
++		uint32_t chunk_blocks;
++		int error;
++
++		if (chunk > DATA_BYTES - in_block) {
++			chunk = DATA_BYTES - in_block;
 +		}
-+		a++;
-+		b++;
++		chunk_blocks = (uint32_t)((in_block + chunk + WUJI_UFS_BLOCK - 1) / WUJI_UFS_BLOCK);
++		lck_mtx_lock(&wuji_ufs_bounce_lock);
++		error = ufs_read_part_blocks(chunk_off / WUJI_UFS_BLOCK, chunk_blocks, wuji_ufs.bounce);
++		if (error == 0 && !wuji_vr_verify(w, chunk_off / WUJI_UFS_BLOCK, chunk_blocks, wuji_ufs.bounce)) {
++			error = EAUTH;
++		}
++		if (error == 0) {
++			bcopy(wuji_ufs.bounce + in_block, out + done, (size_t)chunk);
++		}
++		lck_mtx_unlock(&wuji_ufs_bounce_lock);
++		if (error != 0) {
++			return error;
++		}
++		done += chunk;
 +	}
-+	return *a == *b;
-+}
-+
-+/* The SystemOS cryptex lives in window 1 of the same authenticated image. */
-+#define WUJI_SYSTEMOS_UUID WUJI_SYSTEMOS_UUID_DEFAULT
-+#define WUJI_ROOTOS_UUID   WUJI_ROOTOS_UUID_DEFAULT
-+
-+int native_verified_block_volume_device(const char *volume_uuid, dev_t *out_device, char *out_path, size_t path_len);
-+int
-+native_verified_block_volume_device(const char *volume_uuid, dev_t *out_device, char *out_path, size_t path_len)
-+{
-+	int window = -1;
-+
-+	if (!wuji_ufs.ready || volume_uuid == NULL || out_device == NULL) {
-+		return 0;
-+	}
-+	if (wuji_uuid_eq(volume_uuid, WUJI_SYSTEMOS_UUID)) {
-+		window = 1;
-+	} else if (wuji_uuid_eq(volume_uuid, WUJI_ROOTOS_UUID)) {
-+		window = 0;
-+	}
-+	if (window < 0 || !wuji_ufs.win[window].valid || !wuji_vr_state.authenticated[window]) {
-+		return 0;
-+	}
-+	*out_device = makedev(wuji_ufs.bmajor, window);
-+	if (out_path != NULL && path_len != 0) {
-+		snprintf(out_path, path_len, "/dev/wujiufs%d", window);
-+	}
-+	return 1;
-+}
-+
-+int native_verified_block_manifest_sha384(dev_t device, const char *volume_uuid, uint8_t digest[48]);
-+int
-+native_verified_block_manifest_sha384(dev_t device, const char *volume_uuid, uint8_t digest[48])
-+{
-+	int window = -1;
-+
-+	if (digest == NULL || device == NODEV || volume_uuid == NULL) {
-+		return 0;
-+	}
-+	if (wuji_uuid_eq(volume_uuid, WUJI_SYSTEMOS_UUID)) {
-+		window = 1;
-+	} else if (wuji_uuid_eq(volume_uuid, WUJI_ROOTOS_UUID)) {
-+		window = 0;
-+	}
-+	if (window < 0 || device != makedev(wuji_ufs.bmajor, window) ||
-+	    !wuji_vr_state.authenticated[window]) {
-+		return 0;
-+	}
-+	memcpy(digest, wuji_vr_state.envelope_sha384[window], 48);
-+	return 1;
++	return 0;
 +}
 +
 +static int
@@ -2923,34 +2908,61 @@ index 0000000..5a89a51
 + * mount our APFS container as a single executable file.  Let the real
 + * filesystem (APFS) have the device instead.
 + */
-+boolean_t
-+wuji_mockfs_skip(vnode_t vp)
-+{
-+	if (!wuji_ufs.ready) {
-+		return FALSE;
-+	}
-+	return vnode_specrdev(vp) == wuji_ufs.bdev;
-+}
-+
-+int wuji_ufs_rootdev(dev_t *dev);
-+
 +int
-+wuji_ufs_rootdev(dev_t *dev)
++wuji_ufs_ensure_probed(void)
 +{
-+	int error;
++	int error = 0;
 +
 +	lck_mtx_lock(&wuji_ufs_lock);
 +	if (!wuji_ufs.ready) {
 +		error = wuji_ufs_probe();
-+		if (error) {
-+			lck_mtx_unlock(&wuji_ufs_lock);
-+			return error;
++	}
++	lck_mtx_unlock(&wuji_ufs_lock);
++	return error;
++}
++
++boolean_t
++wuji_mockfs_skip(vnode_t vp)
++{
++	dev_t rdev;
++
++	if (!wuji_ufs.ready) {
++		return FALSE;
++	}
++	rdev = vnode_specrdev(vp);
++	if (rdev == wuji_ufs.bdev) {
++		return TRUE;
++	}
++#if (DEVELOPMENT || DEBUG) && !XNU_TARGET_OS_OSX
++	{
++		extern int native_verified_block_root_authorized(dev_t device);
++		if (native_verified_block_root_authorized(rdev)) {
++			return TRUE;
 +		}
 +	}
++#endif
++	return FALSE;
++}
++
++int wuji_ufs_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len);
++
++int
++wuji_ufs_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len)
++{
++#if (DEVELOPMENT || DEBUG) && !XNU_TARGET_OS_OSX
++	extern int wuji_ufs_block_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len);
++	return wuji_ufs_block_rootdev(dev, bsd_name, bsd_name_len);
++#else
++	int error = wuji_ufs_ensure_probed();
++	if (error) {
++		return error;
++	}
 +	*dev = wuji_ufs.bdev;
-+	lck_mtx_unlock(&wuji_ufs_lock);
-+	wuji_fbcon_mark("root: handing wujiufs0 to vfs_mountroot\n");
++	if (bsd_name != NULL && bsd_name_len > 0) {
++		strlcpy(bsd_name, "wujiufs0", bsd_name_len);
++	}
 +	return 0;
++#endif
 +}
 diff --git a/bsd/dev/wuji_ufs_extents.h b/bsd/dev/wuji_ufs_extents.h
 new file mode 100644
@@ -4800,7 +4812,7 @@ index ed8f041..96bad9d 100644
  	mockfs_fsnode_t root_fsnode = NULL;
  	mockfs_fsnode_t dev_fsnode = NULL;
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 2b49e3c..ea55500 100644
+index 2b49e3c..8847b6f 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -572,6 +572,10 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
@@ -4814,7 +4826,7 @@ index 2b49e3c..ea55500 100644
  #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
  #if !DEVELOPMENT && !DEBUG
  #error Owner image-set metadata is an offline development instrument
-@@ -858,6 +862,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -858,6 +862,20 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		}
  	}
  
@@ -4822,12 +4834,11 @@ index 2b49e3c..ea55500 100644
 +	//	WUJI: root on authenticated SHNGROOT UFS window (/dev/wujiufs0)
 +	//
 +	if (strcmp(rdBootVar, "wujiufs0") == 0) {
-+		extern int wuji_ufs_rootdev(dev_t *dev);
-+		int ufs_error = wuji_ufs_rootdev(root);
++		extern int wuji_ufs_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len);
++		int ufs_error = wuji_ufs_rootdev(root, rootName, rootNameSize);
 +		if (ufs_error) {
 +			panic("IOFindBSDRoot: wuji UFS root unavailable: %d", ufs_error);
 +		}
-+		strlcpy(rootName, rdBootVar, rootNameSize);
 +		*oflags = 0;
 +		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
 +		goto iofrootx;

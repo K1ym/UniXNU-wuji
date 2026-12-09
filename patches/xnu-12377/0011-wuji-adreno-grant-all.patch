@@ -1,0 +1,52 @@
+From: UniXNU-wuji
+Subject: Honor NativeSandboxGrantAll on IOServiceOpen for Adreno Metal apps (xnu-12377)
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0d9c70a..5ea186f 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4383,6 +4383,17 @@ is_io_service_set_authorization_id(
+  * sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
+  */
+ extern "C" void proc_selfname(char * buf, int size);
++static bool
++native_sandbox_grant(IOService * service);
++static bool
++native_sandbox_grant_open(IOService * service)
++{
++	if (service->getProperty("NativeSandboxGrantAll") == kOSBooleanTrue) {
++		return true;
++	}
++	return native_sandbox_grant(service);
++}
++
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
+@@ -4435,7 +4446,7 @@ is_io_service_open_extended(
+ 	}
+ 
+ #if CONFIG_MACF
+-	if (!native_sandbox_grant(service) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++	if (!native_sandbox_grant_open(service) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -4595,7 +4606,7 @@ is_io_service_open_extended(
+ 			}
+ #if CONFIG_MACF
+ 			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
+-			else if (!native_sandbox_grant(service)
++			else if (!native_sandbox_grant_open(service)
+ 			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+@@ -4604,7 +4615,7 @@ is_io_service_open_extended(
+ #endif
+ 
+ 			if ((kIOReturnSuccess == res)
+-			    && !native_sandbox_grant(service)
++			    && !native_sandbox_grant_open(service)
+ 			    && gIOUCFilterCallbacks
+ 			    && gIOUCFilterCallbacks->io_filter_resolver) {
+ 				io_filter_policy_t filterPolicy;

@@ -758,6 +758,13 @@ ram_sup_obj = ram_out / 'wuji_ram_block_support.o'
 compile_cpp(SCRIPTS_DIR / 'wuji_ram_block_support.cpp', ram_sup_obj, extra=ram_inc)
 board_objs.append(ram_sup_obj)
 
+ufs_blk_obj = ram_out / 'wuji_ufs_block.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_ufs_block.cpp', ufs_blk_obj, extra=ram_inc)
+ufs_blk_late = ram_out / 'wuji_ufs_block.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_wuji_ufs_block.cpp', ufs_blk_obj, ufs_blk_late])
+board_objs.append(ufs_blk_late)
+
 # ==============================================================================
 # 6. Archive into libNativeLegacyDisplay.late.a & libNativeLegacyDisplay.a
 # ==============================================================================
