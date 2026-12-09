@@ -119,7 +119,7 @@ index 0000000..bb89b9f
 +#endif
 +}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 222369c..adc297f 100644
+index 222369c..8202f58 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -116,6 +116,7 @@
@@ -165,7 +165,7 @@ index 222369c..adc297f 100644
  	assert(imgp->ip_free_map == NULL);
  
  	/*
-@@ -8695,9 +8724,49 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8695,9 +8724,50 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
  	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
  	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
@@ -207,6 +207,7 @@ index 222369c..adc297f 100644
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
++	extern volatile int native_staged_union_stage, native_staged_union_status;
 +	printf("[wuji-addon] ext=%d/%d daemons=%d/%d wp=%d/%d fp=%d/%d cryptex=%d/%d ls=%d staged=%d/%d\n",
 +	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
 +	    native_gpu_addon3_stage, native_gpu_addon3_status, native_gpu_addon5_stage, native_gpu_addon5_status,
