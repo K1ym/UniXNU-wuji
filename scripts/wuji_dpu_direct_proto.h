@@ -54,9 +54,10 @@ extern "C" {
 #define WUJI_DPU_TEAR_RDPTR        0x0298U
 #define WUJI_DPU_TEAR_AUTOREF      0x02B4U
 
-/* Verified Apps SMMU v500 (TB324ZC live probe: SID=0x1000 -> SMR slot 2 -> CB2) */
+/* Verified Apps SMMU v500 (TB324ZC live probe: SID=0x0800 -> SMR slot 2 = 0x80020800 -> CB2) */
 #define WUJI_DPU_SMMU_PA           0x15000000ULL
-#define WUJI_DPU_SMMU_SID          0x1000U
+#define WUJI_DPU_SMMU_SID          0x0800U
+#define WUJI_DPU_SMMU_SID_ALT      0x1000U
 #define WUJI_DPU_SMMU_FSR_FAULT    (0x000001FEU | (1U << 30) | (1U << 31))
 #define WUJI_DPU_SMMU_SCTLR_ON     ((1U << 12) | (1U << 5) | (1U << 2) | (1U << 1) | (1U << 0))
 #define WUJI_DPU_SMMU_TCR_32BIT    ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 32U)

@@ -81,6 +81,9 @@ struct WujiDpuState {
 	bool      tried = false;
 	uint32_t  faults = 0U;
 	uint32_t  flips = 0U;
+	uint32_t  hwHzBefore = 0U;
+	uint32_t  hwHzAfter = 0U;
+	uint32_t  autorefReg = 0U;
 	uint32_t  found[8] = {};
 	char      status[256] = "not-started";
 	char      census[384] = "";
@@ -278,13 +281,19 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 		s2crs[i] = rd(gDpu.gr0.va, 0xC00U + 4U * i);
 	}
 	uint32_t smrIdx = ~0U, s2cr = 0U;
-	uint32_t bank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, WUJI_DPU_SMMU_SID, &smrIdx, &s2cr);
+	uint16_t usedSid = WUJI_DPU_SMMU_SID;
+	uint32_t bank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, usedSid, &smrIdx, &s2cr);
 	if (bank == ~0U) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-smr-sid0x1000");
-		wuji_boot_log("wuji-dpu: REFUSED no unique SMR for SID=0x%x (nsmr=%u ncb=%u)\r\n",
-		    WUJI_DPU_SMMU_SID, nsmr, ncb);
+		usedSid = WUJI_DPU_SMMU_SID_ALT;
+		bank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, usedSid, &smrIdx, &s2cr);
+	}
+	if (bank == ~0U) {
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-smr-sid0x800");
+		wuji_boot_log("wuji-dpu: REFUSED no unique SMR for SID=0x%x/0x%x (nsmr=%u ncb=%u)\r\n",
+		    WUJI_DPU_SMMU_SID, WUJI_DPU_SMMU_SID_ALT, nsmr, ncb);
 		return false;
 	}
+	(void)usedSid;
 	gDpu.bank   = bank;
 	gDpu.smrIdx = smrIdx;
 
@@ -380,12 +389,45 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 		return false;
 	}
 
+	/* Optional safe 120 Hz hardware autorefresh unlock: UEFI sets INTF_TEAR_AUTOREF (0x2B4) = 0x80000002
+	 * (every 2nd TE pulse = 60 Hz panel transfer!). Changing frame_count 2 -> 1 (0x80000001) transfers
+	 * every TE pulse = true 120 Hz OLED refresh, verified live via 100 ms INTF frame counter! */
+	if (gDpu.intfIdx >= 0) {
+		uint32_t arArg = 1U;
+		(void)PE_parse_boot_argn("dpu-autoref", &arArg, sizeof(arArg));
+		const uint32_t ar0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
+		gDpu.autorefReg = ar0;
+		const uint32_t bf0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+		IOSleep(100);
+		const uint32_t bf1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+		gDpu.hwHzBefore = (bf1 - bf0) * 10U;
+		gDpu.hwHzAfter  = gDpu.hwHzBefore;
+		if (arArg == 1U && (ar0 & 0x80000000U) != 0U && (ar0 & 0xFFFFU) > 1U) {
+			wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, 0x80000001U);
+			const uint32_t af0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+			IOSleep(100);
+			const uint32_t af1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+			const uint32_t fsrAr = rd(gDpu.cb.va, 0x58U);
+			if ((fsrAr & WUJI_DPU_SMMU_FSR_FAULT) != 0U || af1 <= af0) {
+				wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, ar0);
+				wuji_boot_log("wuji-dpu: 120Hz autoref reverted (ar0=0x%x af=%u->%u fsr=0x%x)\r\n",
+				    ar0, af0, af1, fsrAr);
+			} else {
+				gDpu.autorefReg = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
+				gDpu.hwHzAfter  = (af1 - af0) * 10U;
+				wuji_boot_log("wuji-dpu: 120Hz autoref ACTIVE (0x%x->0x%x hwHz=%u->%u)\r\n",
+				    ar0, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+			}
+		}
+	}
+
 	gDpu.live = true;
 	__atomic_store_n(&native_ufs_dpu_state,
 	    (1U << 31) | ((uint32_t)gDpu.ctlIdx << 16) | (gDpu.needCtlStart ? 0x100U : 0U) | gDpu.bank,
 	    __ATOMIC_RELEASE);
-	snprintf(gDpu.status, sizeof(gDpu.status), "ACTIVE(cb=%u,smr=%u,ctl=%d,mask=0x%x,start=%u,f=%u->%u)",
-	    gDpu.bank, gDpu.smrIdx, gDpu.ctlIdx, gDpu.flushMask, gDpu.needCtlStart ? 1U : 0U, f0, f1);
+	snprintf(gDpu.status, sizeof(gDpu.status), "ACTIVE(cb=%u,smr=%u,ctl=%d,mask=0x%x,start=%u,ar=%x,hwHz=%u->%u)",
+	    gDpu.bank, gDpu.smrIdx, gDpu.ctlIdx, gDpu.flushMask, gDpu.needCtlStart ? 1U : 0U,
+	    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 	wuji_boot_log("wuji-dpu: %s\r\n", gDpu.status);
 	return true;
 }

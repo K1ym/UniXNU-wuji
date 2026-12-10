@@ -66,19 +66,20 @@ test_smr_matching(void)
 {
 	uint32_t smrs[8] = { 0 };
 	uint32_t s2crs[8] = { 0 };
-	smrs[2]  = 0x80001000U;
+	/* Live TB324ZC Apps SMMU probe: slot 2 smr=0x80020800 (valid=1 mask=0x0002 id=0x0800) type=0 cb=2 */
+	smrs[2]  = 0x80020800U;
 	s2crs[2] = 0x00000002U;
 	uint32_t idx = 0U, s2cr = 0U;
-	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 32U, 0x1000U, &idx, &s2cr) == 2U);
+	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 81U, WUJI_DPU_SMMU_SID, &idx, &s2cr) == 2U);
 	assert(idx == 2U && s2cr == 2U);
 
-	smrs[5]  = 0x80001000U;
+	smrs[5]  = 0x80020800U;
 	s2crs[5] = 0x00000003U;
-	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 32U, 0x1000U, &idx, &s2cr) == ~0U);
+	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 81U, WUJI_DPU_SMMU_SID, &idx, &s2cr) == ~0U);
 	smrs[5] = 0U;
 
 	s2crs[2] = (1U << 16) | 2U;
-	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 32U, 0x1000U, &idx, &s2cr) == ~0U);
+	assert(wuji_dpu_find_smr_bank(smrs, s2crs, 8U, 81U, WUJI_DPU_SMMU_SID, &idx, &s2cr) == ~0U);
 }
 
 static void
