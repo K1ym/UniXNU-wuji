@@ -195,7 +195,8 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_CPUFREQ       = 19, /* f or f <0|1|2>: pure CPU/SCMI diag + live silicon MHz (ZERO DPU touch!) */
 	WUJI_CMD_DISP_DIAG     = 20, /* disp: pure software display/format/retire/TE stats (ZERO DPU MMIO!) */
 	WUJI_CMD_BOOT_LOG      = 21, /* log: dump sticky 16 KiB early-boot wuji: driver log */
-	WUJI_CMD_SET_EDGE      = 22  /* edge <0..100>: live-tune bottom FromEdgeTip px (0=off for Dock test!) */
+	WUJI_CMD_SET_EDGE      = 22, /* edge <0..100>: live-tune bottom FromEdgeTip px (0=off for Dock test!) */
+	WUJI_CMD_WIFI          = 23  /* wifi / 'wifi 1' / 'wifi 0': WCN7860 Stage 1 status/probe/quiesce */
 };
 
 struct wuji_usb_cmd_result {

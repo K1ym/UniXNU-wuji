@@ -589,12 +589,12 @@ board_objs = [
     ks_late, gop_late,
 ]
 
-for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io'):
+for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wifi_pcie'):
     dst = OUT / f'{stem}.o'
     compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
     board_objs.append(dst)
 
-for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes', 'wuji_dpu_direct_proto'):
+for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes', 'wuji_dpu_direct_proto', 'wuji_wifi_proto'):
     dst = OUT / f'{stem}.o'
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)

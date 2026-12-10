@@ -49,6 +49,10 @@ extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *
 extern "C" int32_t wuji_hid_set_edge_bottom_px(int32_t px);
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" uint32_t wuji_hid_get_last_edge_px(void);
+extern "C" void wuji_wifi_init(void);
+extern "C" int wuji_wifi_stage1_probe(void);
+extern "C" void wuji_wifi_stage1_quiesce(const char *reason);
+extern "C" size_t wuji_wifi_format_status(char *buf, size_t len);
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -836,8 +840,16 @@ usb_handle_console_cmd(char ch)
 		usb_ring_puts(line);
 		break;
 	}
+	case WUJI_CMD_WIFI: {
+		if (cmd.arg0 == 1) (void)wuji_wifi_stage1_probe();
+		else if (cmd.arg0 == 0) wuji_wifi_stage1_quiesce("cmd");
+		char wbuf[256];
+		size_t n = wuji_wifi_format_status(wbuf, sizeof(wbuf));
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, wbuf, n);
+		break;
+	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS! (usb>=1: same console on usbmux port wuji-diag-port)\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0|1]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");
@@ -1385,6 +1397,7 @@ extern "C" {
 void
 wuji_usb_cdc_schedule_probe(void)
 {
+	wuji_wifi_init();
 	unsigned native_usb = 0U;
 	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) {
 		/* AppleUSBXDCI owns the DWC3: serve the same console through usbmux instead (wuji-diag-port). */

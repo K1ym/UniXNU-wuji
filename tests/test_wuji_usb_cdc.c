@@ -277,6 +277,18 @@ test_hw_probe_cmds(void)
 
 	for (const char *s = "edge 200"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
 	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_INVALID);
+
+	for (const char *s = "wifi"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == -1);
+
+	for (const char *s = "wifi 1"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 1);
+
+	for (const char *s = "wifi 0"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 0);
+
+	for (const char *s = "wifi 2"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_INVALID);
 }
 
 int

@@ -706,6 +706,29 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_INVALID;
 			return true;
 		}
+		/* wifi / 'wifi 0' / 'wifi 1': WCN7860 Stage 1 status, quiesce, or PCIe0 bring-up */
+		if (n == 4U && (buf[0] == 'w' || buf[0] == 'W') && (buf[1] == 'i' || buf[1] == 'I') &&
+		    (buf[2] == 'f' || buf[2] == 'F') && (buf[3] == 'i' || buf[3] == 'I')) {
+			out->kind = WUJI_CMD_WIFI;
+			out->arg0 = -1;
+			return true;
+		}
+		if (n >= 6U && (buf[0] == 'w' || buf[0] == 'W') && (buf[1] == 'i' || buf[1] == 'I') &&
+		    (buf[2] == 'f' || buf[2] == 'F') && (buf[3] == 'i' || buf[3] == 'I') &&
+		    (buf[4] == ' ' || buf[4] == '\t')) {
+			const char *s = buf + 4;
+			int32_t act = -1;
+			if (parse_next_int(&s, &act)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && (act == 0 || act == 1)) {
+					out->kind = WUJI_CMD_WIFI;
+					out->arg0 = act;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
 		out->kind = WUJI_CMD_INVALID;
 		return true;
 	}
