@@ -38,24 +38,27 @@ size_t wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]) {
 	if (level_12bit > WUJI_BL_DBV_MAX) {
 		level_12bit = WUJI_BL_DBV_MAX;
 	}
-	/* Qualcomm DSI v2.10 CMD_DMA 4-byte packet header (LE):
+	/* Qualcomm DSI v2.10 CMD_DMA 4-byte packet header (LE), verified from stock msm_drm.ko
+	 * dsi_message_tx (0x195528..0x1955e4):
 	 *   byte 0: WC_lo (3 bytes payload: 0x51, DBV_hi, DBV_lo)
 	 *   byte 1: WC_hi (0)
 	 *   byte 2: DT (0x39 = MIPI_DSI_DCS_LONG_WRITE) | (VC=0 << 6)
-	 *   byte 3: Flags (0x80 = DSI_CMD_LAST)
+	 *   byte 3: Flags (0x80 = DSI_CMD_LAST | 0x40 = DSI_CMD_LONG_PACKET -> 0xC0!)
+	 *           Missing bit 6 (0x40) makes CMD_DMA treat the entry as a 4-byte short packet
+	 *           and drop the 0x51 DBV_hi DBV_lo payload.
 	 * Payload (qcom,mdss-dsi-bl-inverted-dbv: big-endian 12-bit DBV):
 	 *   byte 4: 0x51 (MIPI_DCS_SET_DISPLAY_BRIGHTNESS)
 	 *   byte 5: (level >> 8) & 0x0F
 	 *   byte 6: level & 0xFF
-	 *   byte 7: 0x00 (4-byte DMA padding) */
+	 *   byte 7: 0xFF (stock 4-byte DMA padding) */
 	out_pkt[0] = 0x03U;
 	out_pkt[1] = 0x00U;
 	out_pkt[2] = 0x39U;
-	out_pkt[3] = 0x80U;
+	out_pkt[3] = 0xC0U;
 	out_pkt[4] = 0x51U;
 	out_pkt[5] = (uint8_t)((level_12bit >> 8) & 0x0FU);
 	out_pkt[6] = (uint8_t)(level_12bit & 0xFFU);
-	out_pkt[7] = 0x00U;
+	out_pkt[7] = 0xFFU;
 	return 8U;
 }
 
@@ -181,8 +184,9 @@ uint32_t wuji_vadc_code_to_mv(uint16_t raw_code, uint32_t prescale_num, uint32_t
 
 uint32_t wuji_adc5_gen4_code_to_vph_mv(uint16_t raw_code) {
 	/* Stock SM8850 qcom-spmi-adc5-gen3.ko (PMK8850 vadc@9000, ch 0x18e pmh0101_vph_pwr):
-	 * 15-bit positive scale over 1875 mV Vref with 1:3 prescaler => 5625 mV / 32768 per LSB. */
-	return (uint32_t)(((uint64_t)raw_code * 5625ULL + 16384ULL) / 32768ULL);
+	 * adc5_gen4_data_pmic.full_scale_code_volt = 0x70E4 (28900) over 1875 mV Vref,
+	 * adc5_gen4_chans_pmic[0x8e] prescale = 1:3 => 5625 mV / 28900 per LSB. */
+	return (uint32_t)(((uint64_t)raw_code * 5625ULL + 14450ULL) / 28900ULL);
 }
 
 uint8_t wuji_vbat_mv_to_percent(uint32_t mv) {

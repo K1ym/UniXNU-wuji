@@ -216,7 +216,7 @@ wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
 	for (uint32_t d = 0U; d < num_domains; d++) {
 		uint32_t cnt = domains[d].opp_count;
 		g->max_idx[d] = (cnt > 0U) ? (cnt - 1U) : 0U;
-		g->min_idx[d] = (cnt >= 4U) ? (cnt / 3U) : 0U;
+		g->min_idx[d] = (cnt >= 4U) ? ((cnt * 55U) / 100U) : 0U;
 		g->cur_idx[d] = domains[d].cur_idx;
 		if (g->cur_idx[d] > g->max_idx[d]) g->cur_idx[d] = g->max_idx[d];
 	}
@@ -238,12 +238,12 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 
 	if (touch_events != g->last_touch_ev) {
 		g->last_touch_ev = touch_events;
-		g->touch_hold_until_ms = now_ms + 350ULL;
+		g->touch_hold_until_ms = now_ms + 2500ULL;
 		g->boost_count++;
 	}
 	if (gpu_submits != g->last_gpu_hint) {
 		g->last_gpu_hint = gpu_submits;
-		g->gpu_hold_until_ms = now_ms + 160ULL;
+		g->gpu_hold_until_ms = now_ms + 1000ULL;
 	}
 
 	bool touch_active = (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
@@ -265,10 +265,10 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 			if (touch_active) {
 				want = top;
 			} else if (gpu_active) {
-				uint32_t hi = (top * 4U + 4U) / 5U;
+				uint32_t hi = (top * 9U + 9U) / 10U;
 				want = (cur > hi) ? cur : hi;
 			} else {
-				if (now_ms >= g->last_step_down_ms + 100ULL && cur > flr) {
+				if (now_ms >= g->last_step_down_ms + 200ULL && cur > flr) {
 					want = cur - 1U;
 				}
 			}
@@ -286,7 +286,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 		desired_idx_out[d] = want;
 	}
 
-	if (!touch_active && !gpu_active && now_ms >= g->last_step_down_ms + 100ULL) {
+	if (!touch_active && !gpu_active && now_ms >= g->last_step_down_ms + 200ULL) {
 		g->last_step_down_ms = now_ms;
 	}
 }

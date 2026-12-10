@@ -445,6 +445,10 @@ wuji_perf_format_diag(char *buf, size_t cap)
 	if (__atomic_load_n(&gDpuProbed, __ATOMIC_ACQUIRE) == 0U) {
 		wuji_probe_mdss_dpu_readonly();
 	}
+	uint32_t live_mhz = wuji_measure_cpu_mhz();
+	if (live_mhz > 0U) {
+		__atomic_store_n(&gCpuMhzSample, live_mhz, __ATOMIC_RELEASE);
+	}
 	uint32_t cnt = __atomic_load_n(&gHandoffCount, __ATOMIC_RELAXED);
 	uint32_t avg = cnt ? (uint32_t)(__atomic_load_n(&gHandoffSumUs, __ATOMIC_RELAXED) / cnt) : 0U;
 	int r = snprintf(buf, cap,

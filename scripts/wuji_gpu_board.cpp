@@ -387,9 +387,10 @@ extern "C" size_t wuji_gpu_format_status(char *out, size_t max_len)
         uint32_t pm = 0, um = 0, imp = 0;
         NativeAdrenoMemory::usage(&pm, &um, &imp);
         r = snprintf(out + n, max_len - n,
-            "  MEM pool=%uM used=%uM imp=%u coh=%u maxlvl=%u irq=%u\r\n",
+            "  MEM pool=%uM used=%uM imp=%u coh=%u maxlvl=%u irq=%u qmp=%u acd=%u\r\n",
             (unsigned)pm, (unsigned)um, (unsigned)imp,
-            (unsigned)gBoard.knobs.coherent, (unsigned)gBoard.knobs.maxlevel, (unsigned)gBoard.knobs.irq);
+            (unsigned)gBoard.knobs.coherent, (unsigned)gBoard.knobs.maxlevel, (unsigned)gBoard.knobs.irq,
+            (unsigned)st.qmp, (unsigned)gBoard.knobs.acd);
         if (r > 0) n += (size_t)r < (max_len - n) ? (size_t)r : (max_len - n - 1u);
     }
     if (n + 80u < max_len) {

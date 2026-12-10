@@ -863,24 +863,21 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			int32_t cx_q = (int32_t)((sum_c * 256LL) / sum_w);
 			int32_t ry_q = (int32_t)((sum_r * 256LL) / sum_w);
 
-			if (c == 0U && cx_q < 192) {
-				cx_q = (cx_q > 96) ? (cx_q - 96) : 0;
-			} else if (c == (uint8_t)(t->cols - 1U) && cx_q > (int32_t)max_c_q - 192) {
-				cx_q = (cx_q + 96 < (int32_t)max_c_q) ? (cx_q + 96) : (int32_t)max_c_q;
+			if (c == 0U && cx_q < 96) {
+				cx_q = (cx_q > 32) ? (cx_q - 32) : 0;
+			} else if (c == (uint8_t)(t->cols - 1U) && cx_q > (int32_t)max_c_q - 96) {
+				cx_q = (cx_q + 32 < (int32_t)max_c_q) ? (cx_q + 32) : (int32_t)max_c_q;
 			}
-			if (r == 0U && ry_q < 192) {
-				ry_q = (ry_q > 96) ? (ry_q - 96) : 0;
-			} else if (r == (uint8_t)(t->rows - 1U) && ry_q > (int32_t)max_r_q - 192) {
-				ry_q = (ry_q + 96 < (int32_t)max_r_q) ? (ry_q + 96) : (int32_t)max_r_q;
+			if (r == 0U && ry_q < 96) {
+				ry_q = (ry_q > 32) ? (ry_q - 32) : 0;
+			} else if (r == (uint8_t)(t->rows - 1U) && ry_q > (int32_t)max_r_q - 96) {
+				ry_q = (ry_q + 32 < (int32_t)max_r_q) ? (ry_q + 32) : (int32_t)max_r_q;
 			}
 
 			uint16_t dx = 0, dy = 0;
 			wuji_touch_map_coords((uint32_t)cx_q, (uint32_t)ry_q,
 			                      max_c_q, max_r_q,
 			                      false, false, false, &dx, &dy);
-			if (r == (uint8_t)(t->rows - 1U) && dy >= 2480U) {
-				dy = WUJI_DISP_HEIGHT;
-			}
 
 			struct thp_cand item;
 			item.r_q       = (uint16_t)ry_q;

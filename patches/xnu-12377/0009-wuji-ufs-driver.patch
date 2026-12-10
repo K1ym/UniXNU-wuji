@@ -185,13 +185,13 @@ index 0000000..5a5ba88
 + */
 +static LCK_MTX_DECLARE(wuji_ufs_bounce_lock, &wuji_ufs_lock_grp);
 +
-+/* No delay() in this kernel build; the controller polls quickly enough with a
-+ * short architectural-nop spin. */
++/* Lightweight yield spin while polling UFS doorbell (avoids flushing the
++ * Oryon instruction pipeline 16x per poll with heavy isb barriers). */
 +static void
 +ufs_spin(unsigned rounds)
 +{
 +	while (rounds--) {
-+		__asm__ volatile ("isb" ::: "memory");
++		__asm__ volatile ("yield" ::: "memory");
 +	}
 +}
 +

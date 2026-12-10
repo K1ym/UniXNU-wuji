@@ -116,17 +116,19 @@ run_case(uint32_t ver, bool idx_mode)
 	assert(want[0] == 15U && want[1] == 15U && gov.boost_count == 1U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 1300ULL, 1U, 0U, 500, 1U, want);
+	/* Still held at peak during 2500 ms touch boost window (covers app launch) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 3000ULL, 1U, 0U, 500, 1U, want);
 	assert(want[0] == 15U && want[1] == 15U);
 
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 1500ULL, 1U, 0U, 500, 1U, want);
+	/* Gentle step-down after touch hold expires */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 3800ULL, 1U, 0U, 500, 1U, want);
 	assert(want[0] == 14U && want[1] == 14U);
 
-	gov.cur_idx[0] = 6U; gov.cur_idx[1] = 6U;
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2000ULL, 1U, 42U, 550, 1U, want);
-	assert(want[0] >= 12U && want[1] >= 12U);
+	gov.cur_idx[0] = 8U; gov.cur_idx[1] = 8U;
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 5000ULL, 1U, 42U, 550, 1U, want);
+	assert(want[0] >= 14U && want[1] >= 14U);
 
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2100ULL, 2U, 42U, 950, 5U, want);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 5100ULL, 2U, 42U, 950, 5U, want);
 	assert(want[0] <= 9U && want[1] <= 9U);
 
 	assert(wuji_scmi_perf_set(&tr, 0U, doms[0].opp_perf[15], &st) == 0);

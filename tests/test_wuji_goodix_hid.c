@@ -772,6 +772,15 @@ main(void)
 		for (int k = 0; k < 20; k++) assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0);
 		assert(t6.baseline[5U * 28U + 5U] > base_before);
 		assert(t6.baseline[43U * 28U + 0U] == 9900); /* noisy cell >95 NOT baked into baseline */
+
+		/* 17b. fix8: Dock icon tap on row 41..42 must NOT hard-snap to 2560 or enter 32px FromEdgeTip zone (>=2528)! */
+		for (size_t i = 0; i < 44U * 28U; i++) g6[i] = 9900;
+		g6[41U * 28U + 14U] = 9900 - 280;
+		g6[42U * 28U + 14U] = 9900 - 200;
+		g6[41U * 28U + 13U] = 9900 - 120;
+		g6[41U * 28U + 15U] = 9900 - 120;
+		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 1 && f6.count == 1U);
+		assert(f6.pts[0].y >= 2420U && f6.pts[0].y < 2528U);
 	}
 	printf("goodix gt9976n + buttons + apple hid tests: 100/100 PASS\n");
 	return 0;

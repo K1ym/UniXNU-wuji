@@ -47,9 +47,10 @@ enum : uint32_t {
 	kMaskTouch   = 0x00000002U,
 	kFromEdgeTip = 0x00000800U
 };
-/* Y700 Wuji 1600x2560 (~343 PPI): ~4.2 mm bezel edge zone (56 px X, 64 px Y) in 0..65536 IOFixed */
-static constexpr int32_t kEdgeX = (56 * 65536) / (int32_t)WUJI_DISP_WIDTH;
-static constexpr int32_t kEdgeY = (64 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
+/* Y700 Wuji 1600x2560 (~343 PPI): ~2.4 mm bezel edge zone (32 px = 16 pt X/Y) in 0..65536 IOFixed.
+ * Stays cleanly outside the iPadOS Dock icon hitboxes (~y=2380..2510) while catching all 4-edge bezel swipes. */
+static constexpr int32_t kEdgeX = (32 * 65536) / (int32_t)WUJI_DISP_WIDTH;
+static constexpr int32_t kEdgeY = (32 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
 
 static bool gFromEdge[kContacts];
 static volatile uint32_t gHookCalls = 0U;
@@ -150,7 +151,7 @@ markFinger(void *child)
 	if (edged) {
 		callSlot<void, uint32_t, int32_t, IOOptionBits>(child, kSetInteger, kDivSetInteger, kMask, (int32_t)(mask | kFromEdgeTip), 0);
 	}
-	if (!touch && (mask & kMaskTouch)) {
+	if (!touch) {
 		gFromEdge[index] = false;
 	}
 	return edged;

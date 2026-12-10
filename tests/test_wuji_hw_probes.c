@@ -27,8 +27,8 @@ int main(void) {
 
 	uint8_t pkt[8];
 	assert(wuji_dsi_build_dcs_bl_cmd(0x0393U, pkt) == 8U);
-	assert(pkt[0] == 0x03U && pkt[1] == 0x00U && pkt[2] == 0x39U && pkt[3] == 0x80U);
-	assert(pkt[4] == 0x51U && pkt[5] == 0x03U && pkt[6] == 0x93U && pkt[7] == 0x00U);
+	assert(pkt[0] == 0x03U && pkt[1] == 0x00U && pkt[2] == 0x39U && pkt[3] == 0xC0U);
+	assert(pkt[4] == 0x51U && pkt[5] == 0x03U && pkt[6] == 0x93U && pkt[7] == 0xFFU);
 	assert(wuji_dsi_build_dcs_bl_cmd(0xFFFFU, pkt) == 8U);
 	assert(pkt[5] == 0x0FU && pkt[6] == 0xFFU);
 
@@ -89,13 +89,16 @@ int main(void) {
 	assert(mv >= 4198U && mv <= 4202U);
 	assert(wuji_vadc_code_to_mv(48933U, 0U, 3U) == 0U);
 
-	/* 7. fix6: Verified SM8850 TLMM 0x0F100000, DSI0 SW trigger 0x0090, ADC5 Gen4 VPH_PWR & Li-Ion OCV */
+	/* 7. fix6/fix8: Verified SM8850 TLMM 0x0F100000, DSI0 SW trigger 0x0090, ADC5 Gen4 0x70E4 VPH_PWR & Li-Ion OCV */
 	assert(WUJI_PA_TLMM_BASE == 0x0F100000ULL);
 	assert(WUJI_DSI_TRIG_DMA == 0x0090U);
-	uint32_t vph42 = wuji_adc5_gen4_code_to_vph_mv(24467U);
+	uint32_t vph42 = wuji_adc5_gen4_code_to_vph_mv(21579U);
 	assert(vph42 >= 4199U && vph42 <= 4201U);
-	uint32_t vph38 = wuji_adc5_gen4_code_to_vph_mv(22136U);
+	uint32_t vph38 = wuji_adc5_gen4_code_to_vph_mv(19524U);
 	assert(vph38 >= 3799U && vph38 <= 3801U);
+	uint32_t vph_live = wuji_adc5_gen4_code_to_vph_mv(0x4BA1U);
+	assert(vph_live >= 3767U && vph_live <= 3770U);
+	assert(wuji_vbat_mv_to_percent(vph_live) >= 28U && wuji_vbat_mv_to_percent(vph_live) <= 32U);
 	assert(wuji_vbat_mv_to_percent(0U) == 0U);
 	assert(wuji_vbat_mv_to_percent(3350U) == 1U);
 	assert(wuji_vbat_mv_to_percent(3860U) == 50U);

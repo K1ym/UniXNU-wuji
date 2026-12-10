@@ -104,9 +104,9 @@ extern "C" bool wuji_dsi0_set_backlight_dbv(uint16_t level_12bit, uint32_t *ctrl
 		ctrl = mmio_rd32(b, WUJI_DSI_CTRL);
 		st   = mmio_rd32(b, WUJI_DSI_STATUS);
 		if ((ctrl & 0x5U) == 0x5U) {
-			/* 1. Wait for CMD_MODE_MDP_BUSY (bit 2) and CMD_MODE_DMA_BUSY (bit 0) idle (<= 5 ms) */
+			/* 1. Wait for CMD_MODE_MDP_BUSY (bit 2) and CMD_MODE_DMA_BUSY (bit 0) idle (<= 12 ms, >1 120Hz frame) */
 			bool idle = false;
-			for (unsigned i = 0; i < 500U; i++) {
+			for (unsigned i = 0; i < 1200U; i++) {
 				st = mmio_rd32(b, WUJI_DSI_STATUS);
 				if ((st & 0x5U) == 0U) { idle = true; break; }
 				IODelay(10);
