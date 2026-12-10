@@ -54,7 +54,7 @@ enum : uint32_t {
  *               so Dock taps NEVER get swallowed by kIOHIDDigitizerEventFromEdgeTip! */
 static constexpr int32_t kEdgeX       = (24 * 65536) / (int32_t)WUJI_DISP_WIDTH;
 static constexpr int32_t kEdgeYTop    = (28 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
-static constexpr int32_t kEdgeYBottom = (10 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
+static volatile int32_t  gEdgeYBottomPx = 10; /* tunable live via COM4 edge <0..100>; 0 disables bottom edge */
 
 static bool gFromEdge[kContacts];
 static volatile uint32_t gHookCalls = 0U;
@@ -150,8 +150,9 @@ markFinger(void *child)
 	if ((mask & kMaskTouch) && touch) {
 		const int32_t x = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kX, 0);
 		const int32_t y = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kY, 0);
-		const bool is_edge = (x <= kEdgeX || x >= 65536 - kEdgeX ||
-		                      y <= kEdgeYTop || y >= 65536 - kEdgeYBottom);
+		const int32_t bpx = __atomic_load_n(&gEdgeYBottomPx, __ATOMIC_RELAXED);
+		const bool bot_edge = (bpx > 0) && (y >= 65536 - (bpx * 65536) / (int32_t)WUJI_DISP_HEIGHT);
+		const bool is_edge = (x <= kEdgeX || x >= 65536 - kEdgeX || y <= kEdgeYTop || bot_edge);
 		gFromEdge[index] = is_edge;
 		if (is_edge) {
 			uint32_t px = (uint32_t)(((int64_t)(x < 0 ? 0 : x) * (int64_t)WUJI_DISP_WIDTH) >> 16);
@@ -561,6 +562,15 @@ uint32_t
 wuji_hid_get_last_edge_px(void)
 {
 	return __atomic_load_n(&wuji_edge::gLastEdgePx, __ATOMIC_RELAXED);
+}
+
+int32_t
+wuji_hid_set_edge_bottom_px(int32_t px)
+{
+	if (px < 0) px = 0;
+	if (px > 100) px = 100;
+	__atomic_store_n(&wuji_edge::gEdgeYBottomPx, px, __ATOMIC_RELAXED);
+	return px;
 }
 
 void

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // WUJI board glue for NativeLegacyDisplay (GopFramebuffer CPU presenter) & NativeGOPPresenter.
+#include <stdarg.h>
+#include <libkern/libkern.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -402,6 +404,54 @@ wuji_measure_cpu_mhz_core(uint32_t *core_out)
 	return (uint32_t)((kIters * 1000ULL) / best_ns);
 }
 
+extern "C" volatile uint32_t native_legacy_formats[10];
+extern "C" volatile uint64_t native_legacy_early_retires;
+extern "C" volatile uint64_t native_legacy_early_failures;
+extern "C" volatile uint64_t native_legacy_swap_timeouts;
+
+/* --- r70: Sticky 16 KiB early-boot & wuji: driver log (NEVER overwritten by userspace spam!) --- */
+static char              gBootLogBuf[16384];
+static volatile uint32_t gBootLogLen  = 0U;
+static volatile uint32_t gBootLogLock = 0U;
+
+extern "C" __attribute__((format(printf, 1, 2))) void
+wuji_boot_log(const char *fmt, ...)
+{
+	if (!fmt) return;
+	char line[384];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n <= 0) return;
+	size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
+	while (__atomic_exchange_n(&gBootLogLock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+	uint32_t pos = gBootLogLen;
+	if (pos < sizeof(gBootLogBuf) - 1U) {
+		size_t avail = (sizeof(gBootLogBuf) - 1U) - (size_t)pos;
+		size_t copy = (len < avail) ? len : avail;
+		if (copy > 0U) {
+			memcpy(gBootLogBuf + pos, line, copy);
+			gBootLogLen = pos + (uint32_t)copy;
+			gBootLogBuf[gBootLogLen] = '\0';
+		}
+	}
+	__atomic_store_n(&gBootLogLock, 0U, __ATOMIC_RELEASE);
+}
+
+extern "C" size_t
+wuji_boot_log_copy(char *dst, size_t cap)
+{
+	if (!dst || cap == 0U) return 0U;
+	uint32_t len = __atomic_load_n(&gBootLogLen, __ATOMIC_ACQUIRE);
+	if (len >= sizeof(gBootLogBuf)) len = sizeof(gBootLogBuf) - 1U;
+	size_t n = ((size_t)len < cap) ? (size_t)len : cap;
+	if (n > 0U) memcpy(dst, gBootLogBuf, n);
+	return n;
+}
+
 static void
 wuji_probe_mdss_dpu_readonly(void)
 {
@@ -421,25 +471,21 @@ wuji_probe_mdss_dpu_readonly(void)
 	int w = snprintf(gDpuSnap, sizeof(gDpuSnap), "mdss=0x%x mdp=0x%x", mdss_ver, mdp_ver);
 	if (w > 0) pos = (size_t)w;
 	if (mdss_ver != 0U && mdss_ver != 0xFFFFFFFFU) {
-		/* DPU 13.0 (SM8850 msm_drm.ko sde_hw_sspp_setup_sourceaddress_v1 / rects_v1 / format_v1):
-		 * SSPP REC0 subblock is at +0x1000: +0x08=SRC_FORMAT, +0x14=SRC_SIZE, +0x4C=SRC0_ADDR. */
+		/* Safe always-on SSPP top-wrapper (+0x14) and CTL0/1 reads ONLY (never read clock-gated +0x104C!). */
 		static const uint32_t sspp_off[10] = {
 			0x2c000U, 0x35000U, 0x3e000U, 0x47000U,
 			0x98000U, 0xa1000U, 0xaa000U, 0xb3000U, 0xbc000U, 0xc5000U
 		};
-		for (unsigned i = 0; i < 10U && pos + 44U < sizeof(gDpuSnap); i++) {
+		for (unsigned i = 0; i < 10U && pos + 36U < sizeof(gDpuSnap); i++) {
 			uint32_t o    = 0x1000U + sspp_off[i];
-			uint32_t src0 = base[(o + 0x104CU) / 4U];
-			uint32_t sz   = base[(o + 0x1014U) / 4U];
-			uint32_t fmt  = base[(o + 0x1008U) / 4U];
-			if (src0 == 0U && sz == 0U) {
-				sz = base[(o + 0x14U) / 4U];
-			}
-			if ((src0 != 0U && src0 != 0xFFFFFFFFU) || (sz != 0U && sz != 0xFFFFFFFFU)) {
+			uint32_t src0 = base[(o + 0x14U) / 4U];
+			if (src0 != 0U && src0 != 0xFFFFFFFFU) {
+				uint32_t str = base[(o + 0x24U) / 4U];
+				uint32_t fmt = base[(o + 0x30U) / 4U];
 				const char *nm = (i < 4U) ? "V" : "D";
 				unsigned idx = (i < 4U) ? i : (i - 4U);
 				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
-				    " %s%u=0x%x/%x/f%x", nm, idx, src0, sz, fmt);
+				    " %s%u=0x%x/s%x/f%x", nm, idx, src0, str & 0xFFFFU, fmt);
 				if (w > 0) pos += (size_t)w;
 			}
 		}
@@ -457,6 +503,50 @@ wuji_probe_mdss_dpu_readonly(void)
 	}
 	mm->release();
 	md->release();
+}
+
+extern "C" size_t
+wuji_disp_format_diag(char *buf, size_t cap)
+{
+	if (!buf || cap < 64U) return 0U;
+	uint32_t cnt = __atomic_load_n(&gHandoffCount, __ATOMIC_RELAXED);
+	uint32_t avg = cnt ? (uint32_t)(__atomic_load_n(&gHandoffSumUs, __ATOMIC_RELAXED) / cnt) : 0U;
+	uint32_t hz = 0U, pus = 0U, lck = 0U;
+	wuji_te_get_diag(&hz, &pus, &lck);
+	int r = snprintf(buf, cap,
+	    "\r\n[wuji-disp] VSYNC hz=%u start=%llu arm=%llu sent=%llu late=%llu attr=%llu\r\n"
+	    "  TE hz=%u period=%uus locks=%u phase=%uus imm=%u def=%u\r\n"
+	    "  PERF fps=%u/%u handoff=%u/%u/%uus(n=%u) fmt=0x%x/s%u\r\n"
+	    "  FORMATS direct=%u gpu_8b=%u gpu_half=%u cpu_8b=%u cpu_half=%u | early=%llu/%llu tout=%llu fb=%u copy=%llu\r\n",
+	    wuji_vsync_hz,
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[4], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[0], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[1], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[3], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[5], __ATOMIC_RELAXED),
+	    (unsigned)hz, (unsigned)pus, (unsigned)lck,
+	    (unsigned)__atomic_load_n(&gTePhaseUs, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gTeImmCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gTeDefCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gFpsLive, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gFpsPeak, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gHandoffLastUs, __ATOMIC_RELAXED),
+	    (unsigned)avg,
+	    (unsigned)__atomic_load_n(&gHandoffMaxUs, __ATOMIC_RELAXED),
+	    (unsigned)cnt,
+	    (unsigned)__atomic_load_n(&gLastOfferFmt, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastOfferStr, __ATOMIC_RELAXED),
+	    (unsigned)native_legacy_formats[5],
+	    (unsigned)native_legacy_formats[6],
+	    (unsigned)native_legacy_formats[7],
+	    (unsigned)native_legacy_formats[8],
+	    (unsigned)native_legacy_formats[9],
+	    (unsigned long long)native_legacy_early_retires,
+	    (unsigned long long)native_legacy_early_failures,
+	    (unsigned long long)native_legacy_swap_timeouts,
+	    (unsigned)native_legacy_gpu_fallbacks,
+	    (unsigned long long)native_legacy_copy_n);
+	return (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
 }
 
 extern "C" size_t

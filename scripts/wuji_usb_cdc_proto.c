@@ -657,6 +657,55 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_HW_PROBE;
 			return true;
 		}
+		/* f or f <0|1|2>: pure CPU/SCMI diagnostics & live governor mode */
+		if (n == 1U && (buf[0] == 'f' || buf[0] == 'F')) {
+			out->kind = WUJI_CMD_CPUFREQ;
+			out->arg0 = -1;
+			return true;
+		}
+		if ((buf[0] == 'f' || buf[0] == 'F') && (buf[1] == ' ' || buf[1] == '\t')) {
+			const char *s = buf + 1;
+			int32_t md = -1;
+			if (parse_next_int(&s, &md)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && md >= 0 && md <= 2) {
+					out->kind = WUJI_CMD_CPUFREQ;
+					out->arg0 = md;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* disp: pure software display/format/TE diagnostics (no DPU MMIO) */
+		if (n == 4U && (buf[0] == 'd' || buf[0] == 'D') && (buf[1] == 'i' || buf[1] == 'I') &&
+		    (buf[2] == 's' || buf[2] == 'S') && (buf[3] == 'p' || buf[3] == 'P')) {
+			out->kind = WUJI_CMD_DISP_DIAG;
+			return true;
+		}
+		/* log: dump sticky 16 KiB early-boot wuji: driver log */
+		if (n == 3U && (buf[0] == 'l' || buf[0] == 'L') && (buf[1] == 'o' || buf[1] == 'O') &&
+		    (buf[2] == 'g' || buf[2] == 'G')) {
+			out->kind = WUJI_CMD_BOOT_LOG;
+			return true;
+		}
+		/* edge <0..100>: live-tune bottom FromEdgeTip pixel height (0 disables bottom edge intercept) */
+		if (n >= 6U && (buf[0] == 'e' || buf[0] == 'E') && (buf[1] == 'd' || buf[1] == 'D') &&
+		    (buf[2] == 'g' || buf[2] == 'G') && (buf[3] == 'e' || buf[3] == 'E') &&
+		    (buf[4] == ' ' || buf[4] == '\t')) {
+			const char *s = buf + 4;
+			int32_t px = -1;
+			if (parse_next_int(&s, &px)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && px >= 0 && px <= 100) {
+					out->kind = WUJI_CMD_SET_EDGE;
+					out->arg0 = px;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
 		out->kind = WUJI_CMD_INVALID;
 		return true;
 	}

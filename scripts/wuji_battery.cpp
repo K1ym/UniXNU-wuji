@@ -163,8 +163,9 @@ class WujiBattery : public IOPMPowerSource {
 	IOWorkLoop *loop = nullptr;
 	IOTimerEventSource *pollTimer = nullptr;
 	bool published = false;
-	uint32_t mvHist[4] = {};
+	uint32_t mvHist[8] = {};
 	uint32_t mvCount = 0;
+	int32_t  lastPubPct = -1;
 
 	void setNumProp(const char *key, uint64_t val) {
 		const OSSymbol *sym = OSSymbol::withCString(key);
@@ -184,13 +185,20 @@ class WujiBattery : public IOPMPowerSource {
 		__atomic_fetch_add(&gReadOk, 1U, __ATOMIC_RELAXED);
 		__atomic_store_n(&gLastRawCode, (uint32_t)code, __ATOMIC_RELAXED);
 
-		mvHist[mvCount & 3U] = mv;
+		mvHist[mvCount & 7U] = mv;
 		mvCount++;
-		uint32_t n = (mvCount < 4U) ? mvCount : 4U;
+		uint32_t n = (mvCount < 8U) ? mvCount : 8U;
 		uint32_t sum = 0U;
 		for (uint32_t i = 0; i < n; i++) sum += mvHist[i];
 		uint32_t avgMv = sum / n;
-		uint8_t pct = wuji_vbat_mv_to_percent(avgMv);
+		uint8_t rawPct = wuji_vbat_mv_to_percent(avgMv);
+		uint8_t pct = rawPct;
+		if (lastPubPct >= 0) {
+			int32_t diff = (int32_t)rawPct - lastPubPct;
+			if (diff > 2)  pct = (uint8_t)(lastPubPct + 2);
+			if (diff < -2) pct = (uint8_t)(lastPubPct - 2);
+		}
+		lastPubPct = (int32_t)pct;
 
 		__atomic_store_n(&gLastMv, avgMv, __ATOMIC_RELEASE);
 		__atomic_store_n(&gLastPct, (uint32_t)pct, __ATOMIC_RELEASE);

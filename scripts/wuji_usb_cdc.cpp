@@ -36,6 +36,13 @@ extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit);
 extern "C" void wuji_te_set_phase_us(uint32_t phase_us);
 extern "C" void wuji_te_present_stats(uint32_t *imm_out, uint32_t *def_out, uint32_t *phase_out);
 extern "C" void wuji_te_get_diag(uint32_t *hz_out, uint32_t *period_us_out, uint32_t *relocks_out);
+extern "C" size_t wuji_cpufreq_format_diag(char *buf, size_t cap);
+extern "C" void wuji_cpufreq_set_mode(uint32_t mode);
+extern "C" size_t wuji_disp_format_diag(char *buf, size_t cap);
+extern "C" size_t wuji_boot_log_copy(char *dst, size_t cap);
+extern "C" int32_t wuji_hid_set_edge_bottom_px(int32_t px);
+extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
+extern "C" uint32_t wuji_hid_get_last_edge_px(void);
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -777,8 +784,42 @@ usb_handle_console_cmd(char ch)
 		usb_ring_puts(line);
 		break;
 	}
+	case WUJI_CMD_CPUFREQ: {
+		if (cmd.arg0 >= 0 && cmd.arg0 <= 2) {
+			wuji_cpufreq_set_mode((uint32_t)cmd.arg0);
+		}
+		static char fbuf[1024];
+		size_t n = wuji_cpufreq_format_diag(fbuf, sizeof(fbuf));
+		usb_ring_puts("\r\n[wuji-cpufreq]\r\n");
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, fbuf, n);
+		break;
+	}
+	case WUJI_CMD_DISP_DIAG: {
+		static char dbuf[1024];
+		size_t n = wuji_disp_format_diag(dbuf, sizeof(dbuf));
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, dbuf, n);
+		break;
+	}
+	case WUJI_CMD_BOOT_LOG: {
+		static char bbuf[8192];
+		size_t n = wuji_boot_log_copy(bbuf, sizeof(bbuf));
+		usb_ring_puts("\r\n=== WUJI STICKY BOOT LOG ===\r\n");
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, bbuf, n);
+		else usb_ring_puts("(empty)\r\n");
+		break;
+	}
+	case WUJI_CMD_SET_EDGE: {
+		int32_t eff = wuji_hid_set_edge_bottom_px(cmd.arg0);
+		uint32_t ec = 0U, em = 0U;
+		wuji_hid_get_edge_stats(&ec, &em);
+		uint32_t le = wuji_hid_get_last_edge_px();
+		snprintf(line, sizeof(line), "\r\n[wuji-edge] bottom_px=%d etip=%u/%u last_edge=(%u,%u)\r\n",
+		    (int)eff, (unsigned)em, (unsigned)ec, (unsigned)(le >> 16), (unsigned)(le & 0xFFFFU));
+		usb_ring_puts(line);
+		break;
+	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb t=touch/spi m=matrix+top5 c=recal r=usb-regs 'e <p> <r>'=thresh 'a <sw> <ix> <iy>'=axes 'BOOTFB!'=fastboot\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");

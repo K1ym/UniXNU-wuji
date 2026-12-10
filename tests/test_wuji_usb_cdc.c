@@ -255,6 +255,28 @@ test_hw_probe_cmds(void)
 	for (const char *s = "probe"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
 	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr));
 	assert(cr.kind == WUJI_CMD_HW_PROBE);
+
+	/* fix10 engineering diagnostic commands: f, f <0..2>, disp, log, edge <0..100> */
+	assert(!wuji_usb_cmd_parser_feed(&cp, 'f', &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\r', &cr) && cr.kind == WUJI_CMD_CPUFREQ && cr.arg0 == -1);
+
+	for (const char *s = "f 1"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_CPUFREQ && cr.arg0 == 1);
+
+	for (const char *s = "disp"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_DISP_DIAG);
+
+	for (const char *s = "log"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_BOOT_LOG);
+
+	for (const char *s = "edge 0"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_SET_EDGE && cr.arg0 == 0);
+
+	for (const char *s = "edge 10"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_SET_EDGE && cr.arg0 == 10);
+
+	for (const char *s = "edge 200"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_INVALID);
 }
 
 int

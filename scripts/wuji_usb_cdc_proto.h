@@ -191,7 +191,11 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_SET_TE_PHASE = 15, /* p <phase_us>: tune hardware TE present phase */
 	WUJI_CMD_BOOTOS       = 16, /* strict "BOOTOS!" + CR/LF: clear PMK8850 0x7148 reason=0 & reboot to Android */
 	WUJI_CMD_SET_BACKLIGHT = 17, /* bl <0..4095>: RM693A0 AMOLED DSI0 DCS 0x51 brightness probe */
-	WUJI_CMD_HW_PROBE      = 18  /* probe: read-only SM8850 full-subsystem probe (SOCCP/DPU/SMMU/BT/WiFi/Audio) */
+	WUJI_CMD_HW_PROBE      = 18, /* probe: read-only SM8850 full-subsystem probe (SOCCP/DPU/SMMU/BT/WiFi/Audio) */
+	WUJI_CMD_CPUFREQ       = 19, /* f or f <0|1|2>: pure CPU/SCMI diag + live silicon MHz (ZERO DPU touch!) */
+	WUJI_CMD_DISP_DIAG     = 20, /* disp: pure software display/format/retire/TE stats (ZERO DPU MMIO!) */
+	WUJI_CMD_BOOT_LOG      = 21, /* log: dump sticky 16 KiB early-boot wuji: driver log */
+	WUJI_CMD_SET_EDGE      = 22  /* edge <0..100>: live-tune bottom FromEdgeTip px (0=off for Dock test!) */
 };
 
 struct wuji_usb_cmd_result {
