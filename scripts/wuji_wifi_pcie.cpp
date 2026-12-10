@@ -736,11 +736,13 @@ int bringUpLocked() {
 		IODelay(50);
 	}
 	if (!clksOn) {
-		wlog("wuji: wifi: PCIe0 clks halted cfg=%x aux=%x paux=%x rchng=%x\r\n",
+		wlog("wuji: wifi: PCIe0 clks halted cfg=%x aux=%x paux=%x rchng=%x slv=%x mstr=%x\r\n",
 		     rd32(gWifi.gccPcie.va, kPcie0CfgHalt - kGccPcieWinBase),
 		     rd32(gWifi.gccPcie.va, kPcie0AuxHalt - kGccPcieWinBase),
 		     rd32(gWifi.gccPcie.va, kPcie0PhyAuxHalt - kGccPcieWinBase),
-		     rd32(gWifi.gccPcie.va, kPcie0PhyRchngHalt - kGccPcieWinBase));
+		     rd32(gWifi.gccPcie.va, kPcie0PhyRchngHalt - kGccPcieWinBase),
+		     rd32(gWifi.gccPcie.va, kPcie0SlvHalt - kGccPcieWinBase),
+		     rd32(gWifi.gccPcie.va, kPcie0MstrHalt - kGccPcieWinBase));
 		quiesceLocked("clk-halted");
 		return -5;
 	}
