@@ -870,9 +870,9 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			}
 			if (r == 0U && ry_q < 96) {
 				ry_q = (ry_q > 32) ? (ry_q - 32) : 0;
-			} else if (r == (uint8_t)(t->rows - 1U) && ry_q > (int32_t)max_r_q - 96) {
-				ry_q = (ry_q + 32 < (int32_t)max_r_q) ? (ry_q + 32) : (int32_t)max_r_q;
 			}
+			/* Bottom row kept 100% linear (no outward warp) so iPadOS Dock icon taps are never pushed
+			 * into the bottom bezel FromEdgeTip zone; bezel swipes still naturally reach y=2550..2560. */
 
 			uint16_t dx = 0, dy = 0;
 			wuji_touch_map_coords((uint32_t)cx_q, (uint32_t)ry_q,

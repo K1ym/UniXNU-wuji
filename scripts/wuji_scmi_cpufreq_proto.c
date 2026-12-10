@@ -46,6 +46,14 @@ find_nearest_opp_idx(const struct wuji_scmi_domain *d, uint32_t perf_or_idx)
 	return best;
 }
 
+uint32_t
+wuji_scmi_domain_set_arg(const struct wuji_scmi_domain *d, uint32_t idx)
+{
+	if (!d || d->opp_count == 0U) return 0U;
+	if (idx >= d->opp_count) idx = d->opp_count - 1U;
+	return d->use_lidx ? d->opp_lidx[idx] : d->opp_perf[idx];
+}
+
 int
 wuji_scmi_perf_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
                    uint32_t *perf_out, int32_t *scmi_status_out)
@@ -78,6 +86,76 @@ wuji_scmi_perf_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
 	int32_t st = (int32_t)rx[0];
 	if (scmi_status_out) *scmi_status_out = st;
 	return (st == 0) ? 0 : -3;
+}
+
+int
+wuji_scmi_perf_limits_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                          uint32_t *range_max_out, uint32_t *range_min_out,
+                          int32_t *scmi_status_out)
+{
+	if (!tr || !tr->xfer) return -1;
+	uint32_t tx[1] = { domain_id };
+	uint32_t rx[4] = { 0, 0, 0, 0 };
+	uint32_t rx_n = 0U;
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LIMITS_GET, WUJI_SCMI_PROTO_PERF, 0x12U);
+	int rc = tr->xfer(tr->ctx, hdr, tx, 1U, rx, 4U, &rx_n);
+	if (rc != 0 || rx_n < 3U) return -2;
+	int32_t st = (int32_t)rx[0];
+	if (scmi_status_out) *scmi_status_out = st;
+	if (st != 0) return -3;
+	if (range_max_out) *range_max_out = rx[1];
+	if (range_min_out) *range_min_out = rx[2];
+	return 0;
+}
+
+int
+wuji_scmi_perf_limits_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                          uint32_t range_max, uint32_t range_min,
+                          int32_t *scmi_status_out)
+{
+	if (!tr || !tr->xfer) return -1;
+	uint32_t tx[3] = { domain_id, range_max, range_min };
+	uint32_t rx[4] = { 0, 0, 0, 0 };
+	uint32_t rx_n = 0U;
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LIMITS_SET, WUJI_SCMI_PROTO_PERF, 0x13U);
+	int rc = tr->xfer(tr->ctx, hdr, tx, 3U, rx, 4U, &rx_n);
+	if (rc != 0 || rx_n < 1U) return -2;
+	int32_t st = (int32_t)rx[0];
+	if (scmi_status_out) *scmi_status_out = st;
+	return (st == 0) ? 0 : -3;
+}
+
+int
+wuji_scmi_perf_describe_fc(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                           uint32_t message_id, struct wuji_scmi_fastchannel *fc_out,
+                           int32_t *scmi_status_out)
+{
+	if (!tr || !tr->xfer || !fc_out) return -1;
+	for (size_t z = 0; z < sizeof(*fc_out); z++) ((uint8_t *)fc_out)[z] = 0U;
+	uint32_t tx[2] = { domain_id, message_id };
+	uint32_t rx[16];
+	for (size_t i = 0; i < 16U; i++) rx[i] = 0U;
+	uint32_t rx_n = 0U;
+	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_DESCRIBE_FC, WUJI_SCMI_PROTO_PERF, 0x14U);
+	int rc = tr->xfer(tr->ctx, hdr, tx, 2U, rx, 16U, &rx_n);
+	if (rc != 0 || rx_n < 6U) return -2;
+	int32_t st = (int32_t)rx[0];
+	if (scmi_status_out) *scmi_status_out = st;
+	if (st != 0) return -3;
+
+	fc_out->attributes = rx[1];
+	fc_out->has_db     = (rx[1] & 1U) ? 1U : 0U;
+	fc_out->db_width   = (uint8_t)((rx[1] >> 1) & 3U);
+	fc_out->rate_limit = rx[2];
+	fc_out->chan_addr  = ((uint64_t)rx[4] << 32) | (uint64_t)rx[3];
+	fc_out->chan_size  = rx[5];
+	if (fc_out->has_db && rx_n >= 12U) {
+		fc_out->db_addr          = ((uint64_t)rx[7]  << 32) | (uint64_t)rx[6];
+		fc_out->db_set_mask      = ((uint64_t)rx[9]  << 32) | (uint64_t)rx[8];
+		fc_out->db_preserve_mask = ((uint64_t)rx[11] << 32) | (uint64_t)rx[10];
+	}
+	fc_out->valid = (fc_out->chan_addr != 0ULL && fc_out->chan_size >= 4U) ? 1U : 0U;
+	return fc_out->valid ? 0 : -4;
 }
 
 int
@@ -157,15 +235,17 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 				uint32_t perf_val = rx[2U + k * stride + 0U];
 				uint32_t set_arg  = perf_val;
 				uint32_t mhz      = wuji_scmi_perf_to_mhz(dom, perf_val);
+				uint32_t l_idx    = level_idx + k;
 				if (stride == 5U) {
 					uint32_t ind_f = rx[2U + k * stride + 3U];
-					uint32_t l_idx = rx[2U + k * stride + 4U];
+					l_idx          = rx[2U + k * stride + 4U];
 					if (ind_f > 0U) mhz = indicative_to_mhz(ind_f);
 					if (dom->level_indexing) set_arg = l_idx;
 				}
 				if (dom->opp_count > 0U && dom->opp_perf[dom->opp_count - 1U] == set_arg &&
 				    dom->opp_mhz[dom->opp_count - 1U] == mhz) continue;
 				dom->opp_perf[dom->opp_count] = set_arg;
+				dom->opp_lidx[dom->opp_count] = l_idx;
 				dom->opp_mhz[dom->opp_count]  = mhz;
 				dom->opp_count++;
 			}
@@ -179,6 +259,7 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 				if (dom->opp_mhz[b] < dom->opp_mhz[a] ||
 				    (dom->opp_mhz[b] == dom->opp_mhz[a] && dom->opp_perf[b] < dom->opp_perf[a])) {
 					uint32_t tp = dom->opp_perf[a]; dom->opp_perf[a] = dom->opp_perf[b]; dom->opp_perf[b] = tp;
+					uint32_t tl = dom->opp_lidx[a]; dom->opp_lidx[a] = dom->opp_lidx[b]; dom->opp_lidx[b] = tl;
 					uint32_t tm = dom->opp_mhz[a];  dom->opp_mhz[a]  = dom->opp_mhz[b];  dom->opp_mhz[b]  = tm;
 				}
 			}
@@ -188,6 +269,7 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 		uint32_t cur_p = 0U;
 		if (wuji_scmi_perf_get(tr, d, &cur_p, last_scmi_status_out) == 0) {
 			dom->cur_perf = cur_p;
+			dom->hw_get_raw = cur_p;
 			if (dom->opp_count > 0U) {
 				dom->cur_idx = find_nearest_opp_idx(dom, cur_p);
 				dom->cur_mhz = dom->opp_mhz[dom->cur_idx];
@@ -198,6 +280,20 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 			dom->boot_mhz = dom->cur_mhz;
 			dom->target_idx = dom->cur_idx;
 		}
+
+		/* 6. PERF_LIMITS_GET (0x06): inspect boot min/max clamp (non-fatal if unsupported) */
+		uint32_t lmax = 0U, lmin = 0U;
+		int32_t opt_st = 0;
+		if (wuji_scmi_perf_limits_get(tr, d, &lmax, &lmin, &opt_st) == 0) {
+			dom->lim_init_max = lmax;
+			dom->lim_init_min = lmin;
+			dom->lim_max      = lmax;
+			dom->lim_min      = lmin;
+		}
+
+		/* 7. PERF_DESCRIBE_FASTCHANNEL (0x0B): mandatory on SM8850 PDP (ClockDxe.efi 0x4c88, 0x50a0) */
+		(void)wuji_scmi_perf_describe_fc(tr, d, WUJI_SCMI_MSG_LEVEL_SET, &dom->fc_set, &opt_st);
+		(void)wuji_scmi_perf_describe_fc(tr, d, WUJI_SCMI_MSG_LEVEL_GET, &dom->fc_get, &opt_st);
 	}
 
 	if (num_domains_out) *num_domains_out = ndom;

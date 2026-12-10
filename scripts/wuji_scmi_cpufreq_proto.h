@@ -24,14 +24,17 @@ extern "C" {
 #define WUJI_PDP_SCMI_TX_OFF      0x00000100U   /* scmi-shmem@100 (phandle 0xa7, size 0x80) */
 #define WUJI_PDP_SCMI_SHMEM_SIZE  0x00000080U
 
-/* --- Standard ARM SCMI v2/v3 Protocol 0x13 (Performance Domain Management) --- */
+/* --- Standard ARM SCMI v2/v3/v4 Protocol 0x13 (Performance Domain Management) --- */
 #define WUJI_SCMI_PROTO_PERF          0x13U
 #define WUJI_SCMI_MSG_VERSION         0x00U
 #define WUJI_SCMI_MSG_PROTO_ATTRS     0x01U
 #define WUJI_SCMI_MSG_DOMAIN_ATTRS    0x03U
 #define WUJI_SCMI_MSG_DESCRIBE_LEVELS 0x04U
+#define WUJI_SCMI_MSG_LIMITS_SET      0x05U
+#define WUJI_SCMI_MSG_LIMITS_GET      0x06U
 #define WUJI_SCMI_MSG_LEVEL_SET       0x07U
 #define WUJI_SCMI_MSG_LEVEL_GET       0x08U
+#define WUJI_SCMI_MSG_DESCRIBE_FC     0x0BU
 
 #define WUJI_SCMI_SHMEM_STAT_FREE     0x00000001U
 #define WUJI_SCMI_SHMEM_STAT_ERROR    0x00000002U
@@ -49,20 +52,44 @@ struct wuji_scmi_shmem {
 	uint32_t msg_payload[26]; /* +0x1C..+0x7B (96 bytes inside 0x80 shmem) */
 };
 
+/* ARM SCMI DEN0056D/E PERF_DESCRIBE_FASTCHANNEL (0x0B) 44-byte descriptor (verified in SM8850 ClockDxe.efi). */
+struct wuji_scmi_fastchannel {
+	uint8_t  valid;
+	uint8_t  has_db;
+	uint8_t  db_width;        /* 0=32-bit, 1=64-bit */
+	uint8_t  pad;
+	uint32_t attributes;
+	uint32_t rate_limit;
+	uint64_t chan_addr;
+	uint32_t chan_size;
+	uint64_t db_addr;
+	uint64_t db_set_mask;
+	uint64_t db_preserve_mask;
+};
+
 struct wuji_scmi_domain {
 	uint32_t domain_id;
 	uint32_t domain_attrs;
 	uint32_t level_indexing;
+	uint32_t use_lidx;        /* 0=write opp_perf[i], 1=write opp_lidx[i] (ClockDxe index fallback) */
 	uint32_t sustained_freq_khz;
 	uint32_t sustained_perf;
 	uint32_t opp_count;
 	uint32_t opp_perf[WUJI_SCMI_MAX_OPPS];
+	uint32_t opp_lidx[WUJI_SCMI_MAX_OPPS];
 	uint32_t opp_mhz[WUJI_SCMI_MAX_OPPS];
 	uint32_t cur_perf;
 	uint32_t cur_mhz;
 	uint32_t cur_idx;
 	uint32_t target_idx;
 	uint32_t boot_mhz;
+	uint32_t lim_init_min;
+	uint32_t lim_init_max;
+	uint32_t lim_min;
+	uint32_t lim_max;
+	uint32_t hw_get_raw;
+	struct wuji_scmi_fastchannel fc_set;
+	struct wuji_scmi_fastchannel fc_get;
 	char     name[16];
 };
 
@@ -99,6 +126,7 @@ wuji_scmi_make_header(uint8_t msg_id, uint8_t proto_id, uint16_t token)
 }
 
 uint32_t wuji_scmi_perf_to_mhz(const struct wuji_scmi_domain *d, uint32_t perf);
+uint32_t wuji_scmi_domain_set_arg(const struct wuji_scmi_domain *d, uint32_t idx);
 int      wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
                               uint32_t *proto_ver_out,
                               uint32_t *num_domains_out,
@@ -108,6 +136,15 @@ int      wuji_scmi_perf_get(const struct wuji_scmi_transport *tr, uint32_t domai
                             uint32_t *perf_out, int32_t *scmi_status_out);
 int      wuji_scmi_perf_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
                             uint32_t perf_level, int32_t *scmi_status_out);
+int      wuji_scmi_perf_limits_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                                   uint32_t *range_max_out, uint32_t *range_min_out,
+                                   int32_t *scmi_status_out);
+int      wuji_scmi_perf_limits_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                                   uint32_t range_max, uint32_t range_min,
+                                   int32_t *scmi_status_out);
+int      wuji_scmi_perf_describe_fc(const struct wuji_scmi_transport *tr, uint32_t domain_id,
+                                    uint32_t message_id, struct wuji_scmi_fastchannel *fc_out,
+                                    int32_t *scmi_status_out);
 
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],

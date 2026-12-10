@@ -26,6 +26,7 @@ extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t repo
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
+extern "C" uint32_t wuji_hid_get_last_edge_px(void);
 extern "C" void wuji_hid_get_edge_install(uint32_t *outcome, uint32_t *copied, uint32_t *bad_slot);
 extern "C" void wuji_hid_dispatch_edge_hook(void *, void *, uint32_t);
 extern "C" void wuji_hid_input_try_edge_install(IOService *svc);
@@ -2020,14 +2021,20 @@ wuji_input_format_matrix_diag(char *buf, size_t cap)
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";
+	uint32_t _ec = 0U, _em = 0U, _est = 0U, _ecop = 0U, _ebad = 0U;
+	wuji_hid_get_edge_stats(&_ec, &_em);
+	wuji_hid_get_edge_install(&_est, &_ecop, &_ebad);
+	uint32_t _le = wuji_hid_get_last_edge_px();
 	int n = snprintf(buf, cap,
-	    "\r\nwuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u axes=%u/%u/%u\r\n",
+	    "\r\nwuji: tch-cal: bus=%s flen=%u sub=%u type=0x%x mlen=%u base=%d min=%d max=%d idle_maxd=%d last=(%u,%u) le=(%u,%u) etip=%u/%u(st=%u,%u,%u) ok=%u dup=%u torn=%u fail=%u hseq=0x%x tseq=0x%x us=%u pkd=%d ent=%d/%d edge=%u cm=%d rebal=%u palm=%u axes=%u/%u/%u\r\n",
 	    cal_bus,
 	    (unsigned)gIn.lastMeta.frame_len, (unsigned)gIn.lastMeta.sub_cnt,
 	    (unsigned)gIn.lastMeta.pkg_type, (unsigned)gIn.lastMeta.mutual_len,
 	    (int)gIn.thp.last_base_avg, (int)gIn.thp.last_min, (int)gIn.thp.last_max,
 	    (int)gIn.thp.last_idle_maxd,
 	    (unsigned)gIn.thp.last_touch_x, (unsigned)gIn.thp.last_touch_y,
+	    (unsigned)(_le >> 16), (unsigned)(_le & 0xFFFFU),
+	    _em, _ec, _est, _ecop, _ebad,
 	    (unsigned)__atomic_load_n(&gIn.thpOkFrames, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gIn.thpDupDrops, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gIn.thpTornDrops, __ATOMIC_RELAXED),

@@ -15,9 +15,17 @@ extern "C" {
 extern volatile uint32_t pagani_input_touch_events;
 int32_t  adreno830_thermal_state(uint32_t *flags);
 uint32_t adreno830_cpu_hint(void);
+uint32_t wuji_measure_cpu_mhz_core(uint32_t *core_out);
 }
 
 namespace {
+
+struct WujiFcMap {
+	IOMemoryDescriptor *desc;
+	IOMemoryMap        *map;
+	volatile uint32_t  *va32;
+	volatile uint64_t  *va64;
+};
 
 struct WujiCpuFreqState {
 	IOMemoryDescriptor *txDesc;
@@ -28,6 +36,12 @@ struct WujiCpuFreqState {
 	volatile struct wuji_scmi_shmem *shm;
 	thread_call_t       govCall;
 
+	WujiFcMap           fcSetVal[WUJI_SCMI_MAX_DOMAINS];
+	WujiFcMap           fcSetDb[WUJI_SCMI_MAX_DOMAINS];
+	WujiFcMap           fcGetVal[WUJI_SCMI_MAX_DOMAINS];
+	uint32_t            fcWrites[WUJI_SCMI_MAX_DOMAINS];
+	int32_t             limSetRc[WUJI_SCMI_MAX_DOMAINS];
+
 	volatile uint32_t   started;
 	volatile uint32_t   ready;
 	int32_t             probeRc;
@@ -35,11 +49,89 @@ struct WujiCpuFreqState {
 	uint32_t            protoVer;
 	uint32_t            numDomains;
 	uint32_t            initShmStat;
+	uint32_t            initMeasMhz;
+	uint32_t            initMeasCore;
+	uint32_t            boostMeasMhz;
+	uint32_t            boostMeasCore;
 	struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS];
 	struct wuji_cpufreq_gov gov;
 };
 
 static WujiCpuFreqState gCf = {};
+
+static bool
+map_fc_reg(uint64_t pa, WujiFcMap *out)
+{
+	if (!out || pa == 0ULL || pa > 0x000000FFFFFFFFFFULL) return false;
+	uint64_t page = pa & ~0xFFFULL;
+	uint64_t off  = pa & 0xFFFULL;
+	if (off > 0xFF8ULL) return false;
+	IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(
+	    (IOPhysicalAddress)page, 0x1000ULL, kIODirectionInOut);
+	if (!d) return false;
+	IOMemoryMap *m = d->map(kIOMapInhibitCache);
+	if (!m) {
+		d->release();
+		return false;
+	}
+	uintptr_t va = m->getVirtualAddress() + (uintptr_t)off;
+	out->desc = d;
+	out->map  = m;
+	out->va32 = reinterpret_cast<volatile uint32_t *>(va);
+	out->va64 = ((va & 7U) == 0U) ? reinterpret_cast<volatile uint64_t *>(va) : nullptr;
+	return true;
+}
+
+static int
+apply_domain_perf(uint32_t d, uint32_t arg, const struct wuji_scmi_transport *tr, int32_t *st_out)
+{
+	if (d >= WUJI_SCMI_MAX_DOMAINS) return -1;
+	const struct wuji_scmi_fastchannel *fc = &gCf.domains[d].fc_set;
+	/* Match shipping SM8850 ClockDxe.efi (0x509c..0x50b0): write perf level to FastChannel MMIO + ring doorbell! */
+	if (fc->valid && gCf.fcSetVal[d].va32 != nullptr) {
+		*gCf.fcSetVal[d].va32 = arg;
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (fc->has_db && gCf.fcSetDb[d].va32 != nullptr) {
+			if (fc->db_width == 1U && gCf.fcSetDb[d].va64 != nullptr) {
+				uint64_t dbv = fc->db_set_mask;
+				if (fc->db_preserve_mask != 0ULL) {
+					dbv |= (*gCf.fcSetDb[d].va64 & fc->db_preserve_mask);
+				}
+				*gCf.fcSetDb[d].va64 = dbv;
+			} else {
+				uint32_t dbv  = (uint32_t)fc->db_set_mask;
+				uint32_t pres = (uint32_t)fc->db_preserve_mask;
+				if (pres != 0U) {
+					dbv |= (*gCf.fcSetDb[d].va32 & pres);
+				}
+				*gCf.fcSetDb[d].va32 = dbv;
+			}
+			__asm__ volatile("dsb sy" ::: "memory");
+		}
+		gCf.fcWrites[d]++;
+		if (st_out) *st_out = 0;
+		return 0;
+	}
+	return wuji_scmi_perf_set(tr, d, arg, st_out);
+}
+
+static uint32_t
+read_domain_hw_perf(uint32_t d, const struct wuji_scmi_transport *tr)
+{
+	if (d >= WUJI_SCMI_MAX_DOMAINS) return 0U;
+	if (gCf.domains[d].fc_get.valid && gCf.fcGetVal[d].va32 != nullptr) {
+		uint32_t v = *gCf.fcGetVal[d].va32;
+		gCf.domains[d].hw_get_raw = v;
+		return v;
+	}
+	uint32_t p = 0U;
+	int32_t st = 0;
+	if (tr && wuji_scmi_perf_get(tr, d, &p, &st) == 0) {
+		gCf.domains[d].hw_get_raw = p;
+		return p;
+	}
+	return gCf.domains[d].hw_get_raw;
+}
 
 static int
 sm8850_pdp_scmi_xfer(void *ctx, uint32_t header,
@@ -139,18 +231,104 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		}
 
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
-		/* Initial boot boost so SpringBoard & backboardd launch fast */
+		gCf.initMeasMhz = wuji_measure_cpu_mhz_core(&gCf.initMeasCore);
+
+		/* Map FastChannel MMIO + doorbells (verified from shipping SM8850 ClockDxe.efi 0x4c88/0x50a0)
+		 * and lift any UEFI/PDP boot range_max limits via PERF_LIMITS_SET (0x05). */
+		for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+			struct wuji_scmi_domain *dom = &gCf.domains[d];
+			if (dom->fc_set.valid) {
+				(void)map_fc_reg(dom->fc_set.chan_addr, &gCf.fcSetVal[d]);
+				if (dom->fc_set.has_db && dom->fc_set.db_addr != 0ULL) {
+					(void)map_fc_reg(dom->fc_set.db_addr, &gCf.fcSetDb[d]);
+				}
+			}
+			if (dom->fc_get.valid) {
+				(void)map_fc_reg(dom->fc_get.chan_addr, &gCf.fcGetVal[d]);
+			}
+			if (mode != 0U && dom->opp_count > 0U) {
+				uint32_t top = dom->opp_count - 1U;
+				int32_t lst = 0;
+				gCf.limSetRc[d] = wuji_scmi_perf_limits_set(
+				    &tr, d, dom->opp_perf[top], dom->opp_perf[0], &lst);
+				uint32_t lmax = 0U, lmin = 0U;
+				if (wuji_scmi_perf_limits_get(&tr, d, &lmax, &lmin, &lst) == 0) {
+					dom->lim_max = lmax;
+					dom->lim_min = lmin;
+				}
+			}
+		}
+
+		/* Initial boot boost so SpringBoard & backboardd launch at full Oryon clocks */
 		gCf.gov.touch_hold_until_ms = now_ms() + 8000ULL;
+		if (mode != 0U) {
+			for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+				struct wuji_scmi_domain *dom = &gCf.domains[d];
+				if (dom->opp_count == 0U) continue;
+				uint32_t top = dom->opp_count - 1U;
+				int32_t st = 0;
+				if (apply_domain_perf(d, wuji_scmi_domain_set_arg(dom, top), &tr, &st) == 0) {
+					gCf.gov.cur_idx[d] = top;
+					dom->cur_idx  = top;
+					dom->cur_perf = wuji_scmi_domain_set_arg(dom, top);
+					dom->cur_mhz  = dom->opp_mhz[top];
+					gCf.gov.set_ok++;
+				}
+			}
+			IODelay(3000);
+			gCf.boostMeasMhz = wuji_measure_cpu_mhz_core(&gCf.boostMeasCore);
+
+			/* Self-healing ClockDxe level-index fallback: if physical Oryon silicon clock did NOT
+			 * move after writing opp_perf[top] and opp_lidx[top] differs, try opp_lidx[top]! */
+			if (gCf.initMeasMhz > 0U && gCf.boostMeasMhz <= gCf.initMeasMhz + 300U) {
+				bool any_diff = false;
+				for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+					struct wuji_scmi_domain *dom = &gCf.domains[d];
+					if (dom->opp_count > 0U && dom->opp_perf[dom->opp_count - 1U] != dom->opp_lidx[dom->opp_count - 1U]) {
+						any_diff = true;
+					}
+				}
+				if (any_diff) {
+					for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+						struct wuji_scmi_domain *dom = &gCf.domains[d];
+						if (dom->opp_count == 0U) continue;
+						uint32_t top = dom->opp_count - 1U;
+						int32_t st = 0;
+						(void)wuji_scmi_perf_limits_set(&tr, d, dom->opp_lidx[top], dom->opp_lidx[0], &st);
+						(void)apply_domain_perf(d, dom->opp_lidx[top], &tr, &st);
+						(void)wuji_scmi_perf_set(&tr, d, dom->opp_lidx[top], &st);
+					}
+					IODelay(3000);
+					uint32_t c2 = 0U;
+					uint32_t m2 = wuji_measure_cpu_mhz_core(&c2);
+					if (m2 > gCf.boostMeasMhz + 300U) {
+						gCf.boostMeasMhz  = m2;
+						gCf.boostMeasCore = c2;
+						for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+							gCf.domains[d].use_lidx = 1U;
+						}
+					}
+				}
+			}
+			for (uint32_t d = 0U; d < gCf.numDomains; d++) {
+				(void)read_domain_hw_perf(d, &tr);
+			}
+		}
+
 		__atomic_store_n(&gCf.ready, 1U, __ATOMIC_RELEASE);
-		kprintf("wuji: cpufreq: SCMI v0x%x domains=%u d0=%u/%uMHz(%u) d1=%u/%uMHz(%u) mode=%u\n",
+		kprintf("wuji: cpufreq: SCMI v0x%x dom=%u meas=%u(c%u)->%u(c%u)MHz d0=%u/%uMHz(fc=0x%llx/db=0x%llx li=%u/%u) d1=%u/%uMHz(fc=0x%llx/db=0x%llx) mode=%u\n",
 		        gCf.protoVer, gCf.numDomains,
+		        gCf.initMeasMhz, gCf.initMeasCore, gCf.boostMeasMhz, gCf.boostMeasCore,
 		        gCf.domains[0].boot_mhz,
 		        gCf.domains[0].opp_count ? gCf.domains[0].opp_mhz[gCf.domains[0].opp_count - 1U] : 0U,
-		        gCf.domains[0].opp_count,
+		        (unsigned long long)gCf.domains[0].fc_set.chan_addr,
+		        (unsigned long long)gCf.domains[0].fc_set.db_addr,
+		        gCf.domains[0].level_indexing, gCf.domains[0].use_lidx,
 		        (gCf.numDomains > 1U) ? gCf.domains[1].boot_mhz : 0U,
 		        (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 		            ? gCf.domains[1].opp_mhz[gCf.domains[1].opp_count - 1U] : 0U,
-		        (gCf.numDomains > 1U) ? gCf.domains[1].opp_count : 0U,
+		        (unsigned long long)((gCf.numDomains > 1U) ? gCf.domains[1].fc_set.chan_addr : 0ULL),
+		        (unsigned long long)((gCf.numDomains > 1U) ? gCf.domains[1].fc_set.db_addr : 0ULL),
 		        mode);
 	}
 
@@ -171,12 +349,13 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		if (wi >= gCf.domains[d].opp_count) wi = gCf.domains[d].opp_count - 1U;
 		if (wi != gCf.gov.cur_idx[d] || gCf.gov.set_ok < gCf.numDomains) {
 			int32_t st = 0;
-			int rc = wuji_scmi_perf_set(&tr, d, gCf.domains[d].opp_perf[wi], &st);
+			uint32_t arg = wuji_scmi_domain_set_arg(&gCf.domains[d], wi);
+			int rc = apply_domain_perf(d, arg, &tr, &st);
 			gCf.lastScmiSt = st;
 			if (rc == 0) {
 				gCf.gov.cur_idx[d] = wi;
 				gCf.domains[d].cur_idx = wi;
-				gCf.domains[d].cur_perf = gCf.domains[d].opp_perf[wi];
+				gCf.domains[d].cur_perf = arg;
 				gCf.domains[d].cur_mhz  = gCf.domains[d].opp_mhz[wi];
 				gCf.gov.set_ok++;
 			} else {
@@ -221,14 +400,35 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	uint32_t d0_max = gCf.domains[0].opp_count ? gCf.domains[0].opp_mhz[gCf.domains[0].opp_count - 1U] : 0U;
 	uint32_t d1_max = (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 	                  ? gCf.domains[1].opp_mhz[gCf.domains[1].opp_count - 1U] : 0U;
+	uint32_t get0 = (gCf.domains[0].fc_get.valid && gCf.fcGetVal[0].va32) ? *gCf.fcGetVal[0].va32 : gCf.domains[0].hw_get_raw;
+	uint32_t get1 = (gCf.numDomains > 1U && gCf.domains[1].fc_get.valid && gCf.fcGetVal[1].va32)
+	                ? *gCf.fcGetVal[1].va32 : ((gCf.numDomains > 1U) ? gCf.domains[1].hw_get_raw : 0U);
+	uint32_t p0_top = gCf.domains[0].opp_count ? gCf.domains[0].opp_perf[gCf.domains[0].opp_count - 1U] : 0U;
+	uint32_t p1_top = (gCf.numDomains > 1U && gCf.domains[1].opp_count)
+	                  ? gCf.domains[1].opp_perf[gCf.domains[1].opp_count - 1U] : 0U;
 	int r = snprintf(buf, cap,
-	    "  CPUF scmi=ok(v%x) mode=%u d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) set=%u/%u boost=%u\r\n",
+	    "  CPUF scmi=ok(v%x) mode=%u d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) set=%u/%u boost=%u\r\n"
+	    "  CPUF-HW meas=%u(c%u)->%u(c%u)MHz d0[at=%x li=%u/%u p=%u..%u fc=%llx/db=%llx(m=%llx) lim=%u..%u(%d) get=%u fcw=%u] d1[p=%u..%u fc=%llx/db=%llx lim=%u..%u(%d) get=%u fcw=%u]\r\n",
 	    gCf.protoVer, gCf.gov.mode,
 	    gCf.domains[0].cur_mhz, d0_max, gCf.domains[0].boot_mhz, gCf.domains[0].cur_idx, gCf.domains[0].opp_count,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].cur_mhz : 0U, d1_max,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].boot_mhz : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].cur_idx : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].opp_count : 0U,
-	    gCf.gov.set_ok, gCf.gov.set_err, gCf.gov.boost_count);
+	    gCf.gov.set_ok, gCf.gov.set_err, gCf.gov.boost_count,
+	    gCf.initMeasMhz, gCf.initMeasCore, gCf.boostMeasMhz, gCf.boostMeasCore,
+	    gCf.domains[0].domain_attrs, gCf.domains[0].level_indexing, gCf.domains[0].use_lidx,
+	    gCf.domains[0].opp_perf[0], p0_top,
+	    (unsigned long long)gCf.domains[0].fc_set.chan_addr,
+	    (unsigned long long)gCf.domains[0].fc_set.db_addr,
+	    (unsigned long long)gCf.domains[0].fc_set.db_set_mask,
+	    gCf.domains[0].lim_init_max, gCf.domains[0].lim_max, gCf.limSetRc[0], get0, gCf.fcWrites[0],
+	    (gCf.numDomains > 1U) ? gCf.domains[1].opp_perf[0] : 0U, p1_top,
+	    (unsigned long long)((gCf.numDomains > 1U) ? gCf.domains[1].fc_set.chan_addr : 0ULL),
+	    (unsigned long long)((gCf.numDomains > 1U) ? gCf.domains[1].fc_set.db_addr : 0ULL),
+	    (gCf.numDomains > 1U) ? gCf.domains[1].lim_init_max : 0U,
+	    (gCf.numDomains > 1U) ? gCf.domains[1].lim_max : 0U,
+	    (gCf.numDomains > 1U) ? gCf.limSetRc[1] : 0, get1,
+	    (gCf.numDomains > 1U) ? gCf.fcWrites[1] : 0U);
 	return (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
 }

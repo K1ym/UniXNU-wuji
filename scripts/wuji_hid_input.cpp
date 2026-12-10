@@ -47,14 +47,19 @@ enum : uint32_t {
 	kMaskTouch   = 0x00000002U,
 	kFromEdgeTip = 0x00000800U
 };
-/* Y700 Wuji 1600x2560 (~343 PPI): ~2.4 mm bezel edge zone (32 px = 16 pt X/Y) in 0..65536 IOFixed.
- * Stays cleanly outside the iPadOS Dock icon hitboxes (~y=2380..2510) while catching all 4-edge bezel swipes. */
-static constexpr int32_t kEdgeX = (32 * 65536) / (int32_t)WUJI_DISP_WIDTH;
-static constexpr int32_t kEdgeY = (32 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
+/* Y700 Wuji 1600x2560 (~343 PPI, scale=2 -> 800x1280 pt):
+ * - Left/Right: 24 px (12 pt) for edge back/app-switch swipes
+ * - Top:        28 px (14 pt) for Control Center & Notification Center pull-down
+ * - Bottom:     10 px (5 pt, y >= 2550) strictly below iPadOS Dock icons (y ~ 2380..2540)
+ *               so Dock taps NEVER get swallowed by kIOHIDDigitizerEventFromEdgeTip! */
+static constexpr int32_t kEdgeX       = (24 * 65536) / (int32_t)WUJI_DISP_WIDTH;
+static constexpr int32_t kEdgeYTop    = (28 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
+static constexpr int32_t kEdgeYBottom = (10 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
 
 static bool gFromEdge[kContacts];
 static volatile uint32_t gHookCalls = 0U;
 static volatile uint32_t gEdgeMarked = 0U;
+static volatile uint32_t gLastEdgePx = 0U; /* packed (x << 16) | y */
 static volatile uint32_t gInstallState = 0U;   /* 0=not run, 1=wrong class, 2=slot mismatch, 3=installed */
 static volatile uint32_t gInstallCopied = 0U;
 static volatile uint32_t gInstallBadSlot = kSlots;
@@ -145,7 +150,14 @@ markFinger(void *child)
 	if ((mask & kMaskTouch) && touch) {
 		const int32_t x = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kX, 0);
 		const int32_t y = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kY, 0);
-		gFromEdge[index] = (x <= kEdgeX || x >= 65536 - kEdgeX || y <= kEdgeY || y >= 65536 - kEdgeY);
+		const bool is_edge = (x <= kEdgeX || x >= 65536 - kEdgeX ||
+		                      y <= kEdgeYTop || y >= 65536 - kEdgeYBottom);
+		gFromEdge[index] = is_edge;
+		if (is_edge) {
+			uint32_t px = (uint32_t)(((int64_t)(x < 0 ? 0 : x) * (int64_t)WUJI_DISP_WIDTH) >> 16);
+			uint32_t py = (uint32_t)(((int64_t)(y < 0 ? 0 : y) * (int64_t)WUJI_DISP_HEIGHT) >> 16);
+			__atomic_store_n(&gLastEdgePx, ((px & 0xFFFFU) << 16) | (py & 0xFFFFU), __ATOMIC_RELAXED);
+		}
 	}
 	const bool edged = gFromEdge[index];
 	if (edged) {
@@ -543,6 +555,12 @@ wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked)
 {
 	if (calls)  *calls  = __atomic_load_n(&wuji_edge::gHookCalls, __ATOMIC_RELAXED);
 	if (marked) *marked = __atomic_load_n(&wuji_edge::gEdgeMarked, __ATOMIC_RELAXED);
+}
+
+uint32_t
+wuji_hid_get_last_edge_px(void)
+{
+	return __atomic_load_n(&wuji_edge::gLastEdgePx, __ATOMIC_RELAXED);
 }
 
 void

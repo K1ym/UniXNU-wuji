@@ -8,9 +8,13 @@
 struct fake_pdp {
 	uint32_t proto_ver;
 	bool     level_indexing;
+	bool     has_fastchannel;
 	uint32_t dom_opps[2][16];
 	uint32_t cur_perf[2];
+	uint32_t lim_min[2];
+	uint32_t lim_max[2];
 	uint32_t set_calls;
+	uint32_t lim_set_calls;
 	bool     fail_next;
 };
 
@@ -68,6 +72,57 @@ fake_xfer(void *ctx, uint32_t header,
 		*rx_n = 2U + ret * stride;
 		return 0;
 	}
+	if (msg_id == WUJI_SCMI_MSG_LIMITS_GET) {
+		assert(tx_n == 1U && tx[0] < 2U);
+		rx[0] = 0U;
+		rx[1] = f->lim_max[tx[0]];
+		rx[2] = f->lim_min[tx[0]];
+		*rx_n = 3U;
+		return 0;
+	}
+	if (msg_id == WUJI_SCMI_MSG_LIMITS_SET) {
+		assert(tx_n == 3U && tx[0] < 2U);
+		f->lim_max[tx[0]] = tx[1];
+		f->lim_min[tx[0]] = tx[2];
+		f->lim_set_calls++;
+		rx[0] = 0U; *rx_n = 1U;
+		return 0;
+	}
+	if (msg_id == WUJI_SCMI_MSG_DESCRIBE_FC) {
+		assert(tx_n == 2U && tx[0] < 2U);
+		if (!f->has_fastchannel) {
+			rx[0] = (uint32_t)(-2); /* SCMI_NOT_SUPPORTED */
+			*rx_n = 1U;
+			return 0;
+		}
+		uint32_t d = tx[0], mid = tx[1];
+		rx[0] = 0U;
+		if (mid == WUJI_SCMI_MSG_LEVEL_SET) {
+			rx[1]  = 0x1U; /* has_db=1, 32-bit doorbell */
+			rx[2]  = 100U; /* rate_limit */
+			rx[3]  = 0x81F08200U + d * 0x10U; /* chan_addr_lo */
+			rx[4]  = 0U;                      /* chan_addr_hi */
+			rx[5]  = 4U;                      /* chan_size */
+			rx[6]  = 0x19980100U + d * 0x8U;  /* db_addr_lo */
+			rx[7]  = 0U;
+			rx[8]  = 0x1U;                    /* db_set_mask_lo */
+			rx[9]  = 0U;
+			rx[10] = 0U;                      /* db_preserve_mask_lo */
+			rx[11] = 0U;
+			*rx_n  = 12U;
+		} else if (mid == WUJI_SCMI_MSG_LEVEL_GET) {
+			rx[1] = 0x0U; /* read-only, no doorbell */
+			rx[2] = 0U;
+			rx[3] = 0x81F08240U + d * 0x10U;
+			rx[4] = 0U;
+			rx[5] = 4U;
+			*rx_n = 6U;
+		} else {
+			rx[0] = (uint32_t)(-2);
+			*rx_n = 1U;
+		}
+		return 0;
+	}
 	if (msg_id == WUJI_SCMI_MSG_LEVEL_GET) {
 		assert(tx_n == 1U && tx[0] < 2U);
 		rx[0] = 0U; rx[1] = f->cur_perf[tx[0]]; *rx_n = 2U;
@@ -84,18 +139,23 @@ fake_xfer(void *ctx, uint32_t header,
 }
 
 static void
-run_case(uint32_t ver, bool idx_mode)
+run_case(uint32_t ver, bool idx_mode, bool has_fc)
 {
 	struct fake_pdp f;
 	memset(&f, 0, sizeof(f));
 	f.proto_ver = ver;
 	f.level_indexing = idx_mode;
+	f.has_fastchannel = has_fc;
 	for (uint32_t i = 0U; i < 16U; i++) {
 		f.dom_opps[0][i] = 384U + i * 216U;  /* 384..3624 MHz */
 		f.dom_opps[1][i] = 1000U + i * 240U; /* 1000..4600 MHz */
 	}
 	f.cur_perf[0] = idx_mode ? 0U : 384U;
 	f.cur_perf[1] = idx_mode ? 2U : 1480U;
+	f.lim_min[0]  = idx_mode ? 0U : 384U;
+	f.lim_max[0]  = idx_mode ? 6U : 1680U; /* simulated UEFI boot clamp! */
+	f.lim_min[1]  = idx_mode ? 0U : 1000U;
+	f.lim_max[1]  = idx_mode ? 3U : 1720U;
 
 	struct wuji_scmi_transport tr = { &f, fake_xfer };
 	uint32_t out_ver = 0U, ndom = 0U;
@@ -107,6 +167,33 @@ run_case(uint32_t ver, bool idx_mode)
 	assert(doms[0].cur_idx == 0U && doms[0].cur_mhz == 384U);
 	assert(doms[1].cur_idx == 2U && doms[1].cur_mhz == 1480U);
 	assert(doms[0].opp_mhz[15] >= 3620U && doms[1].opp_mhz[15] >= 4590U);
+	assert(doms[0].opp_lidx[15] == 15U && doms[1].opp_lidx[15] == 15U);
+	assert(doms[0].lim_init_max == f.lim_max[0] && doms[1].lim_init_max == f.lim_max[1]);
+
+	/* Verify FastChannel descriptor parsing matches ClockDxe.efi 44-byte layout */
+	if (has_fc) {
+		assert(doms[0].fc_set.valid == 1U && doms[0].fc_set.has_db == 1U);
+		assert(doms[0].fc_set.chan_addr == 0x81F08200ULL);
+		assert(doms[0].fc_set.db_addr   == 0x19980100ULL);
+		assert(doms[0].fc_set.db_set_mask == 1ULL && doms[0].fc_set.db_preserve_mask == 0ULL);
+		assert(doms[1].fc_set.chan_addr == 0x81F08210ULL && doms[1].fc_set.db_addr == 0x19980108ULL);
+		assert(doms[0].fc_get.valid == 1U && doms[0].fc_get.has_db == 0U);
+		assert(doms[0].fc_get.chan_addr == 0x81F08240ULL);
+	} else {
+		assert(doms[0].fc_set.valid == 0U && doms[0].fc_get.valid == 0U);
+	}
+
+	/* Verify PERF_LIMITS_SET (0x05) lifts simulated boot clamp */
+	assert(wuji_scmi_perf_limits_set(&tr, 1U, doms[1].opp_perf[15], doms[1].opp_perf[0], &st) == 0);
+	uint32_t rmax = 0U, rmin = 0U;
+	assert(wuji_scmi_perf_limits_get(&tr, 1U, &rmax, &rmin, &st) == 0);
+	assert(rmax == doms[1].opp_perf[15] && rmin == doms[1].opp_perf[0]);
+
+	/* Verify wuji_scmi_domain_set_arg honors use_lidx fallback */
+	assert(wuji_scmi_domain_set_arg(&doms[1], 15U) == doms[1].opp_perf[15]);
+	doms[1].use_lidx = 1U;
+	assert(wuji_scmi_domain_set_arg(&doms[1], 15U) == 15U);
+	doms[1].use_lidx = 0U;
 
 	struct wuji_cpufreq_gov gov;
 	wuji_cpufreq_gov_init(&gov, 2U, doms, ndom);
@@ -140,9 +227,9 @@ run_case(uint32_t ver, bool idx_mode)
 int
 main(void)
 {
-	run_case(0x00030000U, false);
-	run_case(0x00040000U, false);
-	run_case(0x00040000U, true);
-	printf("wuji sm8850 pdp-scmi cpufreq (v3 + v4 + idx) + auto-governor tests: ALL PASS\n");
+	run_case(0x00030000U, false, false);
+	run_case(0x00040000U, false, true);
+	run_case(0x00040000U, true,  true);
+	printf("wuji sm8850 pdp-scmi cpufreq (v3 + v4 + FastChannel 0x0B + Limits 0x05/0x06) tests: ALL PASS\n");
 	return 0;
 }

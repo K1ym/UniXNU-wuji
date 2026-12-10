@@ -301,9 +301,12 @@ native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t b
 	}
 }
 
-/* --- r62: Zero-blocking 120 Hz Hardware TE-aligned GPU present pacing --- */
-static volatile uint32_t gTePhaseUs = 20000U;  /* r64: default 0-delay 120Hz; tune live via COM4 p <us> */
-static volatile uint32_t gTeWindowUs = 1800U;
+/* --- r62/r69: Zero-blocking 120 Hz Hardware TE-aligned GPU present pacing ---
+ * RM693A0 120 Hz command-mode OLED (period=8333us): DPU transfers 0xFC800000 to panel GRAM right after
+ * TE rising edge (t=0..~6500us), leaving t=7000..8200us idle before next TE. Blitting (0.25 ms) inside
+ * [7000..8200us] eliminates horizontal tearing while preserving full 120 Hz; tune live via COM4 p <us>. */
+static volatile uint32_t gTePhaseUs = 7000U;
+static volatile uint32_t gTeWindowUs = 1200U;
 static volatile uint32_t gTeImmCount = 0U;
 static volatile uint32_t gTeDefCount = 0U;
 static volatile uint32_t gTePendFlag = 0U;
@@ -316,6 +319,10 @@ static struct {
 	uint32_t height;
 	uint32_t format;
 } gTeOfferSlot = {};
+
+static volatile uint64_t gOfferStartAbs = 0ULL;
+static volatile uint32_t gLastOfferFmt  = 0U;
+static volatile uint32_t gLastOfferStr  = 0U;
 
 static void
 wuji_te_deferred_offer_cb(thread_call_param_t, thread_call_param_t)
@@ -333,6 +340,8 @@ wuji_te_deferred_offer_cb(thread_call_param_t, thread_call_param_t)
 		if (memory) memory->release();
 		return;
 	}
+	adreno830_dcvs_vsync();
+	__atomic_store_n(&gOfferStartAbs, mach_absolute_time(), __ATOMIC_RELEASE);
 	bool ok = gpuHandoffPresenter &&
 	    native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
 	memory->release();
@@ -348,8 +357,7 @@ wuji_te_set_phase_us(uint32_t phase_us)
 }
 
 
-/* --- r64: Live 120Hz FPS, GPU handoff latency, CPU MHz, and read-only MDSS DPU snapshot --- */
-static volatile uint64_t gOfferStartAbs = 0ULL;
+/* --- r64/r69: Live 120Hz FPS, GPU handoff latency, CPU MHz + core, and read-only MDSS DPU 13.0 snapshot --- */
 static volatile uint32_t gHandoffCount  = 0U;
 static volatile uint32_t gHandoffLastUs = 0U;
 static volatile uint32_t gHandoffMaxUs  = 0U;
@@ -359,12 +367,18 @@ static volatile uint32_t gFpsWinFrames  = 0U;
 static volatile uint32_t gFpsLive       = 0U;
 static volatile uint32_t gFpsPeak       = 0U;
 static volatile uint32_t gCpuMhzSample  = 0U;
-static char gDpuSnap[160] = "unprobed";
+static volatile uint32_t gCpuCoreSample = 0U;
+static char gDpuSnap[192] = "unprobed";
 static volatile uint32_t gDpuProbed = 0U;
 
-static uint32_t
-wuji_measure_cpu_mhz(void)
+extern "C" uint32_t
+wuji_measure_cpu_mhz_core(uint32_t *core_out)
 {
+	uint64_t mpidr = 0ULL;
+	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+	if (core_out) {
+		*core_out = (uint32_t)((mpidr >> 8) & 0xFU);
+	}
 	uint64_t best_ns = ~0ULL;
 	const uint64_t kIters = 1000000ULL;
 	for (int s = 0; s < 3; s++) {
@@ -392,7 +406,9 @@ static void
 wuji_probe_mdss_dpu_readonly(void)
 {
 	if (__atomic_exchange_n(&gDpuProbed, 1U, __ATOMIC_ACQ_REL) != 0U) return;
-	gCpuMhzSample = wuji_measure_cpu_mhz();
+	uint32_t core = 0U;
+	gCpuMhzSample  = wuji_measure_cpu_mhz_core(&core);
+	gCpuCoreSample = core;
 	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
 	    (IOPhysicalAddress)0x09800000ULL, 0x100000U, kIODirectionInOut);
 	if (!md) { snprintf(gDpuSnap, sizeof(gDpuSnap), "md_fail"); return; }
@@ -405,20 +421,25 @@ wuji_probe_mdss_dpu_readonly(void)
 	int w = snprintf(gDpuSnap, sizeof(gDpuSnap), "mdss=0x%x mdp=0x%x", mdss_ver, mdp_ver);
 	if (w > 0) pos = (size_t)w;
 	if (mdss_ver != 0U && mdss_ver != 0xFFFFFFFFU) {
+		/* DPU 13.0 (SM8850 msm_drm.ko sde_hw_sspp_setup_sourceaddress_v1 / rects_v1 / format_v1):
+		 * SSPP REC0 subblock is at +0x1000: +0x08=SRC_FORMAT, +0x14=SRC_SIZE, +0x4C=SRC0_ADDR. */
 		static const uint32_t sspp_off[10] = {
 			0x2c000U, 0x35000U, 0x3e000U, 0x47000U,
 			0x98000U, 0xa1000U, 0xaa000U, 0xb3000U, 0xbc000U, 0xc5000U
 		};
-		for (unsigned i = 0; i < 10U && pos + 36U < sizeof(gDpuSnap); i++) {
-			uint32_t o = 0x1000U + sspp_off[i];
-			uint32_t src0 = base[(o + 0x14U) / 4U];
-			if (src0 != 0U && src0 != 0xFFFFFFFFU) {
-				uint32_t str = base[(o + 0x24U) / 4U];
-				uint32_t fmt = base[(o + 0x30U) / 4U];
+		for (unsigned i = 0; i < 10U && pos + 44U < sizeof(gDpuSnap); i++) {
+			uint32_t o    = 0x1000U + sspp_off[i];
+			uint32_t src0 = base[(o + 0x104CU) / 4U];
+			uint32_t sz   = base[(o + 0x1014U) / 4U];
+			uint32_t fmt  = base[(o + 0x1008U) / 4U];
+			if (src0 == 0U && sz == 0U) {
+				sz = base[(o + 0x14U) / 4U];
+			}
+			if ((src0 != 0U && src0 != 0xFFFFFFFFU) || (sz != 0U && sz != 0xFFFFFFFFU)) {
 				const char *nm = (i < 4U) ? "V" : "D";
 				unsigned idx = (i < 4U) ? i : (i - 4U);
 				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
-				    " %s%u=0x%x/s%x/f%x", nm, idx, src0, str & 0xFFFFU, fmt);
+				    " %s%u=0x%x/%x/f%x", nm, idx, src0, sz, fmt);
 				if (w > 0) pos += (size_t)w;
 			}
 		}
@@ -445,15 +466,17 @@ wuji_perf_format_diag(char *buf, size_t cap)
 	if (__atomic_load_n(&gDpuProbed, __ATOMIC_ACQUIRE) == 0U) {
 		wuji_probe_mdss_dpu_readonly();
 	}
-	uint32_t live_mhz = wuji_measure_cpu_mhz();
+	uint32_t live_core = 0U;
+	uint32_t live_mhz  = wuji_measure_cpu_mhz_core(&live_core);
 	if (live_mhz > 0U) {
 		__atomic_store_n(&gCpuMhzSample, live_mhz, __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuCoreSample, live_core, __ATOMIC_RELEASE);
 	}
 	uint32_t cnt = __atomic_load_n(&gHandoffCount, __ATOMIC_RELAXED);
 	uint32_t avg = cnt ? (uint32_t)(__atomic_load_n(&gHandoffSumUs, __ATOMIC_RELAXED) / cnt) : 0U;
 	int r = snprintf(buf, cap,
 	    "  VSYNC hz=%u start=%llu arm=%llu sent=%llu late=%llu attr=%llu\r\n"
-	    "  PERF fps=%u/%u handoff=%u/%u/%uus(n=%u) cpu=%uMHz\r\n"
+	    "  PERF fps=%u/%u handoff=%u/%u/%uus(n=%u) cpu=%uMHz(c%u) fmt=0x%x/s%u\r\n"
 	    "  DPU %s\r\n",
 	    wuji_vsync_hz,
 	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[4], __ATOMIC_RELAXED),
@@ -468,6 +491,9 @@ wuji_perf_format_diag(char *buf, size_t cap)
 	    (unsigned)__atomic_load_n(&gHandoffMaxUs, __ATOMIC_RELAXED),
 	    (unsigned)cnt,
 	    (unsigned)__atomic_load_n(&gCpuMhzSample, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gCpuCoreSample, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastOfferFmt, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastOfferStr, __ATOMIC_RELAXED),
 	    gDpuSnap);
 	return (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
 }
@@ -487,6 +513,8 @@ native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stri
 	if (!gpuHandoffPresenter || !memory || !display) {
 		return false;
 	}
+	__atomic_store_n(&gLastOfferFmt, format, __ATOMIC_RELAXED);
+	__atomic_store_n(&gLastOfferStr, (uint32_t)stride, __ATOMIC_RELAXED);
 	static bool phase_parsed = false;
 	if (!phase_parsed) {
 		phase_parsed = true;
