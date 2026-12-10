@@ -62,6 +62,8 @@ volatile uint32_t gWakeGuardStage = 0;
 volatile uint64_t gLastWakeMs = 0;
 volatile uint64_t gZeroAtMs = 0;
 volatile uint32_t gFrameWakeCount = 0;
+volatile uint32_t gExtraCalls = 0;
+volatile uint32_t gExtraLogBudget = 6;
 
 static uint64_t
 bl_now_ms(void)
@@ -228,13 +230,16 @@ public:
 			if (cur >= kMinLitLevel) {
 				__atomic_store_n(&gSavedDbv, cur, __ATOMIC_RELEASE);
 			}
+			__atomic_store_n(&gZeroAtMs, bl_now_ms(), __ATOMIC_RELEASE);
 			if (wakeGuardTimer) wakeGuardTimer->cancelTimeout();
 			__atomic_store_n(&gPendingReq, (1ULL << 63) | (1ULL << 62) | 0ULL, __ATOMIC_RELEASE);
 			if (applyTimer) applyTimer->setTimeoutUS(1);
 		} else {
 			__atomic_store_n(&gPanelSleeping, 0U, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gPwrOnCount, 1U, __ATOMIC_RELAXED);
+			__atomic_store_n(&gZeroAtMs, 0ULL, __ATOMIC_RELEASE);
 			__atomic_store_n(&gLastWakeMs, bl_now_ms(), __ATOMIC_RELEASE);
+			__atomic_store_n(&gExtraLogBudget, 8U, __ATOMIC_RELEASE);
 			__atomic_store_n(&gWakeGuardSeq, __atomic_load_n(&gNonZeroReqSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 			__atomic_store_n(&gWakeGuardStage, 0U, __ATOMIC_RELEASE);
 			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
@@ -262,6 +267,7 @@ public:
 			imp = true;
 			setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd");
 			setProperty("backlight-control", kOSBooleanTrue);
+			setProperty("SyncDBV", kOSBooleanFalse);
 			const uint8_t force = 1U;
 			if (OSData *data = OSData::withBytes(&force, sizeof(force))) {
 				setProperty("force-brightness-control", data);
@@ -313,6 +319,23 @@ public:
 			raw_val = (int32_t)brt->unsigned32BitValue();
 			goal = (raw_val <= 0) ? 0U : ((uint32_t)raw_val > kMaxLevel ? kMaxLevel : (uint32_t)raw_val);
 		} else {
+			const uint32_t ex = __atomic_fetch_add(&gExtraCalls, 1U, __ATOMIC_RELAXED) + 1U;
+			uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
+			while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+			if (b > 0U) {
+				const OSSymbol *k0 = nullptr;
+				if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
+					k0 = OSDynamicCast(OSSymbol, it->getNextObject());
+					it->release();
+				}
+				OSObject *v0 = k0 ? dict->getObject(k0) : nullptr;
+				const char *vt = v0 ? v0->getMetaClass()->getClassName() : "null";
+				uint64_t numv = 0ULL;
+				if (OSNumber *nv = OSDynamicCast(OSNumber, v0)) numv = nv->unsigned64BitValue();
+				wuji_boot_log("wuji: backlight: extra #%u n=%u k0=%s (%s) v=0x%llx\r\n",
+				    (unsigned)ex, (unsigned)dict->getCount(),
+				    k0 ? k0->getCStringNoCopy() : "?", vt, (unsigned long long)numv);
+			}
 			return kIOReturnSuccess;
 		}
 

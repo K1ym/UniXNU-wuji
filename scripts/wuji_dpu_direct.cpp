@@ -182,14 +182,14 @@ void maybeUnlockAutoref120(void) {
 	const uint32_t ar0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
 	gDpu.autorefReg = ar0;
 	const uint32_t bf0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-	IOSleep(100);
+	IOSleep(200);
 	const uint32_t bf1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-	gDpu.hwHzBefore = (bf1 - bf0) * 10U;
+	gDpu.hwHzBefore = (bf1 - bf0) * 5U;
 	gDpu.hwHzAfter  = gDpu.hwHzBefore;
 	if (arArg == 1U && (ar0 & 0x80000000U) != 0U && (ar0 & 0xFFFFU) > 1U) {
 		wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, 0x80000001U);
 		const uint32_t af0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-		IOSleep(100);
+		IOSleep(200);
 		const uint32_t af1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
 		if (af1 <= af0) {
 			wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, ar0);
@@ -197,7 +197,7 @@ void maybeUnlockAutoref120(void) {
 			    ar0, af0, af1);
 		} else {
 			gDpu.autorefReg = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
-			gDpu.hwHzAfter  = (af1 - af0) * 10U;
+			gDpu.hwHzAfter  = (af1 - af0) * 5U;
 			wuji_boot_log("wuji-dpu: 120Hz autoref ACTIVE (0x%x->0x%x hwHz=%u->%u)\r\n",
 			    ar0, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		}

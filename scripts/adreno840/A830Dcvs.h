@@ -101,7 +101,7 @@ struct A830DcvsConfig {
     uint16_t downMarginPermille=850,downWindows=4,downWindowsAfterUp=6;
     uint32_t idleMs=150;
     uint32_t wakeBoostKhz=578000,wakeBoostMs=100;
-    uint32_t touchBoostKhz=578000,touchHoldMs=500;
+    uint32_t touchBoostKhz=734000,touchHoldMs=600;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
     uint32_t acdOffMaxKhz=734000;

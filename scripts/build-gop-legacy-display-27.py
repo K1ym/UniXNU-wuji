@@ -349,6 +349,7 @@ disp_patches = [
         'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n'
         'extern "C" void wuji_display_power_changed(uint32_t state,int32_t status);\n'
         'extern "C" void wuji_backlight_note_frame(void);\n'
+        'extern "C" void adreno830_dcvs_late_frame(uint32_t late_us);\n'
         'extern "C" bool wuji_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride,uint32_t mode);\n'
         'extern "C" bool wuji_dpu_flip(uint32_t iova,uint32_t stride);\n'
         'extern "C" bool wuji_dpu_flush_pending(uint32_t *raw_flush);\n'
@@ -444,10 +445,18 @@ disp_patches = [
         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'
         '    }\n'
         '    IOReturn requestPowerChange(uint32_t state,void *arg) override {\n'
-        '        IOReturn status=IOMobileFramebufferLegacy::requestPowerChange(state,arg);\n'
-        '        wuji_display_power_changed(state,int32_t(status));\n'
-        '        return status;\n'
+        '        (void)arg;\n'
+        '        wuji_display_power_changed(state,0);\n'
+        '        return kIOReturnSuccess;\n'
         '    }'
+    ),
+    (
+        '        startVsync();startDirect();return true;',
+        '        *(reinterpret_cast<uint8_t *>(this) + 0x8c) = 1U;\n        startVsync();startDirect();return true;'
+    ),
+    (
+        '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;',
+        '                if(us>=5500)adreno830_dcvs_late_frame(us);\n                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;'
     ),
 ]
 for old_s, new_s in disp_patches:

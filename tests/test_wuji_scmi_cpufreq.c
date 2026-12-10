@@ -199,41 +199,51 @@ run_case(uint32_t ver, bool idx_mode, bool has_fc)
 	wuji_cpufreq_gov_init(&gov, 2U, doms, ndom);
 	uint32_t want[2] = { 0, 0 };
 
+	/* fix16: Touch boost uses cool interactive ceiling (72% d0, 58% d1), not 100% 4.74 GHz */
 	wuji_cpufreq_gov_step(&gov, doms, ndom, 1000ULL, 1U, 0U, 500, 1U, want);
-	assert(want[0] == 15U && want[1] == 15U && gov.boost_count == 1U);
+	assert(want[0] == 10U && want[1] == 8U && gov.boost_count == 1U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* Still held at peak during 1500 ms touch boost window */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2200ULL, 1U, 0U, 500, 1U, want);
-	assert(want[0] == 15U && want[1] == 15U);
+	/* Still held during 900 ms touch boost window */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 1800ULL, 1U, 0U, 500, 1U, want);
+	assert(want[0] == 10U && want[1] == 8U);
 
-	/* Gentle step-down after touch hold expires (even with 12 Hz idle Clock widget submits!) */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2600ULL, 1U, 3U, 500, 1U, want);
-	assert(want[0] == 14U && want[1] == 14U);
+	/* Gentle step-down after 900 ms touch hold expires (even with 12 Hz idle Clock widget submits!) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2100ULL, 1U, 3U, 500, 1U, want);
+	assert(want[0] == 9U && want[1] == 7U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	for (uint32_t k = 1U; k <= 12U; k++) {
-		/* 12 Hz idle submits = 3 submits per 250 ms -> MUST keep stepping down to cool floor! */
-		wuji_cpufreq_gov_step(&gov, doms, ndom, 2600ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 2100ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
 		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	}
-	assert(want[0] == gov.min_idx[0] && want[1] == gov.min_idx[1] && gov.min_idx[0] <= 5U);
+	assert(want[0] == gov.min_idx[0] && want[1] == gov.min_idx[1] && gov.min_idx[0] <= 4U);
 
-	/* Real animation / rendering burst (delta >= 8 or >= 24 Hz) immediately boosts! */
-	gov.cur_idx[0] = 6U; gov.cur_idx[1] = 6U;
+	/* Moderate GPU burst (~67 Hz) boosts to cool UI animation tier (65%/52%) */
+	gov.cur_idx[0] = 4U; gov.cur_idx[1] = 4U;
 	wuji_cpufreq_gov_step(&gov, doms, ndom, 6000ULL, 1U, 100U, 550, 1U, want);
-	assert(want[0] >= 14U && want[1] >= 14U);
+	assert(want[0] == 9U && want[1] == 7U);
+
+	/* Heavy GPU burst (>= 90 Hz) while cool (< 68 C) boosts to 82%/70% */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6050ULL, 1U, 112U, 550, 1U, want);
+	assert(want[0] == 12U && want[1] == 10U);
+
+	/* Strict thermal wall at 72 C & 78 C applies EVEN during active touch! */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6100ULL, 2U, 100U, 730, 1U, want);
+	assert(want[0] <= 8U && want[1] <= 6U);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6200ULL, 3U, 100U, 790, 1U, want);
+	assert(want[0] <= 6U && want[1] <= 4U);
 
 	/* Screen-off steps down all the way to OPP 0 */
 	gov.cur_idx[0] = 5U; gov.cur_idx[1] = 5U;
 	for (uint32_t k = 1U; k <= 8U; k++) {
-		wuji_cpufreq_gov_step(&gov, doms, ndom, 6000ULL + (uint64_t)k * 150ULL, 1U, 100U, 450, WUJI_THERM_SCREEN_OFF, want);
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 7000ULL + (uint64_t)k * 100ULL, 3U, 100U, 450, WUJI_THERM_SCREEN_OFF, want);
 		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	}
 	assert(want[0] == 0U && want[1] == 0U);
 
-	/* Emergency thermal cap overrides touch boost */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 8000ULL, 2U, 100U, 950, 5U, want);
-	assert(want[0] <= 9U && want[1] <= 9U);
+	/* Emergency thermal cap (>= 85 C) clamps tightly even during touch */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 9000ULL, 4U, 100U, 860, 5U, want);
+	assert(want[0] <= 4U && want[1] <= 3U);
 
 	/* SM8850 TSENS 12-bit signed decidegrees decoder */
 	assert(wuji_tsens_decode_status(0U) == WUJI_TSENS_INVALID_DC);
