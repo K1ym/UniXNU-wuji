@@ -13,6 +13,7 @@
 
 extern "C" {
 extern volatile uint32_t pagani_input_touch_events;
+extern volatile uint32_t pagani_screen_state;
 int32_t  adreno830_thermal_state(uint32_t *flags);
 uint32_t adreno830_cpu_hint(void);
 uint32_t wuji_measure_cpu_mhz_core(uint32_t *core_out);
@@ -40,6 +41,9 @@ struct WujiCpuFreqState {
 	WujiFcMap           fcSetVal[WUJI_SCMI_MAX_DOMAINS];
 	WujiFcMap           fcSetDb[WUJI_SCMI_MAX_DOMAINS];
 	WujiFcMap           fcGetVal[WUJI_SCMI_MAX_DOMAINS];
+	WujiFcMap           tsensWin[WUJI_SCMI_MAX_DOMAINS];
+	int32_t             cpuTempDc[WUJI_SCMI_MAX_DOMAINS];
+	int32_t             lastGpuTempDc;
 	uint32_t            fcWrites[WUJI_SCMI_MAX_DOMAINS];
 	int32_t             limSetRc[WUJI_SCMI_MAX_DOMAINS];
 
@@ -236,6 +240,13 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
 		gCf.initMeasMhz = wuji_measure_cpu_mhz_core(&gCf.initMeasCore);
 
+		/* Map SM8850 CPU cluster TSENS blocks (canoe_v2.dts: tsens1@0c22a000, tsens3@0c22c000). */
+		(void)map_fc_reg(WUJI_TSENS1_PA, &gCf.tsensWin[0]);
+		(void)map_fc_reg(WUJI_TSENS3_PA, &gCf.tsensWin[1]);
+		gCf.cpuTempDc[0] = WUJI_TSENS_INVALID_DC;
+		gCf.cpuTempDc[1] = WUJI_TSENS_INVALID_DC;
+		gCf.lastGpuTempDc = WUJI_TSENS_INVALID_DC;
+
 		/* Map FastChannel MMIO + doorbells (verified from shipping SM8850 ClockDxe.efi 0x4c88/0x50a0)
 		 * and lift any UEFI/PDP boot range_max limits via PERF_LIMITS_SET (0x05). */
 		for (uint32_t d = 0U; d < gCf.numDomains; d++) {
@@ -359,11 +370,30 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 	uint32_t touch_ev = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
 	uint32_t gpu_hint = adreno830_cpu_hint();
 	uint32_t tflags = 0U;
-	int32_t  temp_dc = adreno830_thermal_state(&tflags);
+	int32_t  gpu_temp_dc = adreno830_thermal_state(&tflags);
+	gCf.lastGpuTempDc = gpu_temp_dc;
+
+	static const uint32_t kTsensCnt[2] = { WUJI_TSENS1_COUNT, WUJI_TSENS3_COUNT };
+	int32_t max_temp_dc = gpu_temp_dc;
+	for (uint32_t td = 0U; td < WUJI_SCMI_MAX_DOMAINS; td++) {
+		int32_t hottest = WUJI_TSENS_INVALID_DC;
+		if (gCf.tsensWin[td].va32 != nullptr) {
+			volatile uint32_t *base = gCf.tsensWin[td].va32;
+			for (uint32_t s = 0U; s < kTsensCnt[td]; s++) {
+				int32_t dc = wuji_tsens_decode_status(base[(WUJI_TSENS_STATUS_OFF / 4U) + s]);
+				if (dc > hottest) hottest = dc;
+			}
+		}
+		gCf.cpuTempDc[td] = hottest;
+		if (hottest > max_temp_dc) max_temp_dc = hottest;
+	}
+	if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+		tflags |= WUJI_THERM_SCREEN_OFF;
+	}
 
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
 	wuji_cpufreq_gov_step(&gCf.gov, gCf.domains, gCf.numDomains, now_ms(),
-	                      touch_ev, gpu_hint, temp_dc, tflags, want);
+	                      touch_ev, gpu_hint, max_temp_dc, tflags, want);
 
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
 		if (gCf.domains[d].opp_count == 0U) continue;
@@ -443,7 +473,7 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	uint32_t p1_top = (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 	                  ? gCf.domains[1].opp_perf[gCf.domains[1].opp_count - 1U] : 0U;
 	int r = snprintf(buf, cap,
-	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) set=%u/%u boost=%u\r\n"
+	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) tcpu=%d/%ddC tgpu=%ddC ghz=%u set=%u/%u boost=%u\r\n"
 	    "  CPUF-HW meas=%u(c%u)->%u(c%u)MHz d0[at=%x li=%u/%u p=%u..%u fc=%llx/db=%llx(a=%x,m=%llx) lim=%u..%u(%d) get=%u fcw=%u] d1[p=%u..%u fc=%llx/db=%llx(a=%x) lim=%u..%u(%d) get=%u fcw=%u]\r\n",
 	    gCf.protoVer, gCf.gov.mode, live_mhz, live_core,
 	    gCf.domains[0].cur_mhz, d0_max, gCf.domains[0].boot_mhz, gCf.domains[0].cur_idx, gCf.domains[0].opp_count,
@@ -451,6 +481,7 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	    (gCf.numDomains > 1U) ? gCf.domains[1].boot_mhz : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].cur_idx : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].opp_count : 0U,
+	    (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (int)gCf.lastGpuTempDc, (unsigned)gCf.gov.gpu_rate_hz,
 	    gCf.gov.set_ok, gCf.gov.set_err, gCf.gov.boost_count,
 	    gCf.initMeasMhz, gCf.initMeasCore, gCf.boostMeasMhz, gCf.boostMeasCore,
 	    gCf.domains[0].domain_attrs, gCf.domains[0].level_indexing, gCf.domains[0].use_lidx,

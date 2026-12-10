@@ -1790,10 +1790,36 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
     const uint8_t cause=(ao&1u) && reason!=A830ReasonF2hError?A830FaultGmuWatchdog:A830FaultGmu;
     g830.recovery.report(cause,uint64_t(info)|uint64_t(ao)<<32);
 }
+struct WujiDispFenceWatch {
+    void (*cb)(void *);
+    void *ctx;
+    volatile uint32_t lock;
+    volatile uint32_t armed;
+    volatile uint32_t target;
+};
+static WujiDispFenceWatch gDispFenceWatch = {};
+
+static inline void checkDispFenceWatch(void)
+{
+    if (!__atomic_load_n(&gDispFenceWatch.armed, __ATOMIC_ACQUIRE)) return;
+    const uint32_t tgt = __atomic_load_n(&gDispFenceWatch.target, __ATOMIC_RELAXED);
+    const uint32_t done = g830.fence.completed();
+    if (int32_t(done - tgt) >= 0) {
+        if (__atomic_exchange_n(&gDispFenceWatch.armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            while (__atomic_exchange_n(&gDispFenceWatch.lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+            void (*fn)(void *) = gDispFenceWatch.cb;
+            void *ctx = gDispFenceWatch.ctx;
+            __atomic_store_n(&gDispFenceWatch.lock, 0u, __ATOMIC_RELEASE);
+            if (fn) fn(ctx);
+        }
+    }
+}
+
 void irqRetire(void *,uint32_t) {
 #ifdef WUJI_ENABLE_S9_METAL
     native_adreno_retire_completed();
 #endif
+    checkDispFenceWatch();
 }
 void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
 {
@@ -2456,6 +2482,81 @@ uint32_t adreno830_ddr_kbps(unsigned level)
 }
 const Adreno830Failure *adreno830_last_failure(void) {return &g830.failure;}
 bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
+
+/* Real Adreno 840 display-fence interface for NativeLegacyDisplay direct scanout (fix13). */
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
+{
+    if (!__atomic_load_n(&g830.running, __ATOMIC_ACQUIRE)) {
+        if (submitted) *submitted = 0u;
+        if (retired) *retired = 0u;
+        return true;
+    }
+    if (submitted) *submitted = g830.ring.lastSubmitted();
+    if (retired) *retired = g830.fence.completed();
+    return true;
+}
+
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail)
+{
+    uint32_t s = 0u, r = 0u;
+    (void)native_adreno_fences(&s, &r);
+    if (submitted) *submitted = s;
+    if (retired) *retired = r;
+    if (detail) {
+        detail[0] = r;
+        detail[1] = 0u;
+        detail[2] = __atomic_load_n(&g830.running, __ATOMIC_ACQUIRE) ? 0u : 4u;
+    }
+    return true;
+}
+
+struct WujiSurfaceFenceInfoOut {
+    uint32_t global_submitted;
+    uint32_t global_retired;
+    uint32_t ring_done[2];
+    uint32_t surf_target[2];
+    uint32_t recovery_epoch;
+    uint32_t detail_state;
+    uint32_t flags;
+};
+
+extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *outInfo)
+{
+    if (!outInfo) return false;
+    auto *info = static_cast<WujiSurfaceFenceInfoOut *>(outInfo);
+    uint32_t s = 0u, r = 0u;
+    (void)native_adreno_fences(&s, &r);
+    info->global_submitted = s;
+    info->global_retired   = r;
+    info->ring_done[0]     = r;
+    info->ring_done[1]     = 0u;
+    info->surf_target[0]   = 0u;
+    info->surf_target[1]   = 0u;
+    info->recovery_epoch   = 0u;
+    info->detail_state     = __atomic_load_n(&g830.running, __ATOMIC_ACQUIRE) ? 0u : 4u;
+    info->flags            = 1u;
+    return true;
+}
+
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *), void *ctx)
+{
+    while (__atomic_exchange_n(&gDispFenceWatch.lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+    gDispFenceWatch.ctx = ctx;
+    gDispFenceWatch.cb  = cb;
+    __atomic_store_n(&gDispFenceWatch.lock, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t globalTarget, bool)
+{
+    __atomic_store_n(&gDispFenceWatch.target, globalTarget, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDispFenceWatch.armed, 1u, __ATOMIC_RELEASE);
+    checkDispFenceWatch();
+}
+
+extern "C" void native_adreno_disarm_display_watch(void)
+{
+    __atomic_store_n(&gDispFenceWatch.armed, 0u, __ATOMIC_RELEASE);
+}
 
 #ifdef ADRENO830_HOST_TEST
 /* Host tests: a fresh device (the static object is rebuilt in place) and the host's kernel services. */

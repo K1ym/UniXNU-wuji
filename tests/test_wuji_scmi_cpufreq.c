@@ -203,20 +203,42 @@ run_case(uint32_t ver, bool idx_mode, bool has_fc)
 	assert(want[0] == 15U && want[1] == 15U && gov.boost_count == 1U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* Still held at peak during 2500 ms touch boost window (covers app launch) */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 3000ULL, 1U, 0U, 500, 1U, want);
+	/* Still held at peak during 1500 ms touch boost window */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2200ULL, 1U, 0U, 500, 1U, want);
 	assert(want[0] == 15U && want[1] == 15U);
 
-	/* Gentle step-down after touch hold expires */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 3800ULL, 1U, 0U, 500, 1U, want);
+	/* Gentle step-down after touch hold expires (even with 12 Hz idle Clock widget submits!) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2600ULL, 1U, 3U, 500, 1U, want);
 	assert(want[0] == 14U && want[1] == 14U);
+	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
+	for (uint32_t k = 1U; k <= 12U; k++) {
+		/* 12 Hz idle submits = 3 submits per 250 ms -> MUST keep stepping down to cool floor! */
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 2600ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
+		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
+	}
+	assert(want[0] == gov.min_idx[0] && want[1] == gov.min_idx[1] && gov.min_idx[0] <= 5U);
 
-	gov.cur_idx[0] = 8U; gov.cur_idx[1] = 8U;
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 5000ULL, 1U, 42U, 550, 1U, want);
+	/* Real animation / rendering burst (delta >= 8 or >= 24 Hz) immediately boosts! */
+	gov.cur_idx[0] = 6U; gov.cur_idx[1] = 6U;
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6000ULL, 1U, 100U, 550, 1U, want);
 	assert(want[0] >= 14U && want[1] >= 14U);
 
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 5100ULL, 2U, 42U, 950, 5U, want);
+	/* Screen-off steps down all the way to OPP 0 */
+	gov.cur_idx[0] = 5U; gov.cur_idx[1] = 5U;
+	for (uint32_t k = 1U; k <= 8U; k++) {
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 6000ULL + (uint64_t)k * 150ULL, 1U, 100U, 450, WUJI_THERM_SCREEN_OFF, want);
+		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
+	}
+	assert(want[0] == 0U && want[1] == 0U);
+
+	/* Emergency thermal cap overrides touch boost */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 8000ULL, 2U, 100U, 950, 5U, want);
 	assert(want[0] <= 9U && want[1] <= 9U);
+
+	/* SM8850 TSENS 12-bit signed decidegrees decoder */
+	assert(wuji_tsens_decode_status(0U) == WUJI_TSENS_INVALID_DC);
+	assert(wuji_tsens_decode_status(WUJI_TSENS_VALID_BIT | 425U) == 425);
+	assert(wuji_tsens_decode_status(WUJI_TSENS_VALID_BIT | 0xFF6U) == -10);
 
 	assert(wuji_scmi_perf_set(&tr, 0U, doms[0].opp_perf[15], &st) == 0);
 	assert(f.cur_perf[0] == (idx_mode ? 15U : doms[0].opp_perf[15]));

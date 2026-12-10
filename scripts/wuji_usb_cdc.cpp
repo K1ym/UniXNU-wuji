@@ -813,7 +813,7 @@ usb_handle_console_cmd(char ch)
 		break;
 	}
 	case WUJI_CMD_DISP_DIAG: {
-		static char dbuf[1024];
+		static char dbuf[1536];
 		size_t n = wuji_disp_format_diag(dbuf, sizeof(dbuf));
 		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, dbuf, n);
 		break;

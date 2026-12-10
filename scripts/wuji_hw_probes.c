@@ -31,6 +31,25 @@ uint16_t wuji_bl_nits_to_dbv(int32_t fixed_nits_16_16, uint32_t max_nits) {
 	return (uint16_t)lvl;
 }
 
+uint16_t wuji_bl_millinits_to_dbv(int32_t milli_nits, uint32_t max_nits) {
+	if (milli_nits <= 0) {
+		return 0U;
+	}
+	if (max_nits == 0U) {
+		max_nits = WUJI_BL_NITS_MAX;
+	}
+	uint64_t denom = (uint64_t)max_nits * 1000ULL;
+	uint64_t numer = (uint64_t)(uint32_t)milli_nits * (uint64_t)WUJI_BL_DBV_MAX + (denom / 2U);
+	uint64_t lvl = numer / denom;
+	if (lvl < 1U) {
+		lvl = 1U;
+	}
+	if (lvl > WUJI_BL_DBV_MAX) {
+		lvl = WUJI_BL_DBV_MAX;
+	}
+	return (uint16_t)lvl;
+}
+
 size_t wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]) {
 	if (!out_pkt) {
 		return 0U;

@@ -1303,11 +1303,9 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					gIn.hasScanTime = true;
 					gIn.lastHidSendNs = now_ns;
 
-					/* r63: On initial Touch-Down in bottom Home-bar zone (y>=2440), clamp initial Y to 2560
-					 * so SpringBoard sees the swipe starting from the literal bottom bezel edge (extra ~110px lift travel). */
-					if (frame.count == 1U && !gIn.hadTouch && frame.pts[0].valid && frame.pts[0].y >= 2440U) {
-						frame.pts[0].y = WUJI_DISP_HEIGHT;
-					}
+					/* fix13: Removed legacy r63 y>=2440->2560 clamp; portrait Dock taps land at y=2464..2507 and
+					 * clamping frame 0 to 2560 caused false FromEdgeTip + 70px jump -> SBDeckSwitcher soft cancel.
+					 * Genuine bottom-edge swipes naturally start at y>=2550 (within gEdgeYBottomPx=10). */
 					uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
 					wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
 					(void)wuji_hid_input_send_touch(hid, rpt);

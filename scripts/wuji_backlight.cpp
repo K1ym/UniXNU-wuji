@@ -4,13 +4,21 @@
 // internal hardware command FIFO (wuji_dsi0_set_backlight_dbv).
 // Impersonates AppleARMBacklight via getMetaClass() on arm64e so CoreBrightness binds natively
 // and zzwb-native-sandbox-grant-set-properties grants backboardd/WindowServer/corebrightnessd writes.
-// Controlled by boot-arg backlight=1 (default on; backlight=0 disables completely).
+// fix13:
+//   - Publish LminProduct/LmidProduct as 16.16 fixed-point nits (BCAppleBacklightBrtControl converts
+//     via scvtf s0, w0, #0x10 and rejects < 1.0 nits, which previously forced a 141.44-nit floor!).
+//   - Publish 5-point marketing curve + brightness-nits readback + persist all setProperties() keys.
+//   - Support BrightnessMilliNits alongside brightness-nits and raw brightness; lower lit floor to 0x10.
+//   - Hook IOMobileFramebufferLegacy::requestPowerChange (slot 241) via wuji_backlight_display_power()
+//     for instant lock-off (DBV=0) and guaranteed wake recovery (savedDbv + wakeGuardTimer + stale-0 guard).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -20,28 +28,51 @@
 
 extern "C" bool wuji_dsi0_is_cmd_mode_active(uint32_t *ctrl_out, uint32_t *st_out);
 extern "C" bool wuji_dsi0_set_backlight_dbv(uint16_t level_12bit, uint32_t *ctrl_out, uint32_t *st_out);
+extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
 namespace {
-constexpr uint32_t kMaxLevel = WUJI_BL_DBV_MAX;     /* 4095 (12-bit DBV) */
-constexpr uint32_t kInitLevel = WUJI_BL_DBV_DEFAULT; /* 915 (0x393, UEFI default) */
-constexpr uint32_t kMinNits = WUJI_BL_NITS_MIN;      /* 2 */
-constexpr uint32_t kMidNits = WUJI_BL_NITS_MID;      /* 140 */
-constexpr uint32_t kMaxNits = WUJI_BL_NITS_MAX;      /* 500 */
+constexpr uint32_t kMaxLevel        = WUJI_BL_DBV_MAX;     /* 4095 (12-bit DBV) */
+constexpr uint32_t kInitLevel       = WUJI_BL_DBV_DEFAULT; /* 915 (0x393, UEFI default) */
+constexpr uint32_t kMinLitLevel     = 0x10U;               /* 16/4095 visible dim OLED floor */
+constexpr uint32_t kWakeMinLevel    = 0x40U;               /* Never wake completely invisible */
+constexpr uint32_t kMinNits         = WUJI_BL_NITS_MIN;    /* 2 */
+constexpr uint32_t kMidNits         = WUJI_BL_NITS_MID;    /* 140 */
+constexpr uint32_t kMaxNits         = WUJI_BL_NITS_MAX;    /* 500 */
+constexpr uint64_t kWakeZeroGuardMs = 650ULL;              /* Ignore stale 0-nit right after wake */
 
 volatile int32_t  gStage = 0;         /* 0=off, 1=dsi-ok, 3=published, 4=impersonated, <0=fail */
 volatile uint32_t gReqCount = 0;
 volatile uint32_t gWriteOk = 0;
 volatile uint32_t gWriteFail = 0;
 volatile uint32_t gLastDbv = kInitLevel;
-volatile uint32_t gLastKind = 0;      /* 1=brightness-nits, 2=brightness */
+volatile uint32_t gSavedDbv = kInitLevel;
+volatile uint32_t gLastKind = 0;      /* 1=brightness-nits, 2=brightness, 3=BrightnessMilliNits */
 volatile int32_t  gLastRawReq = 0;
-volatile uint64_t gPendingReq = 0;    /* bit 63 = valid, bits 15..0 = target DBV */
+volatile uint64_t gPendingReq = 0;    /* bit 63 = valid, bit 62 = sync_props, bits 15..0 = target DBV */
+volatile uint32_t gPanelSleeping = 0;
+volatile uint32_t gPwrOffCount = 0;
+volatile uint32_t gPwrOnCount = 0;
+volatile uint32_t gWakeFixCount = 0;
+volatile uint32_t gStaleZeroIgnored = 0;
+volatile uint32_t gNonZeroReqSeq = 0;
+volatile uint32_t gWakeGuardSeq = 0;
+volatile uint32_t gWakeGuardStage = 0;
+volatile uint64_t gLastWakeMs = 0;
+
+static uint64_t
+bl_now_ms(void)
+{
+	uint64_t ns = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ULL;
+}
 } /* namespace */
 
 class WujiBacklight : public IOService {
 	OSDeclareDefaultStructors(WujiBacklight)
 	IOWorkLoop *loop = nullptr;
 	IOTimerEventSource *applyTimer = nullptr;
+	IOTimerEventSource *wakeGuardTimer = nullptr;
 	uint32_t curLevel = kInitLevel;
 
 	static inline const OSMetaClass *gAppleClass = nullptr;
@@ -59,6 +90,11 @@ class WujiBacklight : public IOService {
 	}
 
 	void publishParameters(uint32_t value) {
+		if (value > kMaxLevel) value = kMaxLevel;
+		const uint64_t nitsFixed =
+		    ((uint64_t)value * ((uint64_t)kMaxNits << 16) + (kMaxLevel / 2U)) / kMaxLevel;
+		setProperty("brightness-nits", nitsFixed, 32);
+
 		OSDictionary *brightness = OSDictionary::withCapacity(3);
 		OSDictionary *milliNits  = OSDictionary::withCapacity(3);
 		OSDictionary *parameters = OSDictionary::withCapacity(2);
@@ -91,29 +127,28 @@ class WujiBacklight : public IOService {
 	}
 
 	void publishCalibration() {
-		const int32_t table[3] = {
+		/* 5-point perceptually smooth marketing curve (16.16 fixed-point nits) for 2..500 nit AMOLED. */
+		const int32_t table[5] = {
 			(int32_t)(kMinNits << 16),
+			(int32_t)(35U << 16),
 			(int32_t)(kMidNits << 16),
+			(int32_t)(320U << 16),
 			(int32_t)(kMaxNits << 16),
 		};
 		if (OSData *marketing = OSData::withBytes(table, sizeof(table))) {
 			setProperty("backlight-marketing-table", marketing);
 			marketing->release();
 		}
-		if (OSData *lmax = OSData::withBytes(&table[2], sizeof(table[2]))) {
+		/* BCAppleBacklightBrtControl::initWithService: converts LminProduct / LmidProduct OSNumber
+		 * via scvtf s0, w0, #0x10 (16.16 fixed-point nits) and rejects values < 1.0 nits! */
+		const int32_t lmaxFixed = (int32_t)(kMaxNits << 16);
+		if (OSData *lmax = OSData::withBytes(&lmaxFixed, sizeof(lmaxFixed))) {
 			setProperty("LmaxProduct", lmax);
 			lmax->release();
 		}
-		const struct { const char *key; uint32_t nits; } products[2] = {
-			{ "LminProduct", kMinNits },
-			{ "LmidProduct", kMidNits },
-		};
-		for (unsigned i = 0; i < 2U; i++) {
-			if (OSNumber *v = OSNumber::withNumber(products[i].nits, 32)) {
-				setProperty(products[i].key, v);
-				v->release();
-			}
-		}
+		setProperty("LminProduct", (uint64_t)kMinNits << 16, 32);
+		setProperty("LmidProduct", (uint64_t)kMidNits << 16, 32);
+
 		OSDictionary *cal = OSDictionary::withCapacity(6);
 		if (cal) {
 			const struct { const char *key; uint32_t nits; } fields[6] = {
@@ -138,21 +173,82 @@ class WujiBacklight : public IOService {
 		if (!self) return;
 		const uint64_t req = __atomic_exchange_n(&gPendingReq, 0ULL, __ATOMIC_ACQ_REL);
 		if (!(req >> 63)) return;
+		const bool syncProps = ((req >> 62) & 1ULL) != 0ULL;
 		const uint16_t goal = (uint16_t)(req & 0x0FFFU);
 		if (wuji_dsi0_set_backlight_dbv(goal, nullptr, nullptr)) {
 			self->curLevel = goal;
 			__atomic_store_n(&gLastDbv, (uint32_t)goal, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gWriteOk, 1U, __ATOMIC_RELAXED);
+			if (syncProps) {
+				self->publishParameters(goal);
+			}
 		} else {
 			__atomic_fetch_add(&gWriteFail, 1U, __ATOMIC_RELAXED);
 		}
 	}
 
+	static void wakeGuardFired(OSObject *owner, IOTimerEventSource *) {
+		WujiBacklight *self = static_cast<WujiBacklight *>(owner);
+		if (!self) return;
+		if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0U) return;
+		const uint32_t cur = __atomic_load_n(&gLastDbv, __ATOMIC_ACQUIRE);
+		const uint32_t nzSeq = __atomic_load_n(&gNonZeroReqSeq, __ATOMIC_ACQUIRE);
+		const uint32_t wSeq  = __atomic_load_n(&gWakeGuardSeq, __ATOMIC_ACQUIRE);
+		if (cur == 0U || (nzSeq == wSeq && cur < kMinLitLevel)) {
+			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
+			if (restore < kWakeMinLevel) restore = kInitLevel;
+			if (restore > kMaxLevel) restore = kMaxLevel;
+			if (wuji_dsi0_set_backlight_dbv((uint16_t)restore, nullptr, nullptr)) {
+				self->curLevel = restore;
+				__atomic_store_n(&gLastDbv, restore, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&gWriteOk, 1U, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&gWakeFixCount, 1U, __ATOMIC_RELAXED);
+				self->publishParameters(restore);
+				wuji_boot_log("wuji: backlight: wakeGuard restored dbv=%u (stage=%u)\r\n",
+				    (unsigned)restore, (unsigned)__atomic_load_n(&gWakeGuardStage, __ATOMIC_RELAXED));
+			}
+		}
+		uint32_t st = __atomic_fetch_add(&gWakeGuardStage, 1U, __ATOMIC_ACQ_REL);
+		if (st == 0U && self->wakeGuardTimer) {
+			/* Second guard pass at +800 ms in case CoreBrightness stalls after Framelink init. */
+			self->wakeGuardTimer->setTimeoutMS(500);
+		}
+	}
+
 public:
+	void handleDisplayPower(bool on) {
+		if (!on) {
+			__atomic_store_n(&gPanelSleeping, 1U, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&gPwrOffCount, 1U, __ATOMIC_RELAXED);
+			uint32_t cur = __atomic_load_n(&gLastDbv, __ATOMIC_ACQUIRE);
+			if (cur >= kMinLitLevel) {
+				__atomic_store_n(&gSavedDbv, cur, __ATOMIC_RELEASE);
+			}
+			if (wakeGuardTimer) wakeGuardTimer->cancelTimeout();
+			__atomic_store_n(&gPendingReq, (1ULL << 63) | (1ULL << 62) | 0ULL, __ATOMIC_RELEASE);
+			if (applyTimer) applyTimer->setTimeoutUS(1);
+		} else {
+			__atomic_store_n(&gPanelSleeping, 0U, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&gPwrOnCount, 1U, __ATOMIC_RELAXED);
+			__atomic_store_n(&gLastWakeMs, bl_now_ms(), __ATOMIC_RELEASE);
+			__atomic_store_n(&gWakeGuardSeq, __atomic_load_n(&gNonZeroReqSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+			__atomic_store_n(&gWakeGuardStage, 0U, __ATOMIC_RELEASE);
+			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
+			if (restore < kWakeMinLevel) restore = kInitLevel;
+			if (restore > kMaxLevel) restore = kMaxLevel;
+			__atomic_store_n(&gPendingReq, (1ULL << 63) | (1ULL << 62) | (uint64_t)restore, __ATOMIC_RELEASE);
+			if (applyTimer) applyTimer->setTimeoutUS(1);
+			if (wakeGuardTimer) wakeGuardTimer->setTimeoutMS(300);
+		}
+	}
+
 	bool startBacklight() {
 		loop = IOWorkLoop::workLoop();
 		applyTimer = IOTimerEventSource::timerEventSource(this, &WujiBacklight::applyFired);
-		if (!loop || !applyTimer || loop->addEventSource(applyTimer) != kIOReturnSuccess) {
+		wakeGuardTimer = IOTimerEventSource::timerEventSource(this, &WujiBacklight::wakeGuardFired);
+		if (!loop || !applyTimer || !wakeGuardTimer ||
+		    loop->addEventSource(applyTimer) != kIOReturnSuccess ||
+		    loop->addEventSource(wakeGuardTimer) != kIOReturnSuccess) {
 			return false;
 		}
 		uint32_t control = 1U;
@@ -172,22 +268,42 @@ public:
 		publishParameters(curLevel);
 		registerService();
 		__atomic_store_n(&gStage, imp ? 4 : 3, __ATOMIC_RELEASE);
-		IOLog("wuji: backlight: registered (impersonated=%d init_dbv=%u)\n", imp ? 1 : 0, (unsigned)curLevel);
+		IOLog("wuji: backlight: registered (impersonated=%d init_dbv=%u nits=%u..%u)\n",
+		    imp ? 1 : 0, (unsigned)curLevel, (unsigned)kMinNits, (unsigned)kMaxNits);
+		wuji_boot_log("wuji: backlight: registered imp=%d init_dbv=%u nits=%u/%u/%u (16.16 fixed)\r\n",
+		    imp ? 1 : 0, (unsigned)curLevel, (unsigned)kMinNits, (unsigned)kMidNits, (unsigned)kMaxNits);
 		return true;
 	}
 
 	IOReturn setProperties(OSObject *properties) override {
 		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 		if (!dict) return kIOReturnBadArgument;
+
+		/* Persist all incoming properties (DisplayBrightness, DisplayBrightnessSliderPosition,
+		 * brightness-nits-cap, etc.) so BCAppleBacklightBrtControl::copyProperty:error: reads back
+		 * real values instead of nil -> 0.0. */
+		if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
+			while (const OSSymbol *sym = OSDynamicCast(OSSymbol, it->getNextObject())) {
+				if (OSObject *val = dict->getObject(sym)) {
+					setProperty(sym, val);
+				}
+			}
+			it->release();
+		}
+
 		uint32_t goal = curLevel;
 		uint32_t kind = 0U;
 		int32_t raw_val = 0;
-		if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+		if (OSNumber *mn = OSDynamicCast(OSNumber, dict->getObject("BrightnessMilliNits"))) {
+			kind = 3U;
+			raw_val = (int32_t)mn->unsigned32BitValue();
+			goal = (uint32_t)wuji_bl_millinits_to_dbv(raw_val, kMaxNits);
+			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
+		} else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
 			kind = 1U;
 			raw_val = (int32_t)nits->unsigned32BitValue();
 			goal = (uint32_t)wuji_bl_nits_to_dbv(raw_val, kMaxNits);
-			/* Keep visible lit floor >= 0x20 when nits > 0; true 0 when nits <= 0 (display off). */
-			if (raw_val > 0 && goal < 0x20U) goal = 0x20U;
+			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
 		} else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
 			kind = 2U;
 			raw_val = (int32_t)brt->unsigned32BitValue();
@@ -195,10 +311,30 @@ public:
 		} else {
 			return kIOReturnSuccess;
 		}
+
+		/* Stale-zero guard: CoreBrightness can flush a trailing 0-nit update right after display wake.
+		 * If the panel is awake and within kWakeZeroGuardMs of wake, suppress zero so wake never blanks. */
+		if (goal == 0U && __atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) == 0U) {
+			uint64_t wakeMs = __atomic_load_n(&gLastWakeMs, __ATOMIC_ACQUIRE);
+			uint64_t nowMs  = bl_now_ms();
+			if (wakeMs != 0ULL && nowMs >= wakeMs && (nowMs - wakeMs) < kWakeZeroGuardMs) {
+				uint32_t ig = __atomic_fetch_add(&gStaleZeroIgnored, 1U, __ATOMIC_RELAXED) + 1U;
+				if (ig <= 8U) {
+					wuji_boot_log("wuji: backlight: ignored stale 0-nit +%llums after wake (kind=%u)\r\n",
+					    (unsigned long long)(nowMs - wakeMs), (unsigned)kind);
+				}
+				return kIOReturnSuccess;
+			}
+		}
+
 		uint32_t seq = __atomic_fetch_add(&gReqCount, 1U, __ATOMIC_RELAXED) + 1U;
 		__atomic_store_n(&gLastKind, kind, __ATOMIC_RELAXED);
 		__atomic_store_n(&gLastRawReq, raw_val, __ATOMIC_RELAXED);
-		if (seq <= 8U) {
+		if (goal >= kMinLitLevel) {
+			__atomic_store_n(&gSavedDbv, goal, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&gNonZeroReqSeq, 1U, __ATOMIC_RELEASE);
+		}
+		if (seq <= 12U || goal == 0U) {
 			IOLog("wuji: backlight: req #%u kind=%u raw=%d -> dbv=%u\n",
 			    (unsigned)seq, (unsigned)kind, (int)raw_val, (unsigned)goal);
 		}
@@ -223,6 +359,8 @@ WujiBacklight::getMetaClass() const
 OSMetaClassConstructorInit(WujiBacklight, IOService, )
 OSDefineDefaultStructors(WujiBacklight, IOService)
 
+static WujiBacklight *gBacklightInst = nullptr;
+
 extern "C" void
 wuji_backlight_start(void)
 {
@@ -243,19 +381,50 @@ wuji_backlight_start(void)
 		__atomic_store_n(&gStage, -2, __ATOMIC_RELEASE);
 		return;
 	}
+	__atomic_store_n(&gBacklightInst, bl, __ATOMIC_RELEASE);
 	bl->release(); /* platform attachment retains it */
+}
+
+extern "C" void
+wuji_backlight_display_power(bool on)
+{
+	WujiBacklight *bl = __atomic_load_n(&gBacklightInst, __ATOMIC_ACQUIRE);
+	if (!bl) {
+		/* Fallback before late-init finishes: drive DSI0 directly on wake/sleep. */
+		__atomic_store_n(&gPanelSleeping, on ? 0U : 1U, __ATOMIC_RELEASE);
+		if (on) {
+			__atomic_fetch_add(&gPwrOnCount, 1U, __ATOMIC_RELAXED);
+			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
+			if (restore < kWakeMinLevel) restore = kInitLevel;
+			(void)wuji_dsi0_set_backlight_dbv((uint16_t)restore, nullptr, nullptr);
+			__atomic_store_n(&gLastDbv, restore, __ATOMIC_RELEASE);
+		} else {
+			__atomic_fetch_add(&gPwrOffCount, 1U, __ATOMIC_RELAXED);
+			(void)wuji_dsi0_set_backlight_dbv(0U, nullptr, nullptr);
+			__atomic_store_n(&gLastDbv, 0U, __ATOMIC_RELEASE);
+		}
+		return;
+	}
+	bl->handleDisplayPower(on);
 }
 
 extern "C" size_t
 wuji_backlight_format_diag(char *buf, size_t cap)
 {
 	if (!buf || cap < 32U) return 0U;
-	int n = snprintf(buf, cap, "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u kind=%u raw=%d",
+	int n = snprintf(buf, cap,
+	    "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u saved=%u sleep=%u pwr=%u/%u wfix=%u ig0=%u kind=%u raw=%d",
 	    (int)__atomic_load_n(&gStage, __ATOMIC_ACQUIRE),
 	    (unsigned)__atomic_load_n(&gReqCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteOk, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteFail, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gLastDbv, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gSavedDbv, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gPanelSleeping, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gPwrOffCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gPwrOnCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gWakeFixCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gStaleZeroIgnored, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gLastKind, __ATOMIC_RELAXED),
 	    (int)__atomic_load_n(&gLastRawReq, __ATOMIC_RELAXED));
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;

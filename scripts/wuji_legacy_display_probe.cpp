@@ -39,6 +39,10 @@ extern "C" void wuji_cpufreq_schedule_start(void);
 extern "C" void wuji_backlight_schedule_start(void);
 extern "C" void wuji_battery_schedule_start(void);
 extern "C" void adreno830_dcvs_vsync(void);
+extern "C" void wuji_backlight_display_power(bool on);
+extern "C" size_t wuji_dpu_format_diag(char *buf, size_t cap);
+extern "C" volatile uint32_t pagani_screen_state;
+extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_keyevents_stage;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile uint32_t native_aks_opens;
@@ -472,38 +476,54 @@ wuji_probe_mdss_dpu_readonly(void)
 	int w = snprintf(gDpuSnap, sizeof(gDpuSnap), "mdss=0x%x mdp=0x%x", mdss_ver, mdp_ver);
 	if (w > 0) pos = (size_t)w;
 	if (mdss_ver != 0U && mdss_ver != 0xFFFFFFFFU) {
-		/* Safe always-on SSPP top-wrapper (+0x14) and CTL0/1 reads ONLY (never read clock-gated +0x104C!). */
-		static const uint32_t sspp_off[10] = {
-			0x2c000U, 0x35000U, 0x3e000U, 0x47000U,
-			0x98000U, 0xa1000U, 0xaa000U, 0xb3000U, 0xbc000U, 0xc5000U
-		};
-		for (unsigned i = 0; i < 10U && pos + 36U < sizeof(gDpuSnap); i++) {
-			uint32_t o    = 0x1000U + sspp_off[i];
-			uint32_t src0 = base[(o + 0x14U) / 4U];
-			if (src0 != 0U && src0 != 0xFFFFFFFFU) {
-				uint32_t str = base[(o + 0x24U) / 4U];
-				uint32_t fmt = base[(o + 0x30U) / 4U];
-				const char *nm = (i < 4U) ? "V" : "D";
-				unsigned idx = (i < 4U) ? i : (i - 4U);
-				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
-				    " %s%u=0x%x/s%x/f%x", nm, idx, src0, str & 0xFFFFU, fmt);
-				if (w > 0) pos += (size_t)w;
-			}
+		/* Verified SM8850 DPU 13.0 VIG0/1 REC0 (0x2d000, 0x36000) & CTL0..3 (0x20000..0x23000). */
+		static const uint32_t vig_rec0[2] = { 0x2d000U, 0x36000U };
+		for (unsigned i = 0U; i < 2U && pos + 44U < sizeof(gDpuSnap); i++) {
+			uint32_t r    = vig_rec0[i];
+			uint32_t addr = base[(r + 0x4cU) / 4U];
+			uint32_t str  = base[(r + 0x5cU) / 4U] & 0xFFFFU;
+			uint32_t sz   = base[(r + 0x14U) / 4U];
+			w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
+			    " V%u=%x/s%u/sz%x", i, addr, str, sz);
+			if (w > 0) pos += (size_t)w;
 		}
-		for (unsigned c = 0; c < 2U && pos + 24U < sizeof(gDpuSnap); c++) {
-			uint32_t co = 0x1000U + 0x20000U + c * 0x1000U;
+		for (unsigned c = 0U; c < 4U && pos + 32U < sizeof(gDpuSnap); c++) {
+			uint32_t co  = 0x20000U + c * 0x1000U;
 			uint32_t top = base[(co + 0x14U) / 4U];
 			uint32_t fl  = base[(co + 0x18U) / 4U];
-			uint32_t act = base[(co + 0xF4U) / 4U];
-			if (top || fl || act) {
+			uint32_t ia  = base[(co + 0xF4U) / 4U];
+			uint32_t fa  = base[(co + 0xFCU) / 4U];
+			if (top || fl || ia || fa) {
 				w = snprintf(gDpuSnap + pos, sizeof(gDpuSnap) - pos,
-				    " C%u=%x/%x/%x", c, top, fl, act);
+				    " C%u=%x/%x/%x/%x", c, top, fl, ia, fa);
 				if (w > 0) pos += (size_t)w;
 			}
 		}
 	}
 	mm->release();
 	md->release();
+}
+
+static volatile uint32_t gDispPwrOffs = 0U;
+static volatile uint32_t gDispPwrOns  = 0U;
+static volatile uint32_t gDispPwrLast = 1U;
+
+extern "C" void
+wuji_display_power_changed(uint32_t state, int32_t status)
+{
+	const bool on = (state != 0U);
+	__atomic_store_n(&gDispPwrLast, state, __ATOMIC_RELEASE);
+	if (on) {
+		__atomic_fetch_add(&gDispPwrOns, 1U, __ATOMIC_RELAXED);
+		__atomic_and_fetch(&pagani_screen_state, ~1U, __ATOMIC_RELEASE);
+	} else {
+		__atomic_fetch_add(&gDispPwrOffs, 1U, __ATOMIC_RELAXED);
+		__atomic_or_fetch(&pagani_screen_state, 1U, __ATOMIC_RELEASE);
+	}
+	wuji_backlight_display_power(on);
+	wuji_boot_log("wuji-disp: requestPowerChange state=%u status=0x%x screen=%u\r\n",
+	    (unsigned)state, (unsigned)status,
+	    (unsigned)__atomic_load_n(&pagani_screen_state, __ATOMIC_RELAXED));
 }
 
 extern "C" size_t
@@ -547,7 +567,26 @@ wuji_disp_format_diag(char *buf, size_t cap)
 	    (unsigned long long)native_legacy_swap_timeouts,
 	    (unsigned)native_legacy_gpu_fallbacks,
 	    (unsigned long long)native_legacy_copy_n);
-	return (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
+	size_t used = (r > 0) ? ((size_t)r < cap ? (size_t)r : cap - 1U) : 0U;
+	if (used + 160U < cap) {
+		uint32_t flips = native_legacy_direct[0];
+		uint32_t lmean = flips ? (native_legacy_direct[5] / flips) : 0U;
+		uint32_t fwaits = native_legacy_direct[9];
+		uint32_t fmean = fwaits ? (native_legacy_direct[10] / fwaits) : 0U;
+		int r2 = snprintf(buf + used, cap - used,
+		    "  DIRECT flips=%u map=%u fail=%u late=%u latch=%u/%uus fb=%u boot=%u fwait=%u(%u/%uus) pwr=%u/%u(st=%u)\r\n",
+		    flips, native_legacy_direct[1], native_legacy_direct[2], native_legacy_direct[3],
+		    lmean, native_legacy_direct[4], native_legacy_direct[7], native_legacy_direct[8],
+		    fwaits, fmean, native_legacy_direct[11],
+		    (unsigned)__atomic_load_n(&gDispPwrOffs, __ATOMIC_RELAXED),
+		    (unsigned)__atomic_load_n(&gDispPwrOns, __ATOMIC_RELAXED),
+		    (unsigned)__atomic_load_n(&gDispPwrLast, __ATOMIC_RELAXED));
+		if (r2 > 0) used += ((size_t)r2 < cap - used) ? (size_t)r2 : (cap - used - 1U);
+	}
+	if (used + 64U < cap) {
+		used += wuji_dpu_format_diag(buf + used, cap - used);
+	}
+	return used;
 }
 
 extern "C" size_t

@@ -51,7 +51,7 @@ test_lite_lists(void)
 	static const char *const must[] = {
 		"com.apple.watchdogd", "com.apple.identityservicesd", "com.apple.locationd", "com.apple.CommCenter",
 		"com.apple.fairplayd.A2", "com.apple.adid", "com.apple.coreduetd", "com.apple.PerfPowerServices",
-		"com.apple.cameracaptured", "com.apple.passd",
+		"com.apple.cameracaptured", "com.apple.passd", "com.apple.fskitd", "com.apple.aonsensed",
 	};
 	for (size_t i = 0; i < sizeof(must) / sizeof(must[0]); i++) {
 		char key[128];
@@ -84,10 +84,10 @@ test_disable_enable_order(void)
 {
 	char buf[WUJI_LAUNCH_POLICY_MAX];
 	size_t len = 0;
-	assert(wuji_launch_policy_build(buf, sizeof(buf), 0, 1, "com.apple.aonsensed,,com.apple.fskitd,",
+	assert(wuji_launch_policy_build(buf, sizeof(buf), 0, 1, "com.apple.customjob1,,com.apple.customjob2,",
 	    "com.apple.locationd", &len) == 0);
-	assert(count(buf, "<key>com.apple.aonsensed</key><true/>") == 1);
-	assert(count(buf, "<key>com.apple.fskitd</key><true/>") == 1);
+	assert(count(buf, "<key>com.apple.customjob1</key><true/>") == 1);
+	assert(count(buf, "<key>com.apple.customjob2</key><true/>") == 1);
 	assert(count(buf, "<key></key>") == 0); /* empty items are skipped */
 	/* enable-jobs wins: its entry is the last duplicate. */
 	const char *off = strstr(buf, "<key>com.apple.locationd</key><true/>");

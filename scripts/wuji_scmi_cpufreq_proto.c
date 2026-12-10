@@ -300,6 +300,16 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 	return 0;
 }
 
+int32_t
+wuji_tsens_decode_status(uint32_t raw_reg)
+{
+	if ((raw_reg & WUJI_TSENS_VALID_BIT) == 0U) {
+		return WUJI_TSENS_INVALID_DC;
+	}
+	/* 12-bit signed two's-complement temperature in decidegrees C (0.1 C). */
+	return (int32_t)((raw_reg & 0xFFFU) << 20) >> 20;
+}
+
 void
 wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                       const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
@@ -312,7 +322,8 @@ wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
 	for (uint32_t d = 0U; d < num_domains; d++) {
 		uint32_t cnt = domains[d].opp_count;
 		g->max_idx[d] = (cnt > 0U) ? (cnt - 1U) : 0U;
-		g->min_idx[d] = (cnt >= 4U) ? ((cnt * 55U) / 100U) : 0U;
+		/* fix13: Cool idle floor (~28% OPP ~1.0-1.4 GHz) preserves full thermal headroom for bursts. */
+		g->min_idx[d] = (cnt >= 4U) ? ((cnt * 28U) / 100U) : 0U;
 		g->cur_idx[d] = domains[d].cur_idx;
 		if (g->cur_idx[d] > g->max_idx[d]) g->cur_idx[d] = g->max_idx[d];
 	}
@@ -332,24 +343,58 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 	if (!g || !domains || !desired_idx_out) return;
 	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
 
+	const bool screen_off = (thermal_flags & WUJI_THERM_SCREEN_OFF) != 0U;
+
 	if (touch_events != g->last_touch_ev) {
 		g->last_touch_ev = touch_events;
-		g->touch_hold_until_ms = now_ms + 2500ULL;
-		g->boost_count++;
-	}
-	if (gpu_submits != g->last_gpu_hint) {
-		g->last_gpu_hint = gpu_submits;
-		g->gpu_hold_until_ms = now_ms + 1000ULL;
+		if (!screen_off) {
+			g->touch_hold_until_ms = now_ms + 1500ULL;
+			g->boost_count++;
+		}
 	}
 
-	bool touch_active = (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
-	bool gpu_active   = (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
-	bool therm_emerg  = ((thermal_flags & WUJI_THERM_EMERGENCY) != 0U) || (gpu_temp_dc >= 920);
-	bool therm_limit  = ((thermal_flags & WUJI_THERM_LIMITED) != 0U)   || (gpu_temp_dc >= 800);
+	/* fix13: Sliding-window GPU submit rate detector.
+	 * Idle iPadOS Clock widget ticks at ~12-13 submits/sec; holding peak clocks on every submit
+	 * baked the SoC at 59 C idle and forced thermal throttling on scroll. Only boost on genuine
+	 * animation/rendering bursts (>= 8 submits immediately or >= 24 submits/sec over 250 ms). */
+	if (g->gpu_win_start_ms == 0ULL || now_ms < g->gpu_win_start_ms) {
+		g->gpu_win_start_ms      = now_ms;
+		g->gpu_win_start_submits = gpu_submits;
+		g->last_gpu_hint         = gpu_submits;
+	} else {
+		uint32_t delta = gpu_submits - g->gpu_win_start_submits;
+		uint64_t dt    = now_ms - g->gpu_win_start_ms;
+		g->last_gpu_hint = gpu_submits;
+		if (delta >= 8U) {
+			uint64_t rate = (dt > 0ULL) ? ((uint64_t)delta * 1000ULL) / dt : ((uint64_t)delta * 4U);
+			g->gpu_rate_hz = (rate > 10000ULL) ? 10000U : (uint32_t)rate;
+			if (!screen_off) {
+				g->gpu_hold_until_ms = now_ms + 400ULL;
+			}
+			g->gpu_win_start_ms      = now_ms;
+			g->gpu_win_start_submits = gpu_submits;
+		} else if (dt >= 250ULL) {
+			uint64_t rate = ((uint64_t)delta * 1000ULL) / dt;
+			g->gpu_rate_hz = (uint32_t)rate;
+			if (rate >= 24ULL && !screen_off) {
+				g->gpu_hold_until_ms = now_ms + 400ULL;
+			}
+			g->gpu_win_start_ms      = now_ms;
+			g->gpu_win_start_submits = gpu_submits;
+		}
+	}
+
+	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
+	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
+	bool therm_emerg  = ((thermal_flags & WUJI_THERM_EMERGENCY) != 0U) || (gpu_temp_dc >= 900);
+	bool therm_hot    = (gpu_temp_dc >= 850);
+	bool therm_limit  = ((thermal_flags & WUJI_THERM_LIMITED) != 0U)   || (gpu_temp_dc >= 780);
+
+	const bool can_step_down = (now_ms >= g->last_step_down_ms + 120ULL);
 
 	for (uint32_t d = 0U; d < num_domains; d++) {
 		uint32_t top = g->max_idx[d];
-		uint32_t flr = g->min_idx[d];
+		uint32_t flr = screen_off ? 0U : g->min_idx[d];
 		uint32_t cur = g->cur_idx[d];
 		uint32_t want = cur;
 
@@ -364,8 +409,10 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 				uint32_t hi = (top * 9U + 9U) / 10U;
 				want = (cur > hi) ? cur : hi;
 			} else {
-				if (now_ms >= g->last_step_down_ms + 200ULL && cur > flr) {
+				if (can_step_down && cur > flr) {
 					want = cur - 1U;
+				} else if (cur < flr) {
+					want = flr;
 				}
 			}
 		}
@@ -373,7 +420,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 		if (therm_emerg) {
 			uint32_t cap = (top * 55U) / 100U;
 			if (want > cap) want = cap;
-		} else if (therm_limit && !touch_active) {
+		} else if (therm_hot || (therm_limit && !touch_active)) {
 			uint32_t cap = (d == 0U) ? ((top * 78U) / 100U) : ((top * 72U) / 100U);
 			if (want > cap) want = cap;
 		}
@@ -382,7 +429,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 		desired_idx_out[d] = want;
 	}
 
-	if (!touch_active && !gpu_active && now_ms >= g->last_step_down_ms + 200ULL) {
+	if (!touch_active && !gpu_active && can_step_down) {
 		g->last_step_down_ms = now_ms;
 	}
 }

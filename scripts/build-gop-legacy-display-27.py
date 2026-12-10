@@ -190,6 +190,7 @@ PROTOTYPES = abi.get('prototypes', {
     'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
+    'requestPowerChange': 'IOReturn requestPowerChange(uint32_t,void *)',
 })
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
@@ -286,43 +287,6 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Original 24A446 instance size");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
-obj = OUT / 'NativeLegacyDisplay.o'
-raw = obj.read_bytes()
-symbols = object_symbols(raw)
-compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots))
-require(all(compiled), f'Exact owned {len(slots)}-entry NativeLegacyDisplay vtable')
-for i, (name, word) in enumerate(compiled):
-    require(word >> 63 and (word >> 48) & 1 and (word >> 49) & 3 == 0 and ((word >> 32) & 0xffff) == slots[i][1],
-            f'Slot {i} ({name}) PAC diversity mismatch (want {slots[i][1]:#x})')
-
-family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
-bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
-owned = []
-for i, (name, _) in enumerate(compiled):
-    if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
-        owned.append(i)
-    elif '25IOMobileFramebufferLegacy' in name:
-        require(i not in pure, f'Unresolved abstract display slot {i}')
-        bindings[name] = slots[i][0] + slide
-    else:
-        require(i < BASE and slots[i][0] not in family, f'Slot {i} ({name}) not inherited unchanged')
-require(pure <= set(owned), 'Every abstract IOMobileFramebufferLegacy slot must be implemented')
-undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
-require(undefined <= set(bindings), 'Unbound display imports: ' + ', '.join(sorted(undefined - set(bindings))))
-
-sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
-
-disp_bind_objs = emit_pac_bindings(
-    'display', bindings,
-    {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}, sdk
-)
-late_disp = OUT / 'NativeLegacyDisplay.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late_disp])
-
-
 # ==============================================================================
 # 2. Compiler helpers matching XNU's arm64e kernel build record
 # ==============================================================================
@@ -372,6 +336,157 @@ def compile_c(src, dst, extra=()):
             '-Wno-missing-designated-field-initializers', '-Wno-deprecated-volatile', '-Wno-unused-function', '-Wno-overloaded-virtual',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
     run(cmd, cwd=rec_c['directory'])
+
+# Patch a Wuji copy of NativeLegacyDisplay.cpp (leaves upstream UniXNU checkout clean):
+#   - Override slot 241 (requestPowerChange) -> wuji_display_power_changed() for instant sleep/wake backlight.
+#   - Redirect direct scanout (dpu-scanout=1/2) from hardcoded SM8550 DPU 9.2 (0xae01000) to SM8850 DPU 13.0
+#     (wuji_dpu_direct.cpp) with fail-safe auto-rollback to fb-gpu=1.
+gop_dir = ROOT / 'drivers/GopFramebuffer'
+disp_text = (gop_dir / 'NativeLegacyDisplay.cpp').read_text()
+disp_patches = [
+    (
+        'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);',
+        'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n'
+        'extern "C" void wuji_display_power_changed(uint32_t state,int32_t status);\n'
+        'extern "C" bool wuji_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride,uint32_t mode);\n'
+        'extern "C" bool wuji_dpu_flip(uint32_t iova,uint32_t stride);\n'
+        'extern "C" bool wuji_dpu_flush_pending(uint32_t *raw_flush);\n'
+        'extern "C" bool wuji_dpu_faulted(void);\n'
+        'extern "C" uint32_t wuji_dpu_vig0_addr(void);\n'
+        'extern "C" uint32_t wuji_dpu_panel_iova(void);\n'
+        'extern "C" uint32_t wuji_dpu_panel_stride(void);'
+    ),
+    (
+        '    IOMemoryMap *mdpMap=nullptr;\n    volatile uint32_t *mdp=nullptr;\n',
+        ''
+    ),
+    (
+        '        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)',
+        '        if(!directBoot && directSlots[entry].iova && wuji_dpu_vig0_addr()==directSlots[entry].iova)'
+    ),
+    (
+        '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
+        ''
+    ),
+    (
+        '    void startDirect() {\n'
+        '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+        '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+        '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+        '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+        '        if(memory)memory->release();\n'
+        '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+        '        IOWorkLoop *loop=getWorkLoop();\n'
+        '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+        '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+        '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+        '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+        '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+        '            return;\n'
+        '        }\n'
+        '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());',
+        '    void startDirect() {\n'
+        '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+        '        if(mode<1 || !primary)return;\n'
+        '        PE_Video v={};uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);\n'
+        '        if(PE_current_console(&v) || !wuji_dpu_direct_start(v.v_baseAddr,dw,dh,uint32_t(v.v_rowBytes),mode))return;\n'
+        '        if(mode<2 || !(native_ufs_dpu_state>>31))return;\n'
+        '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+        '        IOWorkLoop *loop=getWorkLoop();\n'
+        '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+        '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+        '        if(!directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+        '            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+        '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+        '            return;\n'
+        '        }'
+    ),
+    (
+        '    void flip(uint32_t iova,uint32_t stride) {\n'
+        '        shownStride=stride;\n'
+        '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+        '        __asm__ volatile("dsb sy" ::: "memory");\n'
+        '        mdp[kCtlFlush/4]=0x3;\n'
+        '        __asm__ volatile("dsb sy" ::: "memory");\n'
+        '    }',
+        '    void flip(uint32_t iova,uint32_t stride) {\n'
+        '        shownStride=stride;\n'
+        '        if(!wuji_dpu_flip(iova,stride)){directOn=false;directBoot=true;shownSlot=-1;}\n'
+        '    }'
+    ),
+    (
+        '            fenceTimer->setTimeoutUS(12000);',
+        '            fenceTimer->setTimeoutUS(1000);'
+    ),
+    (
+        '        const uint32_t flush=mdp[kCtlFlush/4];\n'
+        '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
+        '        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;',
+        '        uint32_t flush=0;\n'
+        '        const bool pending=wuji_dpu_flush_pending(&flush), late=ns>=50000000ull;\n'
+        '        if(wuji_dpu_faulted()){directOn=false;directBoot=true;shownSlot=-1;}\n'
+        '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);'
+    ),
+    (
+        '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
+        '        flip(wuji_dpu_panel_iova(),wuji_dpu_panel_stride());directBoot=true;shownSlot=-1;'
+    ),
+    (
+        '        IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);\n'
+        '        native_legacy_pm_observed(4,status,ordinal);return status;\n'
+        '    }',
+        '        IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);\n'
+        '        native_legacy_pm_observed(4,status,ordinal);return status;\n'
+        '    }\n'
+        '    IOReturn requestPowerChange(uint32_t state,void *arg) override {\n'
+        '        IOReturn status=IOMobileFramebufferLegacy::requestPowerChange(state,arg);\n'
+        '        wuji_display_power_changed(state,int32_t(status));\n'
+        '        return status;\n'
+        '    }'
+    ),
+]
+for old_s, new_s in disp_patches:
+    require(disp_text.count(old_s) == 1, f'NativeLegacyDisplay patch anchor mismatch: {old_s[:80]!r}')
+    disp_text = disp_text.replace(old_s, new_s, 1)
+disp_src = OUT / 'NativeLegacyDisplay.cpp'
+disp_src.write_text(disp_text)
+compile_cpp(disp_src, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop_dir)))
+obj = OUT / 'NativeLegacyDisplay.o'
+raw = obj.read_bytes()
+symbols = object_symbols(raw)
+compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots))
+require(all(compiled), f'Exact owned {len(slots)}-entry NativeLegacyDisplay vtable')
+for i, (name, word) in enumerate(compiled):
+    require(word >> 63 and (word >> 48) & 1 and (word >> 49) & 3 == 0 and ((word >> 32) & 0xffff) == slots[i][1],
+            f'Slot {i} ({name}) PAC diversity mismatch (want {slots[i][1]:#x})')
+
+family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
+bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
+owned = []
+for i, (name, _) in enumerate(compiled):
+    if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
+        owned.append(i)
+    elif '25IOMobileFramebufferLegacy' in name:
+        require(i not in pure, f'Unresolved abstract display slot {i}')
+        bindings[name] = slots[i][0] + slide
+    else:
+        require(i < BASE and slots[i][0] not in family, f'Slot {i} ({name}) not inherited unchanged')
+require(pure <= set(owned), 'Every abstract IOMobileFramebufferLegacy slot must be implemented')
+undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
+require(undefined <= set(bindings), 'Unbound display imports: ' + ', '.join(sorted(undefined - set(bindings))))
+
+sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+
+disp_bind_objs = emit_pac_bindings(
+    'display', bindings,
+    {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}, sdk
+)
+late_disp = OUT / 'NativeLegacyDisplay.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late_disp])
+
+
 
 
 # ==============================================================================
@@ -434,15 +549,7 @@ extern "C" {
     void boot_progress_stage(const char *) {}
     int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
 
-    /* Strong definitions for NativeLegacyDisplay.cpp weak_import optional GPU/DPU/trace hooks. */
-    bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
-    bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
-    bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return false; }
-    void native_adreno_register_display_wake(void (*)(void *), void *) {}
-    void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
-    void native_adreno_disarm_display_watch(void) {}
-    uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
-    volatile uint32_t native_ufs_dpu_state = 0;
+    /* GPU fence hooks are strongly defined in Adreno830Start.cpp; DPU scanout hooks in wuji_dpu_direct.cpp. */
     int native_gpu_trace_enabled(void) { return 0; }
     void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
     /* Override NativeLegacyDisplay.cpp weak refresh rate (Y700 RM693A0 120 Hz) to eliminate N_WEAK_DEF. */
@@ -468,12 +575,12 @@ board_objs = [
     ks_late, gop_late,
 ]
 
-for stem in ('wuji_legacy_display_probe', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io'):
+for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io'):
     dst = OUT / f'{stem}.o'
     compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
     board_objs.append(dst)
 
-for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes'):
+for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes', 'wuji_dpu_direct_proto'):
     dst = OUT / f'{stem}.o'
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)

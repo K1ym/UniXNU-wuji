@@ -39,7 +39,7 @@ static const char wuji_launch_policy_lite_jobs[] =
     "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
-    "com.apple.cameracaptured";
+    "com.apple.cameracaptured,com.apple.fskitd,com.apple.aonsensed";
 /* lite=2 also disables the icon service (icons lose their artwork; diagnosis only). */
 static const char wuji_launch_policy_lite2_jobs[] = "com.apple.iconservices.iconservicesagent";
 

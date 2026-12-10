@@ -102,6 +102,18 @@ struct wuji_scmi_transport {
 	            uint32_t *rx_words, uint32_t rx_cap, uint32_t *rx_nwords);
 };
 
+/* SM8850 (canoe_v2.dts) CPU cluster TSENS blocks (qcom,tsens-v2, status regs at +0xa0 + 4*i) */
+#define WUJI_TSENS1_PA                0x0C22A000ULL /* dom0 (Perf 6x Oryon): 12 sensors */
+#define WUJI_TSENS1_COUNT             12U
+#define WUJI_TSENS3_PA                0x0C22C000ULL /* dom1 (Prime 2x Oryon): 4 sensors */
+#define WUJI_TSENS3_COUNT             4U
+#define WUJI_TSENS_STATUS_OFF         0x00A0U
+#define WUJI_TSENS_VALID_BIT          (1U << 21)
+#define WUJI_TSENS_INVALID_DC         (-1000)
+
+/* Thermal / power hint bits passed in thermal_flags to wuji_cpufreq_gov_step() */
+#define WUJI_THERM_SCREEN_OFF         (1U << 8)
+
 struct wuji_cpufreq_gov {
 	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto (default) */
 	uint32_t last_touch_ev;
@@ -109,6 +121,9 @@ struct wuji_cpufreq_gov {
 	uint64_t touch_hold_until_ms;
 	uint64_t gpu_hold_until_ms;
 	uint64_t last_step_down_ms;
+	uint64_t gpu_win_start_ms;
+	uint32_t gpu_win_start_submits;
+	uint32_t gpu_rate_hz;
 	uint32_t boost_count;
 	uint32_t set_ok;
 	uint32_t set_err;
@@ -146,6 +161,7 @@ int      wuji_scmi_perf_describe_fc(const struct wuji_scmi_transport *tr, uint32
                                     uint32_t message_id, struct wuji_scmi_fastchannel *fc_out,
                                     int32_t *scmi_status_out);
 
+int32_t  wuji_tsens_decode_status(uint32_t raw_reg);
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
                                uint32_t num_domains);

@@ -46,6 +46,7 @@ extern "C" {
 /* --- Verified SM8850 SMMU Stream IDs --- */
 #define WUJI_SMMU_SID_USB       0x0040U
 #define WUJI_SMMU_SID_DPU       0x0800U
+#define WUJI_SMMU_SID_DPU_V2    0x1000U /* Live-verified SM8850 TB324ZC DPU SID (SMR slot 2, CB2) */
 #define WUJI_SMMU_SID_PCIE0     0x1400U
 
 /* --- Verified SM8850 TLMM GPIOs (dtbo_a.img[35]) --- */
@@ -78,6 +79,7 @@ extern "C" {
 #define WUJI_DSI_CMD_DMA_MISC        0x0390U
 
 uint16_t wuji_bl_nits_to_dbv(int32_t fixed_nits_16_16, uint32_t max_nits);
+uint16_t wuji_bl_millinits_to_dbv(int32_t milli_nits, uint32_t max_nits);
 size_t   wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]);
 
 /* --- Qualcomm SMEM TOC (v11/v12) Parser --- */

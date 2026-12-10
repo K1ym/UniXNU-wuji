@@ -18,6 +18,11 @@ static void wr_le16(uint8_t *p, uint16_t v) {
 int main(void) {
 	/* 1. Backlight nits <-> 12-bit DBV & RM693A0 inverted DCS 0x51 packet */
 	assert(wuji_bl_nits_to_dbv(0, 500) == 0);
+	assert(wuji_bl_millinits_to_dbv(0, 500) == 0);
+	assert(wuji_bl_millinits_to_dbv(-100, 500) == 0);
+	assert(wuji_bl_millinits_to_dbv(1, 500) == 1);
+	assert(wuji_bl_millinits_to_dbv(250000, 500) == 2048U);
+	assert(wuji_bl_millinits_to_dbv(500000, 500) == 0x0FFFU);
 	assert(wuji_bl_nits_to_dbv(-65536, 500) == 0);
 	assert(wuji_bl_nits_to_dbv(1, 500) == 1); /* never rounds lit panel down to 0 */
 	assert(wuji_bl_nits_to_dbv(500 << 16, 500) == 0x0FFFU);
