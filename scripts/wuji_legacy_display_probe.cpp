@@ -33,6 +33,7 @@ extern "C" void wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *lo
 extern "C" void native_keystore_probe(void);
 extern "C" void wuji_input_schedule_probe(void);
 extern "C" void wuji_usb_cdc_schedule_probe(void);
+extern "C" void wuji_usb_xdci_schedule_probe(void);
 extern "C" void wuji_gpu_boot_autostart(void);
 extern "C" void wuji_cpufreq_schedule_start(void);
 extern "C" void wuji_backlight_schedule_start(void);
@@ -865,6 +866,7 @@ native_legacy_display_late_probe(void)
 {
 	native_keystore_probe();
 	wuji_input_schedule_probe();
+	wuji_usb_xdci_schedule_probe();
 	wuji_usb_cdc_schedule_probe();
 	wuji_gpu_boot_autostart();
 	wuji_cpufreq_schedule_start();

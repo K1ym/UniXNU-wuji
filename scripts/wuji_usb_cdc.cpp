@@ -1033,6 +1033,11 @@ wuji_usb_cdc_probe(void)
 {
 	if (__atomic_exchange_n(&gUsb.started, 1U, __ATOMIC_ACQ_REL) != 0U) return;
 
+	unsigned native_usb = 0U;
+	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) {
+		printf("wuji: usb-cdc: yielding DWC3 to native AppleUSBXDCI (usb=%u)\n", native_usb);
+		return;
+	}
 	unsigned en = 1U;
 	if (PE_parse_boot_argn("wuji-usb-cdc", &en, sizeof(en)) && en == 0U) {
 		printf("wuji: usb: disabled by boot-arg\n");
@@ -1171,6 +1176,8 @@ extern "C" {
 void
 wuji_usb_cdc_schedule_probe(void)
 {
+	unsigned native_usb = 0U;
+	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) return;
 	if (__atomic_exchange_n(&gUsbProbeSched, 1U, __ATOMIC_ACQ_REL) != 0U) return;
 	unsigned delay_ms = 12000U; /* 12s: safe post-UFS/APFS bring-up, 3s before touch SMMU probe */
 	(void)PE_parse_boot_argn("wuji-usb-delay", &delay_ms, sizeof(delay_ms));

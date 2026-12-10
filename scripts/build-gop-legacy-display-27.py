@@ -786,6 +786,90 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_wuji_ufs_block.cpp', ufs_blk_obj, ufs_blk_late])
 board_objs.append(ufs_blk_late)
 
+
+# ==============================================================================
+# 5c. Native AppleUSBXDCI (SM8850 QcomDwc3Xdci + 24A446 arm64e PAC ABI)
+# ==============================================================================
+USB_ABI_PATH = SCRIPTS_DIR / 'usb-xdci-24A446.json'
+require(USB_ABI_PATH.is_file(), f'Missing AppleUSBXDCI ABI fixture: {USB_ABI_PATH}')
+usb_abi = json.loads(USB_ABI_PATH.read_text())
+require(usb_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'USB XDCI fixture kernelcache SHA mismatch')
+usb_slots = [(int(t, 16), int(d, 16)) for t, d in usb_abi['slots']]
+usb_methods = {int(k): v for k, v in usb_abi['methods'].items()}
+usb_pure = {i for i, (t, _) in enumerate(usb_slots) if t == PURE_TARGET}
+usb_out = OUT / 'wuji-usb-xdci'
+usb_out.mkdir(parents=True, exist_ok=True)
+usb_names = ({int(k): v for k, v in usb_abi['macros'].items()} if 'macros' in usb_abi else
+             {179: 'XDCI_KEEP_CONFIGURATIONS', 227: 'XDCI_DESIRED_POWER', 267: 'XDCI_TRANSPORT_ACTIVE', 268: 'XDCI_POWER_ON',
+              269: 'XDCI_POWER_OFF', 270: 'XDCI_PARAMETERS', 275: 'XDCI_CONTROLLER_RESET', 277: 'XDCI_PERIODIC_USAGE',
+              278: 'XDCI_PERIODIC_SET'})
+usb_header = '''// Generated from the reviewed 24A446 AppleUSBXDCI fixture; opaque private storage only.
+#pragma once
+#include <IOKit/IOService.h>
+'''
+for slot, macro in usb_names.items():
+    usb_header += f'#define {macro} {usb_methods[slot]["name"]}\n'
+usb_header += f'''class AppleUSBXDCI : public IOService {{
+ OSDeclareAbstractStructors(AppleUSBXDCI)
+ unsigned char originalPrivate[{usb_abi['instance_size']}-sizeof(IOService)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool terminate(IOOptionBits options=0) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn callPlatformFunction(const OSSymbol *,bool,void *,void *,void *,void *) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+ unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
+ unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+'''
+for i in range(usb_abi.get('base_slots', 168), len(usb_slots)):
+    m = usb_methods[i]
+    suffix = '=0' if i in usb_pure else ''
+    usb_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]}){suffix};\n'
+usb_header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={usb_abi["instance_size"]},"Original AppleUSBXDCI instance size");\n'
+(usb_out / 'OriginalUsbXdciABI.h').write_text(usb_header)
+
+usb_flags = ('-I', str(usb_out), '-I', str(SCRIPTS_DIR))
+usb_xdci_obj = usb_out / 'wuji_usb_xdci.o'
+usb_probe_obj = usb_out / 'wuji_usb_xdci_probe.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_usb_xdci.cpp', usb_xdci_obj, extra=usb_flags)
+compile_cpp(SCRIPTS_DIR / 'wuji_usb_xdci_probe.cpp', usb_probe_obj, extra=usb_flags)
+
+usb_raw = usb_xdci_obj.read_bytes()
+usb_found = object_symbols(usb_raw)
+usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
+usb_vt = '__ZTV12QcomDwc3Xdci'
+usb_entries = object_vtable(usb_raw, usb_found, usb_vt, len(usb_slots))
+require(all(usb_entries), f'{usb_vt}: expected {len(usb_slots)} AppleUSBXDCI entries')
+for i, (name, word) in enumerate(usb_entries):
+    require(word >> 63 and (word >> 48) & 1 and (word >> 49) & 3 == 0 and ((word >> 32) & 0xffff) == usb_slots[i][1],
+            f'{usb_vt} slot {i} ({name}) PAC diversity mismatch (want {usb_slots[i][1]:#x})')
+    if '12AppleUSBXDCI' in name:
+        require(i not in usb_pure, f'{usb_vt} slot {i} ({name}) implements an abstract original slot')
+        require(usb_bindings.setdefault(name, usb_slots[i][0] + slide) == usb_slots[i][0] + slide, f'{name}: one original address')
+    elif not name.startswith(('__ZN12QcomDwc3Xdci', '__ZNK12QcomDwc3Xdci')):
+        require(i < usb_abi.get('base_slots', 168), f'{usb_vt} slot {i} ({name}) not inherited from IOService')
+usb_slot_by_div = {d: i for i, (_, d) in enumerate(usb_slots)}
+for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXDCI' in n} - set(usb_bindings)):
+    slot = usb_slot_by_div.get(discriminator(name[1:]))
+    require(slot is not None and slot not in usb_pure, f'{name}: unresolved AppleUSBXDCI concrete slot')
+    usb_bindings[name] = usb_slots[slot][0] + slide
+
+usb_bind_objs = emit_pac_bindings(
+    'usb', usb_bindings,
+    {'__ZN12AppleUSBXDCI10gMetaClassE', '__ZTV12AppleUSBXDCI'}, sdk
+)
+usb_xdci_late = usb_out / 'wuji_usb_xdci.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_wuji_usb_xdci.cpp', usb_xdci_obj, usb_xdci_late])
+board_objs += [usb_xdci_late, *usb_bind_objs, usb_probe_obj]
+print(f'USB XDCI: {len(usb_bindings)} original bindings, {usb_vt} matches all {len(usb_slots)} PAC diversities')
+
 # ==============================================================================
 # 6. Archive into libNativeLegacyDisplay.late.a & libNativeLegacyDisplay.a
 # ==============================================================================
