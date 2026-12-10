@@ -224,3 +224,14 @@ uint8_t wuji_vbat_mv_to_percent(uint32_t mv) {
 	}
 	return 100U;
 }
+
+bool wuji_bl_should_wake_on_frame(uint32_t last_dbv, uint32_t sleeping,
+                                  uint64_t zero_ms, uint64_t now_ms, uint64_t debounce_ms) {
+	if (sleeping == 0U && last_dbv != 0U) {
+		return false;
+	}
+	if (zero_ms == 0ULL || now_ms < zero_ms) {
+		return false;
+	}
+	return (now_ms - zero_ms) >= debounce_ms;
+}

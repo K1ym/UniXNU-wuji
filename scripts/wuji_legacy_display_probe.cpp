@@ -509,17 +509,23 @@ static volatile uint32_t gDispPwrOns  = 0U;
 static volatile uint32_t gDispPwrLast = 1U;
 
 extern "C" void
+wuji_display_set_screen_off(bool off)
+{
+	__atomic_store_n(&gDispPwrLast, off ? 0U : 1U, __ATOMIC_RELEASE);
+	if (off) {
+		__atomic_fetch_add(&gDispPwrOffs, 1U, __ATOMIC_RELAXED);
+		__atomic_or_fetch(&pagani_screen_state, 1U, __ATOMIC_RELEASE);
+	} else {
+		__atomic_fetch_add(&gDispPwrOns, 1U, __ATOMIC_RELAXED);
+		__atomic_and_fetch(&pagani_screen_state, ~1U, __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" void
 wuji_display_power_changed(uint32_t state, int32_t status)
 {
 	const bool on = (state != 0U);
-	__atomic_store_n(&gDispPwrLast, state, __ATOMIC_RELEASE);
-	if (on) {
-		__atomic_fetch_add(&gDispPwrOns, 1U, __ATOMIC_RELAXED);
-		__atomic_and_fetch(&pagani_screen_state, ~1U, __ATOMIC_RELEASE);
-	} else {
-		__atomic_fetch_add(&gDispPwrOffs, 1U, __ATOMIC_RELAXED);
-		__atomic_or_fetch(&pagani_screen_state, 1U, __ATOMIC_RELEASE);
-	}
+	wuji_display_set_screen_off(!on);
 	wuji_backlight_display_power(on);
 	wuji_boot_log("wuji-disp: requestPowerChange state=%u status=0x%x screen=%u\r\n",
 	    (unsigned)state, (unsigned)status,

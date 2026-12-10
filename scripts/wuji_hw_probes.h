@@ -143,6 +143,8 @@ void wuji_tlmm_decode_pin(uint32_t cfg_reg, uint32_t io_reg, struct wuji_tlmm_pi
 uint32_t wuji_vadc_code_to_mv(uint16_t raw_code, uint32_t prescale_num, uint32_t prescale_den);
 uint32_t wuji_adc5_gen4_code_to_vph_mv(uint16_t raw_code);
 uint8_t  wuji_vbat_mv_to_percent(uint32_t mv);
+bool     wuji_bl_should_wake_on_frame(uint32_t last_dbv, uint32_t sleeping,
+                                      uint64_t zero_ms, uint64_t now_ms, uint64_t debounce_ms);
 
 #ifdef __cplusplus
 }

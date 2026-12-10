@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8850 (Lenovo Legion Y700 Wuji / TB324ZC) DPU 13.0 Zero-Copy Direct Scanout via Display SMMU.
+// SM8850 (Lenovo Legion Y700 Wuji / TB324ZC) DPU 13.0 Zero-Copy Direct Scanout + 120 Hz Autoref.
+// fix15:
+//   - Decouple 120 Hz INTF1 TEAR_AUTOREF unlock (0x80000002 -> 0x80000001) so it works whenever
+//     dpu-scanout>=1 and dpu-autoref=1, even without SMMU direct scanout.
+//   - Never modify UEFI's low CB2 in place: allocate a fresh high unused HLOS context bank
+//     (< ncb - 1, matching proven-working wuji_usb_xdci.cpp), program it offline with AArch64
+//     T0SZ=28 / ASID=0 / L1[3] 1 GiB identity block + L1[2] 4x32 MiB L2/L3 slots, use
+//     CB_TLBIASID (0x610) + CB_TLBSYNC (0x7F0)=1 (NEVER CB_TLBIALL 0x618!), verify SCTLR
+//     readback, then atomically switch S2CR[smrIdx] -> newBank (1-write atomic rollback to CB2).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -60,7 +68,8 @@ void cleanRange(uintptr_t va, size_t size) {
 }
 
 struct WujiDpuState {
-	MapWin mdss, gr0, gr1, cb;
+	MapWin mdss, smmu;
+	uintptr_t cbVa = 0;
 	IOBufferMemoryDescriptor *ptBuf = nullptr;
 	uintptr_t ptVa = 0;
 	uint64_t  ptPa = 0;
@@ -68,15 +77,16 @@ struct WujiDpuState {
 	uint32_t  stride = 6400U;
 	uint32_t  width = 1600U;
 	uint32_t  height = 2560U;
-	uint32_t  bank = 0U;
+	uint32_t  oldBank = 0U;
+	uint32_t  newBank = 0U;
 	uint32_t  smrIdx = 0U;
+	uint32_t  oldS2cr = 0U;
 	int       ctlIdx = -1;
 	uint32_t  ctlOff = WUJI_DPU_CTL_BASE;
 	uint32_t  flushMask = WUJI_DPU_FLUSH_VIG01;
 	bool      needCtlStart = false;
 	int       intfIdx = -1;
 	uint32_t  intfOff = WUJI_DPU_INTF_BASE;
-	bool      va64 = false;
 	bool      live = false;
 	bool      tried = false;
 	uint32_t  faults = 0U;
@@ -84,17 +94,19 @@ struct WujiDpuState {
 	uint32_t  hwHzBefore = 0U;
 	uint32_t  hwHzAfter = 0U;
 	uint32_t  autorefReg = 0U;
-	uint32_t  found[8] = {};
 	char      status[256] = "not-started";
 	char      census[384] = "";
 } gDpu;
 
 static const uint32_t kVigRec0[2] = { WUJI_DPU_VIG0_REC0, WUJI_DPU_VIG1_REC0 };
 
-void tlbAll(void) {
-	wr(gDpu.cb.va, 0x618U, 0U);
-	wr(gDpu.cb.va, 0x7F0U, 0U);
-	for (int i = 0; i < 1000 && (rd(gDpu.cb.va, 0x7F4U) & 1U); ++i) {
+/* SM8850 QSMMU-v500 (annibale): strictly CB_TLBIASID (0x610) + CB_TLBSYNC (0x7F0)=1.
+ * NEVER write CB_TLBIALL (0x618)! Matches proven wuji_usb_xdci.cpp & A830Smmu.cpp. */
+void tlbInvalidate(uintptr_t cbVa) {
+	if (!cbVa) return;
+	wr(cbVa, WUJI_DPU_SMMU_CB_TLBIASID, WUJI_DPU_SMMU_ASID);
+	wr(cbVa, WUJI_DPU_SMMU_CB_TLBSYNC, 1U);
+	for (int i = 0; i < 1000 && (rd(cbVa, WUJI_DPU_SMMU_CB_TLBSTATUS) & 1U); ++i) {
 		IODelay(10);
 	}
 }
@@ -124,17 +136,17 @@ bool waitFlushClear(uint32_t mask, int maxLoops500Us) {
 	return (rd(gDpu.mdss.va, gDpu.ctlOff + WUJI_DPU_CTL_FLUSH) & mask) == 0U;
 }
 
+/* 1-write atomic rollback: restore S2CR[smrIdx] to UEFI's untouched oldBank (CB2),
+ * then shut down our private high bank (newBank). */
 void bankBack(void) {
-	if (!gDpu.cb.va) return;
-	wr(gDpu.cb.va, 0x00U, gDpu.found[6]);
-	tlbAll();
-	wr(gDpu.cb.va, 0x58U, rd(gDpu.cb.va, 0x58U));
-	wr(gDpu.cb.va, 0x20U, gDpu.found[1]);
-	wr(gDpu.cb.va, 0x24U, gDpu.found[2]);
-	wr(gDpu.cb.va, 0x30U, gDpu.found[3]);
-	wr(gDpu.cb.va, 0x38U, gDpu.found[4]);
-	wr(gDpu.cb.va, 0x3CU, gDpu.found[5]);
-	if (gDpu.va64) wr(gDpu.cb.va, 0x10U, gDpu.found[0]);
+	if (gDpu.smmu.va) {
+		wr(gDpu.smmu.va, 0xC00U + 4U * gDpu.smrIdx, gDpu.oldS2cr);
+	}
+	if (gDpu.cbVa) {
+		wr(gDpu.cbVa, 0x00U, 0U);
+		tlbInvalidate(gDpu.cbVa);
+		wr(gDpu.cbVa, 0x58U, rd(gDpu.cbVa, 0x58U));
+	}
 }
 
 bool probeFlushMode(uint32_t *lastFlushOut) {
@@ -163,6 +175,35 @@ bool probeFlushMode(uint32_t *lastFlushOut) {
 	return false;
 }
 
+void maybeUnlockAutoref120(void) {
+	if (gDpu.intfIdx < 0 || !gDpu.mdss.va) return;
+	uint32_t arArg = 1U;
+	(void)PE_parse_boot_argn("dpu-autoref", &arArg, sizeof(arArg));
+	const uint32_t ar0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
+	gDpu.autorefReg = ar0;
+	const uint32_t bf0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+	IOSleep(100);
+	const uint32_t bf1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+	gDpu.hwHzBefore = (bf1 - bf0) * 10U;
+	gDpu.hwHzAfter  = gDpu.hwHzBefore;
+	if (arArg == 1U && (ar0 & 0x80000000U) != 0U && (ar0 & 0xFFFFU) > 1U) {
+		wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, 0x80000001U);
+		const uint32_t af0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+		IOSleep(100);
+		const uint32_t af1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
+		if (af1 <= af0) {
+			wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, ar0);
+			wuji_boot_log("wuji-dpu: 120Hz autoref reverted (ar0=0x%x af=%u->%u)\r\n",
+			    ar0, af0, af1);
+		} else {
+			gDpu.autorefReg = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
+			gDpu.hwHzAfter  = (af1 - af0) * 10U;
+			wuji_boot_log("wuji-dpu: 120Hz autoref ACTIVE (0x%x->0x%x hwHz=%u->%u)\r\n",
+			    ar0, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		}
+	}
+}
+
 } /* namespace */
 
 extern "C" bool
@@ -178,7 +219,7 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 	gDpu.stride = stride;
 
 	if (!mapMmio(gDpu.mdss, WUJI_DPU_MDSS_PA, WUJI_DPU_MDSS_SIZE) ||
-	    !mapMmio(gDpu.gr0, WUJI_DPU_SMMU_PA, 0x1000ULL)) {
+	    !mapMmio(gDpu.smmu, WUJI_DPU_SMMU_PA, WUJI_DPU_SMMU_SIZE)) {
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:mmio-map");
 		wuji_boot_log("wuji-dpu: REFUSED MMIO map failed\r\n");
 		return false;
@@ -228,99 +269,97 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 		gDpu.ctlOff = WUJI_DPU_CTL_BASE + (uint32_t)gDpu.ctlIdx * WUJI_DPU_CTL_STEP;
 	}
 
-	size_t cpos = 0U;
-	int cw = snprintf(gDpu.census, sizeof(gDpu.census),
-	    "V0=%x/s%u/sz%x/xy%x V1=%x/s%u/xy%x ctl=%d",
-	    vig[0].addr, vig[0].stride & 0xFFFFU, vig[0].size, vig[0].xy,
-	    vig[1].addr, vig[1].stride & 0xFFFFU, vig[1].xy, gDpu.ctlIdx);
-	if (cw > 0) cpos = (size_t)cw < sizeof(gDpu.census) ? (size_t)cw : sizeof(gDpu.census) - 1U;
-	for (unsigned c = 0U; c < 4U && cpos + 44U < sizeof(gDpu.census); ++c) {
-		if (ctls[c].top || ctls[c].intf_active || ctls[c].fetch_active || ctls[c].layer0) {
-			cw = snprintf(gDpu.census + cpos, sizeof(gDpu.census) - cpos,
-			    " C%u(t=%x,ia=%x,fa=%x,l0=%x)",
-			    c, ctls[c].top, ctls[c].intf_active, ctls[c].fetch_active, ctls[c].layer0);
-			if (cw > 0) cpos += (size_t)cw;
+	/* Read-only SMMU geometry & existing display bank census */
+	const uint32_t id0 = rd(gDpu.smmu.va, 0x20U);
+	const uint32_t id1 = rd(gDpu.smmu.va, 0x24U);
+	const uint32_t nsmr = id0 & 0xFFU;
+	const uint32_t ncb  = id1 & 0xFFU;
+	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
+	const uint32_t numpage = 1U << (((id1 >> 28) & 7U) + 1U);
+	const bool smmuGeomOk = ((id1 >> 31) == 0U && nsmr > 0U && ncb >= 3U && ncb <= 128U &&
+	    numpage <= 128U && (uint64_t)(numpage + ncb) * page <= WUJI_DPU_SMMU_SIZE);
+
+	uint32_t smrs[128] = {}, s2crs[128] = {}, sctlrs[128] = {};
+	const uint32_t scan = (nsmr < 128U) ? nsmr : 128U;
+	uint32_t smrIdx = ~0U, oldS2cr = 0U, oldBank = ~0U;
+	uint32_t oldCbar = 0U, oldCba2r = 0U, oldSctlr = 0U;
+	if (smmuGeomOk) {
+		for (uint32_t i = 0U; i < scan; ++i) {
+			smrs[i]  = rd(gDpu.smmu.va, 0x800U + 4U * i);
+			s2crs[i] = rd(gDpu.smmu.va, 0xC00U + 4U * i);
+		}
+		for (uint32_t b = 0U; b < ncb; ++b) {
+			sctlrs[b] = rd(gDpu.smmu.va, (numpage + b) * page);
+		}
+		oldBank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, WUJI_DPU_SMMU_SID, &smrIdx, &oldS2cr);
+		if (oldBank == ~0U) {
+			oldBank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, WUJI_DPU_SMMU_SID_ALT, &smrIdx, &oldS2cr);
+		}
+		if (oldBank < ncb) {
+			oldCbar  = rd(gDpu.smmu.va, 0x1000U + 4U * oldBank);
+			oldCba2r = rd(gDpu.smmu.va, 0x1800U + 4U * oldBank);
+			oldSctlr = sctlrs[oldBank];
 		}
 	}
-	if (gDpu.intfIdx >= 0 && cpos + 48U < sizeof(gDpu.census)) {
-		int ii = gDpu.intfIdx;
-		snprintf(gDpu.census + cpos, sizeof(gDpu.census) - cpos,
-		    " I%d(f=%u->%u,p=%x->%x,ar=%x)",
-		    ii, if_f0[ii], if_f1[ii], if_p0[ii] & 0xFFFFU, if_p1[ii] & 0xFFFFU, if_ar[ii]);
+
+	size_t cpos = 0U;
+	int cw = snprintf(gDpu.census, sizeof(gDpu.census),
+	    "V0=%x/s%u/sz%x/xy%x V1=%x/s%u/xy%x ctl=%d cb%u(%x/%x/%x)",
+	    vig[0].addr, vig[0].stride & 0xFFFFU, vig[0].size, vig[0].xy,
+	    vig[1].addr, vig[1].stride & 0xFFFFU, vig[1].xy, gDpu.ctlIdx,
+	    oldBank < ncb ? oldBank : 999U, oldCbar, oldCba2r, oldSctlr);
+	if (cw > 0) cpos = ((size_t)cw < sizeof(gDpu.census)) ? (size_t)cw : sizeof(gDpu.census) - 1U;
+	if (gDpu.intfIdx >= 0 && cpos + 40U < sizeof(gDpu.census)) {
+		const int i = gDpu.intfIdx;
+		cw = snprintf(gDpu.census + cpos, sizeof(gDpu.census) - cpos,
+		    " I%d(f=%u->%u,p=%x->%x,ar=%x)", i, if_f0[i], if_f1[i], if_p0[i], if_p1[i], if_ar[i]);
+		if (cw > 0) cpos += ((size_t)cw < sizeof(gDpu.census) - cpos) ? (size_t)cw : 0U;
 	}
 	wuji_boot_log("wuji-dpu: census %s\r\n", gDpu.census);
 
+	/* Step 1 (independent of SMMU): unlock 120 Hz hardware OLED autorefresh (0x80000002 -> 0x80000001). */
+	maybeUnlockAutoref120();
+
 	if (mode < 2U) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "census-only(mode=%u)", mode);
+		snprintf(gDpu.status, sizeof(gDpu.status), "census-only(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		return false;
 	}
 
-	if (panel_pa != 0xFC800000ULL || !wuji_dpu_validate_vig_pair(width, height, stride, (uint32_t)panel_pa, vig)) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:vig-mismatch");
+	if (!wuji_dpu_validate_vig_pair(width, height, stride, gDpu.panel, vig)) {
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:vig-mismatch(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		wuji_boot_log("wuji-dpu: REFUSED VIG geometry mismatch (want pa=%#llx %ux%u s=%u)\r\n",
 		    (unsigned long long)panel_pa, width, height, stride);
 		return false;
 	}
 	if (gDpu.ctlIdx < 0) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-active-ctl");
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-active-ctl(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		wuji_boot_log("wuji-dpu: REFUSED no active CTL0..5 found\r\n");
 		return false;
 	}
-
-	const uint32_t id0 = rd(gDpu.gr0.va, 0x20U);
-	const uint32_t id1 = rd(gDpu.gr0.va, 0x24U);
-	const uint32_t nsmr = id0 & 0xFFU;
-	const uint32_t ncb  = id1 & 0xFFU;
-	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
-	const uint32_t numpage = 1U << (((id1 >> 28) & 7U) + 1U);
-
-	uint32_t smrs[128] = {}, s2crs[128] = {};
-	const uint32_t scan = (nsmr < 128U) ? nsmr : 128U;
-	for (uint32_t i = 0U; i < scan; ++i) {
-		smrs[i]  = rd(gDpu.gr0.va, 0x800U + 4U * i);
-		s2crs[i] = rd(gDpu.gr0.va, 0xC00U + 4U * i);
-	}
-	uint32_t smrIdx = ~0U, s2cr = 0U;
-	uint16_t usedSid = WUJI_DPU_SMMU_SID;
-	uint32_t bank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, usedSid, &smrIdx, &s2cr);
-	if (bank == ~0U) {
-		usedSid = WUJI_DPU_SMMU_SID_ALT;
-		bank = wuji_dpu_find_smr_bank(smrs, s2crs, scan, ncb, usedSid, &smrIdx, &s2cr);
-	}
-	if (bank == ~0U) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-smr-sid0x800");
-		wuji_boot_log("wuji-dpu: REFUSED no unique SMR for SID=0x%x/0x%x (nsmr=%u ncb=%u)\r\n",
-		    WUJI_DPU_SMMU_SID, WUJI_DPU_SMMU_SID_ALT, nsmr, ncb);
-		return false;
-	}
-	(void)usedSid;
-	gDpu.bank   = bank;
-	gDpu.smrIdx = smrIdx;
-
-	if (!mapMmio(gDpu.gr1, WUJI_DPU_SMMU_PA + page, 0x1000ULL) ||
-	    !mapMmio(gDpu.cb, WUJI_DPU_SMMU_PA + (uint64_t)(numpage + bank) * page, 0x1000ULL)) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:cb%u-map", bank);
-		wuji_boot_log("wuji-dpu: REFUSED CB%u map failed\r\n", bank);
+	if (!smmuGeomOk || oldBank >= ncb) {
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-smr(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: REFUSED no unique SMR for SID=0x%x (geom=%d nsmr=%u ncb=%u)\r\n",
+		    WUJI_DPU_SMMU_SID, smmuGeomOk ? 1 : 0, nsmr, ncb);
 		return false;
 	}
 
-	const uint32_t cbar = rd(gDpu.gr1.va, 4U * bank);
-	gDpu.va64     = (rd(gDpu.gr1.va, 0x800U + 4U * bank) & 1U) != 0U;
-	gDpu.found[0] = rd(gDpu.cb.va, 0x10U);
-	gDpu.found[1] = rd(gDpu.cb.va, 0x20U);
-	gDpu.found[2] = rd(gDpu.cb.va, 0x24U);
-	gDpu.found[3] = rd(gDpu.cb.va, 0x30U);
-	gDpu.found[4] = rd(gDpu.cb.va, 0x38U);
-	gDpu.found[5] = rd(gDpu.cb.va, 0x3CU);
-	gDpu.found[6] = rd(gDpu.cb.va, 0x00U);
-	gDpu.found[7] = rd(gDpu.cb.va, 0x04U);
-
-	if (((cbar >> 16) & 3U) != 1U || (gDpu.found[6] & 1U) != 0U) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:cb%u-cbar=%x-sctlr=%x", bank, cbar, gDpu.found[6]);
-		wuji_boot_log("wuji-dpu: REFUSED CB%u not stage1-off (CBAR=%08x SCTLR=%08x)\r\n",
-		    bank, cbar, gDpu.found[6]);
+	const uint32_t newBank = wuji_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
+	if (newBank >= ncb) {
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-free-cb(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: REFUSED no unused high SMMU bank (ncb=%u)\r\n", ncb);
 		return false;
 	}
+
+	gDpu.oldBank = oldBank;
+	gDpu.newBank = newBank;
+	gDpu.smrIdx  = smrIdx;
+	gDpu.oldS2cr = oldS2cr;
+	gDpu.cbVa    = gDpu.smmu.va + (uintptr_t)(numpage + newBank) * page;
 
 	const uint64_t panelBytes = (uint64_t)stride * height;
 	const uint32_t nPages = wuji_dpu_pt_total_pages(gDpu.panel, panelBytes, nullptr, nullptr);
@@ -330,8 +369,9 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 	    kernel_task,
 	    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIODirectionInOut),
 	    totalBytes, 0x000000FFFFFFF000ULL);
-	if (!gDpu.ptBuf || gDpu.ptBuf->prepare() != kIOReturnSuccess) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:pt-alloc(%u)", nPages);
+	if (!gDpu.ptBuf || gDpu.ptBuf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:pt-alloc(%u)(ar=%x,hwHz=%u->%u)",
+		    nPages, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		wuji_boot_log("wuji-dpu: REFUSED page table alloc failed (%u pages)\r\n", nPages);
 		return false;
 	}
@@ -340,94 +380,89 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 	gDpu.ptVa = reinterpret_cast<uintptr_t>(gDpu.ptBuf->getBytesNoCopy());
 	if (!gDpu.ptPa || !gDpu.ptVa || segLen < totalBytes ||
 	    !wuji_dpu_pt_init_tables(reinterpret_cast<uint64_t *>(gDpu.ptVa), gDpu.ptPa, gDpu.panel, panelBytes)) {
-		snprintf(gDpu.status, sizeof(gDpu.status), "refused:pt-init");
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:pt-init(ar=%x,hwHz=%u->%u)",
+		    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 		wuji_boot_log("wuji-dpu: REFUSED page table init failed (pa=%#llx seg=%llu)\r\n",
 		    (unsigned long long)gDpu.ptPa, (unsigned long long)segLen);
 		return false;
 	}
 	cleanRange(gDpu.ptVa, totalBytes);
 
-	if (gDpu.va64) wr(gDpu.cb.va, 0x10U, WUJI_DPU_SMMU_TCR2_40BIT);
-	wr(gDpu.cb.va, 0x20U, (uint32_t)gDpu.ptPa);
-	wr(gDpu.cb.va, 0x24U, (uint32_t)(gDpu.ptPa >> 32) | (WUJI_DPU_SMMU_ASID << 16));
-	wr(gDpu.cb.va, 0x30U, gDpu.va64 ? WUJI_DPU_SMMU_TCR_32BIT : WUJI_DPU_SMMU_TCR_LPAE);
-	wr(gDpu.cb.va, 0x38U, WUJI_DPU_SMMU_MAIR0);
-	wr(gDpu.cb.va, 0x3CU, 0U);
-	tlbAll();
-	wr(gDpu.cb.va, 0x58U, rd(gDpu.cb.va, 0x58U));
+	/* Configure fresh high context bank COMPLETELY OFFLINE before touching S2CR[smrIdx].
+	 * Uses exact proven register sequence from wuji_usb_xdci.cpp (SM8850 QSMMU-v500). */
+	wr(gDpu.smmu.va, 0x1800U + 4U * newBank, WUJI_DPU_SMMU_CBA2R_VA64);
+	wr(gDpu.smmu.va, 0x1000U + 4U * newBank, WUJI_DPU_SMMU_CBAR_S1_BYP);
+	wr(gDpu.cbVa, 0x10U, WUJI_DPU_SMMU_TCR2_40BIT);
+	wr(gDpu.cbVa, 0x30U, WUJI_DPU_SMMU_TCR_64GB);
+	wr(gDpu.cbVa, 0x20U, (uint32_t)(gDpu.ptPa & 0xFFFFFFFFULL));
+	wr(gDpu.cbVa, 0x24U, (uint32_t)(gDpu.ptPa >> 32));
+	wr(gDpu.cbVa, 0x28U, 0U);
+	wr(gDpu.cbVa, 0x2CU, 0U);
+	wr(gDpu.cbVa, 0x38U, WUJI_DPU_SMMU_MAIR0);
+	wr(gDpu.cbVa, 0x3CU, 0U);
+	tlbInvalidate(gDpu.cbVa);
+	wr(gDpu.cbVa, 0x58U, rd(gDpu.cbVa, 0x58U));
+	wr(gDpu.cbVa, 0x00U, WUJI_DPU_SMMU_SCTLR_ON);
 
+	const uint32_t rbSctlr = rd(gDpu.cbVa, 0x00U);
+	if ((rbSctlr & 1U) == 0U) {
+		wr(gDpu.cbVa, 0x00U, 0U);
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:cb%u-rb=%x(ar=%x,hwHz=%u->%u)",
+		    newBank, rbSctlr, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: REFUSED CB%u SCTLR readback 0x%x (bit0=0)\r\n", newBank, rbSctlr);
+		return false;
+	}
+
+	/* Atomically redirect SMR[smrIdx] (display SID 0x800/0x802) from oldBank (CB2) -> newBank. */
+	const uint32_t newS2cr = (oldS2cr & ~0xFFU) | newBank;
 	const uint32_t f0 = (gDpu.intfIdx >= 0) ? rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES) : 0U;
 	const uint32_t p0 = (gDpu.intfIdx >= 0) ? rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_RDPTR) : 0U;
-	wr(gDpu.cb.va, 0x00U, WUJI_DPU_SMMU_SCTLR_ON);
+	wr(gDpu.smmu.va, 0xC00U + 4U * smrIdx, newS2cr);
+	const uint32_t rbS2cr = rd(gDpu.smmu.va, 0xC00U + 4U * smrIdx);
+	if ((rbS2cr & 0xFFU) != newBank) {
+		bankBack();
+		snprintf(gDpu.status, sizeof(gDpu.status), "refused:s2cr%u-rb=%x(ar=%x,hwHz=%u->%u)",
+		    smrIdx, rbS2cr, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: REFUSED S2CR[%u] readback 0x%x (want cb=%u)\r\n", smrIdx, rbS2cr, newBank);
+		return false;
+	}
 
 	for (int i = 0; i < 100; ++i) {
 		IOSleep(1);
-		if (rd(gDpu.cb.va, 0x58U) & WUJI_DPU_SMMU_FSR_FAULT) break;
+		if (rd(gDpu.cbVa, 0x58U) & WUJI_DPU_SMMU_FSR_FAULT) break;
 	}
-	const uint32_t fsr = rd(gDpu.cb.va, 0x58U);
+	const uint32_t fsr = rd(gDpu.cbVa, 0x58U);
 	const uint32_t f1 = (gDpu.intfIdx >= 0) ? rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES) : 1U;
 	const uint32_t p1 = (gDpu.intfIdx >= 0) ? rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_RDPTR) : 1U;
 	if ((fsr & WUJI_DPU_SMMU_FSR_FAULT) != 0U || (gDpu.intfIdx >= 0 && f1 == f0 && p1 == p0)) {
-		const uint32_t farHi = rd(gDpu.cb.va, 0x64U);
-		const uint32_t farLo = rd(gDpu.cb.va, 0x60U);
+		const uint32_t farHi = rd(gDpu.cbVa, 0x64U);
+		const uint32_t farLo = rd(gDpu.cbVa, 0x60U);
 		bankBack();
-		snprintf(gDpu.status, sizeof(gDpu.status), "reverted:smmu-fsr=%x-far=%x%08x-f=%u->%u",
-		    fsr, farHi, farLo, f0, f1);
-		wuji_boot_log("wuji-dpu: FAULT/STALL after CB%u enable FSR=%08x FAR=%08x%08x f=%u->%u: reverted\r\n",
-		    bank, fsr, farHi, farLo, f0, f1);
+		snprintf(gDpu.status, sizeof(gDpu.status), "reverted:cb%u-fsr=%x-far=%x%08x-f=%u->%u(ar=%x,hwHz=%u->%u)",
+		    newBank, fsr, farHi, farLo, f0, f1, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: FAULT/STALL on CB%u FSR=%08x FAR=%08x%08x f=%u->%u: reverted to CB%u\r\n",
+		    newBank, fsr, farHi, farLo, f0, f1, oldBank);
 		return false;
 	}
 
 	uint32_t flushRem = 0U;
-	if (!probeFlushMode(&flushRem) || (rd(gDpu.cb.va, 0x58U) & WUJI_DPU_SMMU_FSR_FAULT) != 0U) {
-		const uint32_t fsr2 = rd(gDpu.cb.va, 0x58U);
+	if (!probeFlushMode(&flushRem) || (rd(gDpu.cbVa, 0x58U) & WUJI_DPU_SMMU_FSR_FAULT) != 0U) {
+		const uint32_t fsr2 = rd(gDpu.cbVa, 0x58U);
 		bankBack();
-		snprintf(gDpu.status, sizeof(gDpu.status), "reverted:ctl%d-flush-stuck=%x-fsr=%x",
-		    gDpu.ctlIdx, flushRem, fsr2);
-		wuji_boot_log("wuji-dpu: CTL%d flush test did not clear (rem=%08x fsr=%08x): reverted\r\n",
-		    gDpu.ctlIdx, flushRem, fsr2);
+		snprintf(gDpu.status, sizeof(gDpu.status), "reverted:ctl%d-flush=%x-fsr=%x(ar=%x,hwHz=%u->%u)",
+		    gDpu.ctlIdx, flushRem, fsr2, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+		wuji_boot_log("wuji-dpu: CTL%d flush test failed (rem=%08x fsr=%08x): reverted to CB%u\r\n",
+		    gDpu.ctlIdx, flushRem, fsr2, oldBank);
 		return false;
-	}
-
-	/* Optional safe 120 Hz hardware autorefresh unlock: UEFI sets INTF_TEAR_AUTOREF (0x2B4) = 0x80000002
-	 * (every 2nd TE pulse = 60 Hz panel transfer!). Changing frame_count 2 -> 1 (0x80000001) transfers
-	 * every TE pulse = true 120 Hz OLED refresh, verified live via 100 ms INTF frame counter! */
-	if (gDpu.intfIdx >= 0) {
-		uint32_t arArg = 1U;
-		(void)PE_parse_boot_argn("dpu-autoref", &arArg, sizeof(arArg));
-		const uint32_t ar0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
-		gDpu.autorefReg = ar0;
-		const uint32_t bf0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-		IOSleep(100);
-		const uint32_t bf1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-		gDpu.hwHzBefore = (bf1 - bf0) * 10U;
-		gDpu.hwHzAfter  = gDpu.hwHzBefore;
-		if (arArg == 1U && (ar0 & 0x80000000U) != 0U && (ar0 & 0xFFFFU) > 1U) {
-			wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, 0x80000001U);
-			const uint32_t af0 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-			IOSleep(100);
-			const uint32_t af1 = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_INTF_FRAMES);
-			const uint32_t fsrAr = rd(gDpu.cb.va, 0x58U);
-			if ((fsrAr & WUJI_DPU_SMMU_FSR_FAULT) != 0U || af1 <= af0) {
-				wr(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF, ar0);
-				wuji_boot_log("wuji-dpu: 120Hz autoref reverted (ar0=0x%x af=%u->%u fsr=0x%x)\r\n",
-				    ar0, af0, af1, fsrAr);
-			} else {
-				gDpu.autorefReg = rd(gDpu.mdss.va, gDpu.intfOff + WUJI_DPU_TEAR_AUTOREF);
-				gDpu.hwHzAfter  = (af1 - af0) * 10U;
-				wuji_boot_log("wuji-dpu: 120Hz autoref ACTIVE (0x%x->0x%x hwHz=%u->%u)\r\n",
-				    ar0, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
-			}
-		}
 	}
 
 	gDpu.live = true;
 	__atomic_store_n(&native_ufs_dpu_state,
-	    (1U << 31) | ((uint32_t)gDpu.ctlIdx << 16) | (gDpu.needCtlStart ? 0x100U : 0U) | gDpu.bank,
+	    (1U << 31) | ((uint32_t)gDpu.ctlIdx << 16) | (gDpu.needCtlStart ? 0x100U : 0U) | gDpu.newBank,
 	    __ATOMIC_RELEASE);
-	snprintf(gDpu.status, sizeof(gDpu.status), "ACTIVE(cb=%u,smr=%u,ctl=%d,mask=0x%x,start=%u,ar=%x,hwHz=%u->%u)",
-	    gDpu.bank, gDpu.smrIdx, gDpu.ctlIdx, gDpu.flushMask, gDpu.needCtlStart ? 1U : 0U,
-	    gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
+	snprintf(gDpu.status, sizeof(gDpu.status), "ACTIVE(cb=%u<-%u,smr=%u,ctl=%d,mask=0x%x,start=%u,ar=%x,hwHz=%u->%u)",
+	    gDpu.newBank, gDpu.oldBank, gDpu.smrIdx, gDpu.ctlIdx, gDpu.flushMask,
+	    gDpu.needCtlStart ? 1U : 0U, gDpu.autorefReg, gDpu.hwHzBefore, gDpu.hwHzAfter);
 	wuji_boot_log("wuji-dpu: %s\r\n", gDpu.status);
 	return true;
 }
@@ -439,9 +474,9 @@ native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count)
 	uint64_t *pt = reinterpret_cast<uint64_t *>(gDpu.ptVa);
 	const uint32_t iova = wuji_dpu_pt_map_slot(pt, slot, pages, count);
 	if (!iova) return 0U;
-	uintptr_t l3Va = gDpu.ptVa + (uintptr_t)(3U + slot * WUJI_DPU_SLOT_L3_PER_SLOT) * 0x1000U;
+	uintptr_t l3Va = gDpu.ptVa + (uintptr_t)(WUJI_DPU_PT_L3_FIRST_PAGE + slot * WUJI_DPU_SLOT_L3_PER_SLOT) * 0x1000U;
 	cleanRange(l3Va, (size_t)WUJI_DPU_SLOT_PAGES * sizeof(uint64_t));
-	tlbAll();
+	tlbInvalidate(gDpu.cbVa);
 	return iova;
 }
 
@@ -449,13 +484,13 @@ extern "C" bool
 wuji_dpu_faulted(void)
 {
 	if (!gDpu.live) return true;
-	const uint32_t fsr = rd(gDpu.cb.va, 0x58U);
+	const uint32_t fsr = rd(gDpu.cbVa, 0x58U);
 	if ((fsr & WUJI_DPU_SMMU_FSR_FAULT) == 0U) return false;
 	gDpu.faults++;
-	const uint32_t farHi = rd(gDpu.cb.va, 0x64U);
-	const uint32_t farLo = rd(gDpu.cb.va, 0x60U);
-	wuji_boot_log("wuji-dpu: SMMU FAULT #%u FSR=%08x FAR=%08x%08x: reverting to GOP\r\n",
-	    gDpu.faults, fsr, farHi, farLo);
+	const uint32_t farHi = rd(gDpu.cbVa, 0x64U);
+	const uint32_t farLo = rd(gDpu.cbVa, 0x60U);
+	wuji_boot_log("wuji-dpu: SMMU FAULT #%u FSR=%08x FAR=%08x%08x: reverting to CB%u/GOP\r\n",
+	    gDpu.faults, fsr, farHi, farLo, gDpu.oldBank);
 	snprintf(gDpu.status, sizeof(gDpu.status), "fault-reverted(#%u,fsr=%x,far=%x%08x)",
 	    gDpu.faults, fsr, farHi, farLo);
 	gDpu.live = false;

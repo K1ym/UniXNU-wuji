@@ -348,6 +348,7 @@ disp_patches = [
         'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);',
         'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n'
         'extern "C" void wuji_display_power_changed(uint32_t state,int32_t status);\n'
+        'extern "C" void wuji_backlight_note_frame(void);\n'
         'extern "C" bool wuji_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride,uint32_t mode);\n'
         'extern "C" bool wuji_dpu_flip(uint32_t iova,uint32_t stride);\n'
         'extern "C" bool wuji_dpu_flush_pending(uint32_t *raw_flush);\n'
@@ -430,6 +431,10 @@ disp_patches = [
     (
         '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
         '        flip(wuji_dpu_panel_iova(),wuji_dpu_panel_stride());directBoot=true;shownSlot=-1;'
+    ),
+    (
+        '        if(directOn && !half && !gpuBypass && !latchRequest) {',
+        '        wuji_backlight_note_frame();\n        if(directOn && !half && !gpuBypass && !latchRequest) {'
     ),
     (
         '        IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);\n'

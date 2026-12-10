@@ -114,6 +114,13 @@ int main(void) {
 		assert(p >= prev_pct && p >= 1U && p <= 100U);
 		prev_pct = p;
 	}
+	/* 8. fix15: backlight wake-on-frame debounce helper */
+	assert(!wuji_bl_should_wake_on_frame(258U, 0U, 1000ULL, 2000ULL, 220ULL));
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 0ULL, 2000ULL, 220ULL));
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 999ULL, 220ULL));
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1219ULL, 220ULL));
+	assert(wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1220ULL, 220ULL));
+	assert(wuji_bl_should_wake_on_frame(0U, 0U, 1000ULL, 1343ULL, 220ULL));
 	printf("test_wuji_hw_probes: ALL PASS (bl_mid=%u, vph=%u mV, gen4=%u/%u mV)\n", mid, mv, vph42, vph38);
 	return 0;
 }

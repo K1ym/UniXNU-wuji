@@ -29,6 +29,7 @@
 extern "C" bool wuji_dsi0_is_cmd_mode_active(uint32_t *ctrl_out, uint32_t *st_out);
 extern "C" bool wuji_dsi0_set_backlight_dbv(uint16_t level_12bit, uint32_t *ctrl_out, uint32_t *st_out);
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+extern "C" void wuji_display_set_screen_off(bool off);
 
 namespace {
 constexpr uint32_t kMaxLevel        = WUJI_BL_DBV_MAX;     /* 4095 (12-bit DBV) */
@@ -39,6 +40,7 @@ constexpr uint32_t kMinNits         = WUJI_BL_NITS_MIN;    /* 2 */
 constexpr uint32_t kMidNits         = WUJI_BL_NITS_MID;    /* 140 */
 constexpr uint32_t kMaxNits         = WUJI_BL_NITS_MAX;    /* 500 */
 constexpr uint64_t kWakeZeroGuardMs = 650ULL;              /* Ignore stale 0-nit right after wake */
+constexpr uint64_t kSwapWakeDebMs   = 220ULL;              /* Debounce trailing fade-out swaps */
 
 volatile int32_t  gStage = 0;         /* 0=off, 1=dsi-ok, 3=published, 4=impersonated, <0=fail */
 volatile uint32_t gReqCount = 0;
@@ -58,6 +60,8 @@ volatile uint32_t gNonZeroReqSeq = 0;
 volatile uint32_t gWakeGuardSeq = 0;
 volatile uint32_t gWakeGuardStage = 0;
 volatile uint64_t gLastWakeMs = 0;
+volatile uint64_t gZeroAtMs = 0;
+volatile uint32_t gFrameWakeCount = 0;
 
 static uint64_t
 bl_now_ms(void)
@@ -333,6 +337,21 @@ public:
 		if (goal >= kMinLitLevel) {
 			__atomic_store_n(&gSavedDbv, goal, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gNonZeroReqSeq, 1U, __ATOMIC_RELEASE);
+			__atomic_store_n(&gZeroAtMs, 0ULL, __ATOMIC_RELEASE);
+			if (__atomic_exchange_n(&gPanelSleeping, 0U, __ATOMIC_ACQ_REL) != 0U) {
+				__atomic_store_n(&gLastWakeMs, bl_now_ms(), __ATOMIC_RELEASE);
+				wuji_display_set_screen_off(false);
+			}
+		} else if (goal == 0U) {
+			uint32_t cur = __atomic_load_n(&gLastDbv, __ATOMIC_ACQUIRE);
+			if (cur >= kMinLitLevel) {
+				__atomic_store_n(&gSavedDbv, cur, __ATOMIC_RELEASE);
+			}
+			__atomic_store_n(&gZeroAtMs, bl_now_ms(), __ATOMIC_RELEASE);
+			if (__atomic_exchange_n(&gPanelSleeping, 1U, __ATOMIC_ACQ_REL) == 0U) {
+				__atomic_fetch_add(&gPwrOffCount, 1U, __ATOMIC_RELAXED);
+				wuji_display_set_screen_off(true);
+			}
 		}
 		if (seq <= 12U || goal == 0U) {
 			IOLog("wuji: backlight: req #%u kind=%u raw=%d -> dbv=%u\n",
@@ -408,12 +427,30 @@ wuji_backlight_display_power(bool on)
 	bl->handleDisplayPower(on);
 }
 
+extern "C" void
+wuji_backlight_note_frame(void)
+{
+	const uint32_t sleeping = __atomic_load_n(&gPanelSleeping, __ATOMIC_RELAXED);
+	const uint32_t lastDbv  = __atomic_load_n(&gLastDbv, __ATOMIC_RELAXED);
+	if (sleeping == 0U && lastDbv != 0U) return;
+	uint64_t zeroMs = __atomic_load_n(&gZeroAtMs, __ATOMIC_ACQUIRE);
+	const uint64_t nowMs = bl_now_ms();
+	if (!wuji_bl_should_wake_on_frame(lastDbv, sleeping, zeroMs, nowMs, kSwapWakeDebMs)) return;
+	if (!__atomic_compare_exchange_n(&gZeroAtMs, &zeroMs, 0ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+	__atomic_fetch_add(&gFrameWakeCount, 1U, __ATOMIC_RELAXED);
+	wuji_display_set_screen_off(false);
+	wuji_backlight_display_power(true);
+	wuji_boot_log("wuji: backlight: swap-wake restored dbv=%u (+%llums after dark)\r\n",
+	    (unsigned)__atomic_load_n(&gSavedDbv, __ATOMIC_RELAXED),
+	    (unsigned long long)(nowMs - zeroMs));
+}
+
 extern "C" size_t
 wuji_backlight_format_diag(char *buf, size_t cap)
 {
 	if (!buf || cap < 32U) return 0U;
 	int n = snprintf(buf, cap,
-	    "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u saved=%u sleep=%u pwr=%u/%u wfix=%u ig0=%u kind=%u raw=%d",
+	    "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u saved=%u sleep=%u pwr=%u/%u fw=%u wfix=%u ig0=%u kind=%u raw=%d",
 	    (int)__atomic_load_n(&gStage, __ATOMIC_ACQUIRE),
 	    (unsigned)__atomic_load_n(&gReqCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteOk, __ATOMIC_RELAXED),
@@ -423,6 +460,7 @@ wuji_backlight_format_diag(char *buf, size_t cap)
 	    (unsigned)__atomic_load_n(&gPanelSleeping, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gPwrOffCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gPwrOnCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gFrameWakeCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWakeFixCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gStaleZeroIgnored, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gLastKind, __ATOMIC_RELAXED),

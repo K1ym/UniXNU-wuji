@@ -7,9 +7,18 @@ uint64_t
 wuji_dpu_smmu_leaf(uint64_t pa)
 {
 	/* ARMv8 4K stage-1 page descriptor: valid+page (3), AF (bit10), SH=Outer (2<<8),
-	 * AP=RO/EL0+EL1 (3<<6), nG (bit11), PXN+UXN (3<<53), AttrIndx=0 (Normal NC). */
+	 * AP=RW/EL0+EL1 (1<<6), nG (bit11), PXN+UXN (3<<53), AttrIndx=0 (Normal NC). */
 	return (pa & 0xFFFFFFFFF000ULL) | 3ULL | (1ULL << 10) | (2ULL << 8) |
-	       (3ULL << 6) | (1ULL << 11) | (3ULL << 53);
+	       (1ULL << 6) | (1ULL << 11) | (3ULL << 53);
+}
+
+uint64_t
+wuji_dpu_smmu_l1_block(uint64_t pa_1g)
+{
+	/* ARMv8 4K stage-1 L1 1 GiB block descriptor: valid+block (1), AF (bit10), SH=Outer (2<<8),
+	 * AP=RW/EL0+EL1 (1<<6), nG (bit11), PXN+UXN (3<<53), AttrIndx=0 (Normal NC). */
+	return (pa_1g & 0xFFFFC0000000ULL) | 1ULL | (1ULL << 10) | (2ULL << 8) |
+	       (1ULL << 6) | (1ULL << 11) | (3ULL << 53);
 }
 
 bool
@@ -96,15 +105,41 @@ wuji_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
 }
 
 uint32_t
+wuji_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                        uint32_t nsmr, const uint32_t *cb_sctlr, uint32_t ncb)
+{
+	if (!smrs || !s2crs || !cb_sctlr || nsmr == 0U || ncb < 3U) return ~0U;
+	if (nsmr > 128U) nsmr = 128U;
+	if (ncb > 128U)  ncb  = 128U;
+
+	uint64_t used[2] = { 0ULL, 0ULL };
+	for (uint32_t i = 0U; i < nsmr; i++) {
+		if ((smrs[i] & 0x80000000U) == 0U) continue;
+		if (((s2crs[i] >> 16) & 3U) != 0U) continue;
+		uint32_t cb = s2crs[i] & 127U;
+		used[cb / 64U] |= (1ULL << (cb % 64U));
+	}
+
+	/* Scan down from ncb - 2 (strictly < ncb - 1 so UEFI's shared bypass bank is never touched),
+	 * skipping bank 0 and any bank referenced by an active S2CR or with SCTLR.M == 1. */
+	for (uint32_t b = ncb - 1U; b-- > 1U;) {
+		if (((used[b / 64U] >> (b % 64U)) & 1ULL) != 0ULL) continue;
+		if ((cb_sctlr[b] & 1U) != 0U) continue;
+		return b;
+	}
+	return ~0U;
+}
+
+uint32_t
 wuji_dpu_pt_total_pages(uint32_t panel_pa, uint64_t panel_bytes,
                         uint32_t *out_slot_l3, uint32_t *out_panel_l3)
 {
+	(void)panel_pa;
+	(void)panel_bytes;
 	const uint32_t slot_l3 = WUJI_DPU_SLOTS * WUJI_DPU_SLOT_L3_PER_SLOT; /* 4 * 16 = 64 */
-	const uint64_t span = (uint64_t)(panel_pa & 0x1FFFFFU) + panel_bytes;
-	const uint32_t panel_l3 = (uint32_t)((span + 0x1FFFFFULL) >> 21);
 	if (out_slot_l3)  *out_slot_l3  = slot_l3;
-	if (out_panel_l3) *out_panel_l3 = panel_l3;
-	return 3U + slot_l3 + panel_l3;
+	if (out_panel_l3) *out_panel_l3 = 0U; /* panel 1 GiB window mapped via L1 block */
+	return WUJI_DPU_PT_L3_FIRST_PAGE + slot_l3; /* 2 + 64 = 66 pages */
 }
 
 bool
@@ -114,14 +149,15 @@ wuji_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 	if (!pt_va || pt_pa == 0ULL || (pt_pa & 0xFFFULL) != 0ULL || panel_bytes == 0ULL) {
 		return false;
 	}
-	if ((WUJI_DPU_SLOT_BASE >> 30) == (panel_pa >> 30)) {
+	const uint32_t slot_l1_idx  = WUJI_DPU_SLOT_BASE >> 30;
+	const uint32_t panel_l1_idx = panel_pa >> 30;
+	if (slot_l1_idx == panel_l1_idx || panel_l1_idx >= 64U) {
 		return false;
 	}
-	uint32_t slot_l3 = 0U, panel_l3 = 0U;
-	const uint32_t total_pages = wuji_dpu_pt_total_pages(panel_pa, panel_bytes, &slot_l3, &panel_l3);
-	const uint32_t panel_l2_idx = (panel_pa >> 21) & 0x1FFU;
-	const uint32_t slot_l2_idx  = (WUJI_DPU_SLOT_BASE >> 21) & 0x1FFU;
-	if (panel_l3 == 0U || panel_l2_idx + panel_l3 > 512U || slot_l2_idx + slot_l3 > 512U) {
+	uint32_t slot_l3 = 0U;
+	const uint32_t total_pages = wuji_dpu_pt_total_pages(panel_pa, panel_bytes, &slot_l3, NULL);
+	const uint32_t slot_l2_idx = (WUJI_DPU_SLOT_BASE >> 21) & 0x1FFU;
+	if (slot_l2_idx + slot_l3 > 512U) {
 		return false;
 	}
 
@@ -132,22 +168,16 @@ wuji_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 
 	uint64_t *l1       = pt_va + (size_t)0U * 512U;
 	uint64_t *l2_slots = pt_va + (size_t)1U * 512U;
-	uint64_t *l2_panel = pt_va + (size_t)2U * 512U;
 
-	l1[WUJI_DPU_SLOT_BASE >> 30] = (pt_pa + 1ULL * 0x1000ULL) | 3ULL;
-	l1[panel_pa >> 30]           = (pt_pa + 2ULL * 0x1000ULL) | 3ULL;
+	/* L1[2] (0x80000000..0xBFFFFFFF) -> L2 table for 4 x 32 MiB 4K IOSurface scanout slots.
+	 * L1[panel_l1_idx] (0xC0000000..0xFFFFFFFF) -> 1 GiB identity block covering the entire
+	 * cont_splash_region (0xFC800000 / 43 MiB) and any adjacent display buffers cleanly. */
+	l1[slot_l1_idx]  = (pt_pa + 1ULL * 0x1000ULL) | 3ULL;
+	l1[panel_l1_idx] = wuji_dpu_smmu_l1_block((uint64_t)panel_l1_idx << 30);
 
 	for (uint32_t k = 0U; k < slot_l3; k++) {
-		l2_slots[slot_l2_idx + k] = (pt_pa + (uint64_t)(3U + k) * 0x1000ULL) | 3ULL;
-	}
-	for (uint32_t k = 0U; k < panel_l3; k++) {
-		l2_panel[panel_l2_idx + k] = (pt_pa + (uint64_t)(3U + slot_l3 + k) * 0x1000ULL) | 3ULL;
-	}
-
-	uint64_t *panel_l3_base = pt_va + (size_t)(3U + slot_l3) * 512U;
-	const uint32_t first_l3 = (panel_pa >> 12) & 0x1FFU;
-	for (uint64_t off = 0ULL; off < panel_bytes; off += 0x1000ULL) {
-		panel_l3_base[first_l3 + (size_t)(off >> 12)] = wuji_dpu_smmu_leaf((uint64_t)panel_pa + off);
+		l2_slots[slot_l2_idx + k] =
+		    (pt_pa + (uint64_t)(WUJI_DPU_PT_L3_FIRST_PAGE + k) * 0x1000ULL) | 3ULL;
 	}
 	return true;
 }
@@ -158,7 +188,7 @@ wuji_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, unsi
 	if (!pt_va || !pages || slot >= WUJI_DPU_SLOTS || count == 0U || count > WUJI_DPU_SLOT_PAGES) {
 		return 0U;
 	}
-	uint64_t *l3 = pt_va + (size_t)(3U + slot * WUJI_DPU_SLOT_L3_PER_SLOT) * 512U;
+	uint64_t *l3 = pt_va + (size_t)(WUJI_DPU_PT_L3_FIRST_PAGE + slot * WUJI_DPU_SLOT_L3_PER_SLOT) * 512U;
 	for (unsigned i = 0U; i < WUJI_DPU_SLOT_PAGES; i++) {
 		l3[i] = (i < count) ? wuji_dpu_smmu_leaf(pages[i]) : 0ULL;
 	}

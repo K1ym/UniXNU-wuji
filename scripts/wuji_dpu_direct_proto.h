@@ -54,24 +54,39 @@ extern "C" {
 #define WUJI_DPU_TEAR_RDPTR        0x0298U
 #define WUJI_DPU_TEAR_AUTOREF      0x02B4U
 
-/* Verified Apps SMMU v500 (TB324ZC live probe: SID=0x0800 -> SMR slot 2 = 0x80020800 -> CB2) */
+/* Verified Apps SMMU v500 (TB324ZC live probe: SID=0x0800 -> SMR slot 2 = 0x80020800 -> CB2).
+ * Matches proven-working wuji_usb_xdci.cpp SM8850 QSMMU-v500 (annibale) context-bank programming:
+ *   - Fresh high unused bank (< ncb - 1, leaving UEFI CB2 untouched for 1-write atomic rollback)
+ *   - CBA2R = 1 (AArch64), CBAR = Stage-1 + Stage-2 bypass, T0SZ = 28 (64 GiB, L1 start), ASID = 0
+ *   - CB_TLBIASID (0x610) + CB_TLBSYNC (0x7F0) = 1 (NEVER CB_TLBIALL 0x618!) */
 #define WUJI_DPU_SMMU_PA           0x15000000ULL
+#define WUJI_DPU_SMMU_SIZE         0x00100000ULL
 #define WUJI_DPU_SMMU_SID          0x0800U
 #define WUJI_DPU_SMMU_SID_ALT      0x1000U
 #define WUJI_DPU_SMMU_FSR_FAULT    (0x000001FEU | (1U << 30) | (1U << 31))
+#define WUJI_DPU_SMMU_CBA2R_VA64   1U
+#define WUJI_DPU_SMMU_CBAR_S1_BYP  ((1U << 16) | (0xFU << 12) | (3U << 8))
 #define WUJI_DPU_SMMU_SCTLR_ON     ((1U << 12) | (1U << 5) | (1U << 2) | (1U << 1) | (1U << 0))
-#define WUJI_DPU_SMMU_TCR_32BIT    ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 32U)
-#define WUJI_DPU_SMMU_TCR_LPAE     ((1U << 31) | (1U << 23) | (3U << 12) | (1U << 10) | (1U << 8))
+#define WUJI_DPU_SMMU_TCR_64GB     ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 28U)
 #define WUJI_DPU_SMMU_TCR2_40BIT   (2U | (7U << 15))
 #define WUJI_DPU_SMMU_MAIR0        (0x44U | (0xFFU << 8) | (0x04U << 16) | (0xF4U << 24))
-#define WUJI_DPU_SMMU_ASID         0x2DU
+#define WUJI_DPU_SMMU_ASID         0U
+#define WUJI_DPU_SMMU_CB_TLBIASID  0x0610U
+#define WUJI_DPU_SMMU_CB_TLBSYNC   0x07F0U
+#define WUJI_DPU_SMMU_CB_TLBSTATUS 0x07F4U
 
-/* Direct scanout IOVA window: 4 x 32 MiB slots at 0x80000000..0x87FFFFFF */
+/* Direct scanout IOVA window: 4 x 32 MiB slots at 0x80000000..0x87FFFFFF.
+ * Page table layout (66 contiguous 4 KiB pages):
+ *   Page 0     : L1 table (L1[2] -> Page 1 L2_slots, L1[3] -> 1 GiB identity block 0xC0000000..0xFFFFFFFF)
+ *   Page 1     : L2_slots table (L2[0..63] -> Pages 2..65)
+ *   Pages 2..65: 64 L3 tables (4 slots x 16 L3 tables/slot = 4 x 32 MiB at 4 KiB granularity) */
 #define WUJI_DPU_SLOT_BASE         0x80000000U
 #define WUJI_DPU_SLOT_BYTES        (32U << 20)
 #define WUJI_DPU_SLOTS             4U
 #define WUJI_DPU_SLOT_PAGES        (WUJI_DPU_SLOT_BYTES / 0x1000U)
 #define WUJI_DPU_SLOT_L3_PER_SLOT  (WUJI_DPU_SLOT_BYTES >> 21)
+#define WUJI_DPU_PT_L3_FIRST_PAGE  2U
+#define WUJI_DPU_PT_TOTAL_PAGES    (WUJI_DPU_PT_L3_FIRST_PAGE + WUJI_DPU_SLOTS * WUJI_DPU_SLOT_L3_PER_SLOT)
 
 struct wuji_dpu_vig_regs {
 	uint32_t addr;
@@ -90,12 +105,15 @@ struct wuji_dpu_ctl_regs {
 };
 
 uint64_t wuji_dpu_smmu_leaf(uint64_t pa);
+uint64_t wuji_dpu_smmu_l1_block(uint64_t pa_1g);
 bool     wuji_dpu_validate_vig_pair(uint32_t width, uint32_t height, uint32_t stride,
                                     uint32_t panel_pa, const struct wuji_dpu_vig_regs vig[2]);
 int      wuji_dpu_pick_active_ctl(const struct wuji_dpu_ctl_regs ctls[WUJI_DPU_CTL_COUNT]);
 uint32_t wuji_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
                                 uint32_t nsmr, uint32_t ncb, uint16_t sid,
                                 uint32_t *out_smr_idx, uint32_t *out_s2cr);
+uint32_t wuji_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                                 uint32_t nsmr, const uint32_t *cb_sctlr, uint32_t ncb);
 uint32_t wuji_dpu_pt_total_pages(uint32_t panel_pa, uint64_t panel_bytes,
                                  uint32_t *out_slot_l3, uint32_t *out_panel_l3);
 bool     wuji_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
