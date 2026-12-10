@@ -33,6 +33,8 @@ volatile uint32_t gReqCount = 0;
 volatile uint32_t gWriteOk = 0;
 volatile uint32_t gWriteFail = 0;
 volatile uint32_t gLastDbv = kInitLevel;
+volatile uint32_t gLastKind = 0;      /* 1=brightness-nits, 2=brightness */
+volatile int32_t  gLastRawReq = 0;
 volatile uint64_t gPendingReq = 0;    /* bit 63 = valid, bits 15..0 = target DBV */
 } /* namespace */
 
@@ -178,18 +180,28 @@ public:
 		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 		if (!dict) return kIOReturnBadArgument;
 		uint32_t goal = curLevel;
+		uint32_t kind = 0U;
+		int32_t raw_val = 0;
 		if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
-			int32_t fixed = (int32_t)nits->unsigned32BitValue();
-			goal = (uint32_t)wuji_bl_nits_to_dbv(fixed, kMaxNits);
+			kind = 1U;
+			raw_val = (int32_t)nits->unsigned32BitValue();
+			goal = (uint32_t)wuji_bl_nits_to_dbv(raw_val, kMaxNits);
 			/* Keep visible lit floor >= 0x20 when nits > 0; true 0 when nits <= 0 (display off). */
-			if (fixed > 0 && goal < 0x20U) goal = 0x20U;
+			if (raw_val > 0 && goal < 0x20U) goal = 0x20U;
 		} else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
-			int32_t req = (int32_t)brt->unsigned32BitValue();
-			goal = (req <= 0) ? 0U : ((uint32_t)req > kMaxLevel ? kMaxLevel : (uint32_t)req);
+			kind = 2U;
+			raw_val = (int32_t)brt->unsigned32BitValue();
+			goal = (raw_val <= 0) ? 0U : ((uint32_t)raw_val > kMaxLevel ? kMaxLevel : (uint32_t)raw_val);
 		} else {
 			return kIOReturnSuccess;
 		}
-		__atomic_fetch_add(&gReqCount, 1U, __ATOMIC_RELAXED);
+		uint32_t seq = __atomic_fetch_add(&gReqCount, 1U, __ATOMIC_RELAXED) + 1U;
+		__atomic_store_n(&gLastKind, kind, __ATOMIC_RELAXED);
+		__atomic_store_n(&gLastRawReq, raw_val, __ATOMIC_RELAXED);
+		if (seq <= 8U) {
+			IOLog("wuji: backlight: req #%u kind=%u raw=%d -> dbv=%u\n",
+			    (unsigned)seq, (unsigned)kind, (int)raw_val, (unsigned)goal);
+		}
 		__atomic_store_n(&gPendingReq, (1ULL << 63) | (uint64_t)goal, __ATOMIC_RELEASE);
 		if (applyTimer) applyTimer->setTimeoutUS(1);
 		publishParameters(goal);
@@ -238,11 +250,13 @@ extern "C" size_t
 wuji_backlight_format_diag(char *buf, size_t cap)
 {
 	if (!buf || cap < 32U) return 0U;
-	int n = snprintf(buf, cap, "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u",
+	int n = snprintf(buf, cap, "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u kind=%u raw=%d",
 	    (int)__atomic_load_n(&gStage, __ATOMIC_ACQUIRE),
 	    (unsigned)__atomic_load_n(&gReqCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteOk, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteFail, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gLastDbv, __ATOMIC_RELAXED));
+	    (unsigned)__atomic_load_n(&gLastDbv, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastKind, __ATOMIC_RELAXED),
+	    (int)__atomic_load_n(&gLastRawReq, __ATOMIC_RELAXED));
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }

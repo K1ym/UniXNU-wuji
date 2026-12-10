@@ -293,6 +293,7 @@ public:
 
 	/* Non-virtual helpers (preserves exact 207-slot 24A446 IOHIDDevice PAC vtable layout!) */
 	void setButtonsOnly() { buttonsOnly = true; }
+	void tryInstallEdge() { ensureEdgeInstalled(); }
 	IOReturn publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
 	IOReturn publishButtonReport(const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 	void getDiagnostics(uint32_t *desc_cnt, uint32_t *open_cnt,
@@ -332,17 +333,16 @@ WujiHidInput::init(OSDictionary *properties)
 		return false;
 	}
 	setProperty("Built-In", kOSBooleanTrue);
+	setProperty("HIDDefaultBehavior", "");
 	if (buttonsOnly) {
-		setProperty("HIDDefaultBehavior", kOSBooleanTrue);
-		setProperty("PrimaryUsagePage", 1ULL, 32);
-		setProperty("PrimaryUsage", 6ULL, 32);
+		setProperty("PrimaryUsagePage", 12ULL, 32);
+		setProperty("PrimaryUsage", 1ULL, 32);
 		setProperty("VendorID", 0x27C6ULL, 32);
 		setProperty("ProductID", 0x9977ULL, 32);
 		setProperty("LocationID", 0x1A80001ULL, 32);
 	} else {
 		setProperty("DisplayIntegrated", kOSBooleanTrue);
 		setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
-		setProperty("HIDDefaultBehavior", "");
 		setProperty("PrimaryUsagePage", 13ULL, 32);
 		setProperty("PrimaryUsage", 4ULL, 32);
 		setProperty("VendorID", 0x27C6ULL, 32);   /* Goodix */
@@ -412,7 +412,8 @@ WujiHidInput::handleOpen(IOService *forClient, IOOptionBits options, void *arg)
 OSString *
 WujiHidInput::newTransportString() const
 {
-	return OSString::withCString(buttonsOnly ? "Virtual" : "FIFO");
+	/* Matches 24A446 IOHIDEventDriver 'Peppy Touch Display' (Transport=FIFO, non-deferred). */
+	return OSString::withCString("FIFO");
 }
 
 OSString *
@@ -582,12 +583,22 @@ wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON
 }
 
 void
+wuji_hid_input_try_edge_install(IOService *svc)
+{
+	WujiHidInput *hid = OSDynamicCast(WujiHidInput, svc);
+	if (hid) {
+		hid->tryInstallEdge();
+	}
+}
+
+void
 wuji_hid_input_get_diag(IOService *svc, uint32_t *desc_cnt, uint32_t *open_cnt,
                         uint32_t *rep_ok, int32_t *rep_err,
                         char *drv_buf, size_t drv_len)
 {
 	WujiHidInput *hid = OSDynamicCast(WujiHidInput, svc);
 	if (hid) {
+		hid->tryInstallEdge();
 		hid->getDiagnostics(desc_cnt, open_cnt, rep_ok, rep_err, drv_buf, drv_len);
 	} else {
 		if (desc_cnt) *desc_cnt = 0;

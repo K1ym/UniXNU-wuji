@@ -1257,7 +1257,12 @@ static const uint8_t kWujiHidReportDescriptor[] = {
 };
 
 static const uint8_t kWujiHidTouchDescriptor[] = {
-	/* Dedicated 10-Finger Multi-Touch Digitizer (Report ID 1 only; zero Consumer buttons) */
+	/* Dedicated 10-Finger Multi-Touch Digitizer (Report ID 1) + minimal unused Consumer Control
+	 * collection (Report ID 4, never emitted). On iPadOS 27 (24A446 IOHIDFamily-2360.2.2),
+	 * IOHIDEventDriver has no standalone (0x0D/0x04) personality; 'Peppy Touch Display' matches
+	 * non-deferred on Transport=FIFO + DeviceUsagePairs (0x0C/0x01) + HIDDefaultBehavior="".
+	 * Keeping real button reports on WujiHidInput(btn) avoids 'null event' spam and avoids
+	 * advertising a fake hardware keyboard (which would suppress the on-screen keyboard). */
 	0x05, 0x0D,        /* Usage Page (Digitizer) */
 	0x09, 0x04,        /* Usage (Touch Screen) */
 	0xA1, 0x01,        /* Collection (Application) */
@@ -1285,33 +1290,46 @@ static const uint8_t kWujiHidTouchDescriptor[] = {
 	0x75, 0x10,        /* Report Size (16) */
 	0x95, 0x01,        /* Report Count (1) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
-	0xC0               /* End Collection (Touch Screen) */
+	0xC0,              /* End Collection (Touch Screen) */
+
+	0x05, 0x0C,        /* Usage Page (Consumer) - matches 24A446 Peppy Touch Display (never emitted) */
+	0x09, 0x01,        /* Usage (Consumer Control) */
+	0xA1, 0x01,        /* Collection (Application) */
+	0x85, 0x04,        /* Report ID 4 (unused) */
+	0x15, 0x00,
+	0x25, 0x01,
+	0x75, 0x01,
+	0x95, 0x01,
+	0x09, 0x40,        /* Menu */
+	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x75, 0x07,
+	0x95, 0x01,
+	0x81, 0x03,        /* Padding */
+	0xC0               /* End Collection (Consumer) */
 };
 
 static const uint8_t kWujiHidButtonDescriptor[] = {
-	/* Dedicated Keyboard + Consumer Control Buttons (matches IOHIDEventDriver generic keyboard personality;
-	 * keeps Report ID 2 completely separate from the 10-finger digitizer so zero 'null event' errors occur!) */
-	0x05, 0x01,        /* Usage Page (Generic Desktop) */
-	0x09, 0x06,        /* Usage (Keyboard) */
-	0xA1, 0x01,        /* Collection (Application) */
-	0x85, WUJI_HID_REPORT_KEYBOARD,
-	0x05, 0x07,        /* Usage Page (Keyboard/Keypad) */
-	0x19, 0xE0, 0x29, 0xE7, /* Modifiers */
-	0x15, 0x00, 0x25, 0x01,
-	0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-	0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
-	0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65,
-	0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
-	0x85, WUJI_HID_REPORT_BUTTONS,
+	/* Dedicated Consumer Control Hardware Buttons (Report ID 2: Power / Vol+ / Vol- / Home).
+	 * Matches 24A446 IOHIDEventDriver 'Peppy Touch Display' (Transport=FIFO + Consumer 0x0C/0x01)
+	 * with NO fake Keyboard (0x01/0x06) collection, keeping the iPadOS software keyboard enabled
+	 * and keeping Report ID 2 isolated from the 10-finger digitizer (zero 'null event' spam). */
 	0x05, 0x0C,        /* Usage Page (Consumer) */
-	0x09, 0x30,        /* Bit 0: Power */
-	0x09, 0xE9,        /* Bit 1: Volume Increment */
-	0x09, 0xEA,        /* Bit 2: Volume Decrement */
-	0x09, 0x40,        /* Bit 3: Menu (Home) */
-	0x15, 0x00, 0x25, 0x01,
-	0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
-	0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
-	0xC0               /* End Collection */
+	0x09, 0x01,        /* Usage (Consumer Control) */
+	0xA1, 0x01,        /* Collection (Application) */
+	0x85, WUJI_HID_REPORT_BUTTONS,
+	0x15, 0x00,
+	0x25, 0x01,
+	0x75, 0x01,
+	0x95, 0x04,
+	0x09, 0x30,        /* Power */
+	0x09, 0xE9,        /* Volume Increment */
+	0x09, 0xEA,        /* Volume Decrement */
+	0x09, 0x40,        /* Menu / Home */
+	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x75, 0x04,
+	0x95, 0x01,
+	0x81, 0x03,        /* Padding */
+	0xC0               /* End Collection (Consumer) */
 };
 
 const uint8_t *

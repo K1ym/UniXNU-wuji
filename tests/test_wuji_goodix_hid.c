@@ -728,20 +728,29 @@ main(void)
 		const uint8_t *td = wuji_hid_get_touch_report_descriptor(&tlen);
 		const uint8_t *bd = wuji_hid_get_button_report_descriptor(&blen);
 		assert(td != NULL && tlen > 500U);
-		assert(bd != NULL && blen > 40U && blen < 120U);
-		/* Touch-only descriptor: starts with Digitizer/Touch Screen and contains NO Consumer page (0x05 0x0C) */
+		assert(bd != NULL && blen >= 25U && blen < 80U);
+		/* Touch descriptor: Digitizer (0x0D/0x04) + minimal unused Consumer Control (0x0C/0x01, Report ID 4)
+		 * so 24A446 IOHIDEventDriver 'Peppy Touch Display' matches non-deferred without advertising Keyboard. */
 		assert(td[0] == 0x05U && td[1] == 0x0DU && td[2] == 0x09U && td[3] == 0x04U);
-		for (size_t i = 0; i + 1U < tlen; i++) {
-			assert(!(td[i] == 0x05U && td[i + 1U] == 0x0CU));
+		bool td_has_peppy_cons = false;
+		for (size_t i = 0; i + 3U < tlen; i++) {
+			if (td[i] == 0x05U && td[i + 1U] == 0x0CU && td[i + 2U] == 0x09U && td[i + 3U] == 0x01U) {
+				td_has_peppy_cons = true;
+			}
+			/* Must NOT contain Report ID 2 (WUJI_HID_REPORT_BUTTONS) or Keyboard (0x05 0x07) */
+			assert(!(td[i] == 0x85U && td[i + 1U] == WUJI_HID_REPORT_BUTTONS));
+			assert(!(td[i] == 0x05U && td[i + 1U] == 0x07U));
 		}
-		/* Buttons-only descriptor: starts with Generic Desktop/Keyboard and contains Report ID 2 + Consumer page */
-		assert(bd[0] == 0x05U && bd[1] == 0x01U && bd[2] == 0x09U && bd[3] == 0x06U);
-		bool has_cons = false;
+		assert(td_has_peppy_cons);
+		/* Buttons-only descriptor: pure Consumer Control (0x0C/0x01, Report ID 2), NO Keyboard & NO Digitizer */
+		assert(bd[0] == 0x05U && bd[1] == 0x0CU && bd[2] == 0x09U && bd[3] == 0x01U);
+		bool bd_has_id2 = false;
 		for (size_t i = 0; i + 1U < blen; i++) {
-			if (bd[i] == 0x05U && bd[i + 1U] == 0x0CU) has_cons = true;
+			if (bd[i] == 0x85U && bd[i + 1U] == WUJI_HID_REPORT_BUTTONS) bd_has_id2 = true;
 			assert(!(bd[i] == 0x05U && bd[i + 1U] == 0x0DU));
+			assert(!(bd[i] == 0x05U && bd[i + 1U] == 0x07U));
 		}
-		assert(has_cons);
+		assert(bd_has_id2);
 
 		/* 1-frame instant confirm on peak=195 with 2 cells */
 		static struct wuji_thp_tracker t6;

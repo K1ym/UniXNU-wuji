@@ -28,6 +28,7 @@ extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" void wuji_hid_get_edge_install(uint32_t *outcome, uint32_t *copied, uint32_t *bad_slot);
 extern "C" void wuji_hid_dispatch_edge_hook(void *, void *, uint32_t);
+extern "C" void wuji_hid_input_try_edge_install(IOService *svc);
 extern "C" void wuji_hid_input_get_diag(IOService *svc, uint32_t *desc_cnt, uint32_t *open_cnt, uint32_t *rep_ok, int32_t *rep_err, char *drv_buf, size_t drv_len);
 
 /* --- Verified TB324ZC / SM8850 (Canoe v2 DTB #8 + DTBO #35) Physical Hardware Map --- */
@@ -1645,13 +1646,17 @@ wuji_input_dump_summary(void)
 	int irq_lvl = gIn.tlmm ? (tlmm_get_in(kGpioTouchIrq) ? 1 : 0) : -1;
 	uint32_t polls = __atomic_load_n(&gIn.tchPolls, __ATOMIC_RELAXED);
 	uint32_t h_desc = 0, h_open = 0, h_rep = 0;
-	int32_t h_err = 0;
-	char h_drv[96];
+	uint32_t b_desc = 0, b_open = 0, b_rep = 0;
+	int32_t h_err = 0, b_err = 0;
+	char h_drv[96], b_drv[96];
 	h_drv[0] = '\0';
+	b_drv[0] = '\0';
 	IOService *hid = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
 	wuji_hid_input_get_diag(hid, &h_desc, &h_open, &h_rep, &h_err, h_drv, sizeof(h_drv));
+	IOService *bhid = __atomic_load_n(&gIn.btnHidSvc, __ATOMIC_ACQUIRE);
+	wuji_hid_input_get_diag(bhid, &b_desc, &b_open, &b_rep, &b_err, b_drv, sizeof(b_drv));
 
-	printf("wuji: in-summary: ready=%u S2(%u,0x%02x) S3(0x%08x,%u,0x%x,%u) S4(0x%08x,%d,%u,%u) S5(%u,0x%02x) touch(%s,%s/%s,ic=%u,d=0x%x,irq=%d,p=%u) S6(%d,0x%02x,%u) hid(desc=%u,open=%u,rep=%u/0x%x,drv=%s)\n",
+	printf("wuji: in-summary: ready=%u S2(%u,0x%02x) S3(0x%08x,%u,0x%x,%u) S4(0x%08x,%d,%u,%u) S5(%u,0x%02x) touch(%s,%s/%s,ic=%u,d=0x%x,irq=%d,p=%u) S6(%d,0x%02x,%u) hid(desc=%u,open=%u,rep=%u/0x%x,drv=%s) btn(open=%u,rep=%u,drv=%s)\n",
 	    (unsigned)__atomic_load_n(&gIn.summaryReady, __ATOMIC_ACQUIRE),
 	    (unsigned)gIn.s2Link, (unsigned)gIn.s2Rb,
 	    gIn.cmdDbInfo.magic, gIn.cmdDbInfo.vrm_count, gIn.s3Addr, (unsigned)gIn.s3Ok,
@@ -1664,7 +1669,8 @@ wuji_input_dump_summary(void)
 	    gIn.thpMode ? gIn.ic.frame_addr : gIn.ic.touch_data_addr,
 	    irq_lvl, (unsigned)polls,
 	    (int)gIn.s6Apid, (unsigned)gIn.s6Rt, (unsigned)gIn.s6Ok,
-	    (unsigned)h_desc, (unsigned)h_open, (unsigned)h_rep, (unsigned)h_err, h_drv);
+	    (unsigned)h_desc, (unsigned)h_open, (unsigned)h_rep, (unsigned)h_err, h_drv,
+	    (unsigned)b_open, (unsigned)b_rep, b_drv);
 	printf("wuji: in-hw: l4b(ap=%d st=%02x en=%02x md=%02x mv=%u) avdd(st=%02x rt=%02x drv=%02x 40=%02x.%02x.%02x.%02x.%02x) cfg(7=%x 48=%x 49=%x 50=%x 51=%x miso=%d) r14=%02x%02x%02x%02x ic(tx=%u rx=%u cmd=0x%x f=0x%x c=0x%x) pkt=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 	    (int)gIn.l4bApid, (unsigned)gIn.l4bStatus, (unsigned)gIn.l4bEn,
 	    (unsigned)gIn.l4bMode, (unsigned)gIn.l4bMv,
