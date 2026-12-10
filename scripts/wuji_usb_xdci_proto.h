@@ -114,6 +114,42 @@ wuji_smmu_fill_l1_identity_table(uint64_t *table_512)
 	}
 }
 
+/*
+ * The provider nub's configuration-string becomes IOUSBDeviceController's ConfigurationType (24A446
+ * IOUSBDeviceController::prepareDefaults; the boot arguments <nub>-configuration and
+ * IOUSBDeviceController-configuration override it).
+ *
+ * "standardMuxOnly" (fix11) matches no kernel personality: the family then waits for configd's
+ * USBDeviceConfiguration plug-in to send SetDeviceDescription, which never arrived on wuji, so the
+ * controller stayed off the bus (pwrOn=0, "goOnBus: not on bus").
+ *
+ * The *Bringup types below are the IOPropertyMatch values of the IOUSBDeviceConfigurator personalities in
+ * IOUSBDeviceFamily's own Info.plist: IOUSBDeviceConfigurator::start calls createUSBDevice() from the
+ * kernel task (no entitlement needed, skipped under -restore). Hardware result with the fix11 kernel and
+ * IOUSBDeviceController-configuration=standardBringup: 05ac:12ab enumerates 26 s after fastboot boot,
+ * usbmuxd lists DLXWUJI00001 and AppleUSBDeviceMux answers connects in both directions.
+ */
+#define WUJI_XDCI_CONFIGURATION "standardBringup" /* one configuration, one interface: AppleUSBMux */
+
+static inline bool
+wuji_xdci_configuration_is_kernel_built(const char *name)
+{
+	static const char *const kernel_built[] = {
+		"standardBringup", "ncmBringup", "ncmAuxBringup", "ncmAuxOnlyBringup", "iBridgeBringup",
+	};
+	if (!name) return false;
+	for (size_t i = 0U; i < sizeof(kernel_built) / sizeof(kernel_built[0]); i++) {
+		const char *a = kernel_built[i];
+		const char *b = name;
+		while (*a != '\0' && *a == *b) {
+			a++;
+			b++;
+		}
+		if (*a == '\0' && *b == '\0') return true;
+	}
+	return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

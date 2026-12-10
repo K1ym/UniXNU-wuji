@@ -70,9 +70,26 @@ test_l1_identity_table(void)
 	}
 }
 
+static void
+test_configuration_is_kernel_built(void)
+{
+	/* fix12: the nub must name a type the kernel's own IOUSBDeviceConfigurator personalities match. */
+	assert(wuji_xdci_configuration_is_kernel_built(WUJI_XDCI_CONFIGURATION));
+	assert(strcmp(WUJI_XDCI_CONFIGURATION, "standardBringup") == 0);
+	assert(sizeof(WUJI_XDCI_CONFIGURATION) == 16U);
+	/* fix11's value waits for configd and stays off the bus. */
+	assert(!wuji_xdci_configuration_is_kernel_built("standardMuxOnly"));
+	assert(!wuji_xdci_configuration_is_kernel_built("standardBringu"));
+	assert(!wuji_xdci_configuration_is_kernel_built("standardBringupX"));
+	assert(!wuji_xdci_configuration_is_kernel_built(""));
+	assert(!wuji_xdci_configuration_is_kernel_built(NULL));
+	assert(wuji_xdci_configuration_is_kernel_built("ncmAuxOnlyBringup"));
+}
+
 int
 main(void)
 {
+	test_configuration_is_kernel_built();
 	test_reuse_uefi_slot_and_avoid_bypass_bank();
 	test_skip_busy_banks_and_fresh_slot();
 	test_reject_ambiguous_masked_match();

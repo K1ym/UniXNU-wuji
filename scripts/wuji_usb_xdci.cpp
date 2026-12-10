@@ -459,6 +459,10 @@ public:
 		native_usb_stats[12] = native_usb_stats[12] + 1U;
 		vbusOverride(true);
 		native_usb_stats[15] = readReg(0x70CU);
+		if (native_usb_stats[12] == 1U) {
+			printf("wuji: xdci: power on (going on bus) dsts=0x%x\n", native_usb_stats[15]);
+			wuji_boot_log("wuji: xdci: power on (going on bus) dsts=0x%x\r\n", native_usb_stats[15]);
+		}
 		return kIOReturnSuccess;
 	}
 
@@ -607,7 +611,9 @@ wuji_usb_xdci_publish(void)
 		nub->setDeviceMemory(ranges);
 		nub->setName("usb-drd0");
 		nub->setProperty("bus-number", zero);
-		nub->setProperty("configuration-string", const_cast<char *>("standardMuxOnly"), 16);
+		/* Kernel-built description (IOUSBDeviceConfigurator): see WUJI_XDCI_CONFIGURATION in wuji_usb_xdci_proto.h. */
+		static char configuration[] = WUJI_XDCI_CONFIGURATION;
+		nub->setProperty("configuration-string", configuration, (unsigned int)sizeof(configuration));
 		nub->setProperty("u1-init-disable", true);
 		nub->setProperty("u2-init-disable", true);
 		OSSafeReleaseNULL(ranges);

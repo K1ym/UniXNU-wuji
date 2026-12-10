@@ -82,7 +82,10 @@ kernel_args = [
   "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3",
   "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=222", "pagani-gpu-dcvs-max=1050", "ci-mps=0", "fb-gpu=1", "fb-bgra=1", "wuji-te-phase-us=7000",
   "backlight=1", "battery=1",
-  "disable-watchdogd=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1"
+  # fix12: patch 0015 writes launchd's disabled.plist from these (before fix12 nothing read disable-watchdogd).
+  "disable-watchdogd=1", "lite=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1",
+  # Native Apple USB (05ac:12ab) with the kernel console on usbmux port 6278; usb=0 gives the COM4 CDC console instead.
+  "usb=1", "wuji-diag-port=6278"
 ]
 
 [payload.runtime]

@@ -10,6 +10,11 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <kern/thread.h>
+#include <libkern/OSByteOrder.h>
+#include <sys/errno.h>
+#include <sys/socket.h>
+#include <sys/kpi_socket.h>
 #include "wuji_usb_cdc_proto.h"
 #include "wuji_gpu_board.h"
 
@@ -40,6 +45,7 @@ extern "C" size_t wuji_cpufreq_format_diag(char *buf, size_t cap);
 extern "C" void wuji_cpufreq_set_mode(uint32_t mode);
 extern "C" size_t wuji_disp_format_diag(char *buf, size_t cap);
 extern "C" size_t wuji_boot_log_copy(char *dst, size_t cap);
+extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 extern "C" int32_t wuji_hid_set_edge_bottom_px(int32_t px);
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" uint32_t wuji_hid_get_last_edge_px(void);
@@ -667,6 +673,10 @@ usb_handle_console_cmd(char ch)
 		sync_xnu_msgbuf_to_ring();
 		break;
 	case WUJI_CMD_REGS: {
+		if (!gUsb.dwc) {
+			usb_ring_puts("\r\n[wuji-usb] regs: DWC3 is owned by AppleUSBXDCI (usb>=1)\r\n");
+			break;
+		}
 		uint32_t dsts = mmio_rd32(gUsb.dwc, kDwc3Dsts);
 		uint32_t dcfg = mmio_rd32(gUsb.dwc, kDwc3Dcfg);
 		uint32_t dctl = mmio_rd32(gUsb.dwc, kDwc3Dctl);
@@ -714,7 +724,11 @@ usb_handle_console_cmd(char ch)
 			    "\r\n[wuji-usb] rebooting to fastboot (sdam=0x7148 apid=%d old=0x%02x val=0x%02x rb=0x%02x ok)\r\n",
 			    (int)apid, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
 			usb_ring_puts(line);
-			usb_flush_before_reset(50U);
+			if (gUsb.dwc) {
+				usb_flush_before_reset(50U);
+			} else {
+				IOSleep(200); /* usbmux console: the reply is in the ring, the reset itself is the answer */
+			}
 			psci_system_reset();
 		}
 		break;
@@ -733,7 +747,11 @@ usb_handle_console_cmd(char ch)
 			    "\r\n[wuji-usb] clearing sdam=0x7148 & rebooting to Android (apid=%d old=0x%02x val=0x%02x rb=0x%02x ok)\r\n",
 			    (int)apid, (unsigned)old_v, (unsigned)new_v, (unsigned)rb_v);
 			usb_ring_puts(line);
-			usb_flush_before_reset(50U);
+			if (gUsb.dwc) {
+				usb_flush_before_reset(50U);
+			} else {
+				IOSleep(200); /* usbmux console: the reply is in the ring, the reset itself is the answer */
+			}
 			psci_system_reset();
 		}
 		break;
@@ -819,7 +837,7 @@ usb_handle_console_cmd(char ch)
 		break;
 	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS! (usb>=1: same console on usbmux port wuji-diag-port)\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");
@@ -1162,6 +1180,197 @@ wuji_usb_cdc_probe(void)
 	}
 }
 
+/*
+ * --- usbmux diagnostic console (fix12) ---
+ * With usb>=1 the DWC3 belongs to Apple's AppleUSBXDCI and the COM4 CDC console is gone. The same log ring
+ * and command set are then served on a loopback TCP port (boot-arg wuji-diag-port=<port>), which a USB host
+ * reaches through AppleUSBDeviceMux (usbmux Connect to that port). It needs neither lockdownd nor pairing:
+ * the kernel message buffer and BOOTFB!/BOOTOS! stay reachable while user space is broken.
+ * Loopback only; off unless the boot argument is present.
+ */
+static volatile uint32_t gDiagTcpSched = 0U;
+static volatile uint32_t gDiagTcpSessions = 0U;
+
+/* BSD socket address layouts (stable ABI), kept local so this file needs no netinet headers. */
+struct wuji_sockaddr_in {
+	uint8_t  len;
+	uint8_t  family;
+	uint16_t port;      /* network order */
+	uint32_t addr;      /* network order */
+	uint8_t  zero[8];
+};
+struct wuji_sockaddr_in6 {
+	uint8_t  len;
+	uint8_t  family;
+	uint16_t port;      /* network order */
+	uint32_t flowinfo;
+	uint8_t  addr[16];
+	uint32_t scope_id;
+};
+static_assert(sizeof(wuji_sockaddr_in) == 16, "sockaddr_in layout");
+static_assert(sizeof(wuji_sockaddr_in6) == 28, "sockaddr_in6 layout");
+static constexpr int kDiagIpProtoTcp = 6;
+
+static bool
+diag_tcp_send_all(socket_t so, const char *data, size_t len)
+{
+	while (len > 0U) {
+		struct iovec iov;
+		iov.iov_base = const_cast<char *>(data);
+		iov.iov_len = len;
+		struct msghdr msg = {};
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		size_t sent = 0;
+		if (sock_send(so, &msg, 0, &sent) != 0 || sent == 0U || sent > len) {
+			return false;
+		}
+		data += sent;
+		len -= sent;
+	}
+	return true;
+}
+
+static void
+diag_tcp_session(socket_t so)
+{
+	static char tx[4096];
+	/* Every client starts with the newest 48 KiB of the kernel message buffer. */
+	while (wuji_log_ring_read(&gUsb.ring, tx, sizeof(tx)) > 0U) {
+	}
+	gUsb.msgSynced = false;
+	sync_xnu_msgbuf_to_ring();
+	usb_ring_puts("\r\n[wuji-diag] kernel console over usbmux; send ? for commands\r\n");
+	for (;;) {
+		sync_xnu_msgbuf_to_ring();
+		size_t n;
+		while ((n = wuji_log_ring_read(&gUsb.ring, tx, sizeof(tx))) > 0U) {
+			if (!diag_tcp_send_all(so, tx, n)) {
+				return;
+			}
+		}
+		char rx[64];
+		struct iovec iov;
+		iov.iov_base = rx;
+		iov.iov_len = sizeof(rx);
+		struct msghdr msg = {};
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		size_t got = 0;
+		const errno_t e = sock_receive(so, &msg, MSG_DONTWAIT, &got);
+		if (e == 0) {
+			if (got == 0U || got > sizeof(rx)) {
+				return; /* peer closed */
+			}
+			for (size_t i = 0; i < got; i++) {
+				usb_handle_console_cmd(rx[i]);
+			}
+			continue;
+		}
+		if (e != EWOULDBLOCK && e != EINTR) {
+			return;
+		}
+		IOSleep(20);
+	}
+}
+
+static socket_t
+diag_tcp_listen(bool v6, uint16_t port, errno_t *error_out)
+{
+	socket_t so = nullptr;
+	errno_t e = sock_socket(v6 ? PF_INET6 : PF_INET, SOCK_STREAM, kDiagIpProtoTcp, nullptr, nullptr, &so);
+	if (e == 0 && so) {
+		int one = 1;
+		(void)sock_setsockopt(so, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		if (v6) {
+			wuji_sockaddr_in6 sin6 = {};
+			sin6.len = sizeof(sin6);
+			sin6.family = AF_INET6;
+			sin6.port = OSSwapHostToBigInt16(port);
+			sin6.addr[15] = 1; /* ::1 */
+			e = sock_bind(so, reinterpret_cast<const struct sockaddr *>(&sin6));
+		} else {
+			wuji_sockaddr_in sin = {};
+			sin.len = sizeof(sin);
+			sin.family = AF_INET;
+			sin.port = OSSwapHostToBigInt16(port);
+			sin.addr = OSSwapHostToBigInt32(0x7F000001U); /* 127.0.0.1 */
+			e = sock_bind(so, reinterpret_cast<const struct sockaddr *>(&sin));
+		}
+		if (e == 0) {
+			e = sock_listen(so, 2);
+		}
+		if (e != 0) {
+			sock_close(so);
+			so = nullptr;
+		}
+	} else {
+		so = nullptr;
+	}
+	if (error_out) *error_out = e;
+	return so;
+}
+
+static void
+wuji_diag_tcp_thread(void *, wait_result_t)
+{
+	unsigned port = 0U;
+	(void)PE_parse_boot_argn("wuji-diag-port", &port, sizeof(port));
+	if (port == 0U || port > 65535U) {
+		thread_terminate(current_thread());
+		return;
+	}
+	wuji_log_ring_init(&gUsb.ring);
+	wuji_usb_cmd_parser_init(&gUsb.cmdParser);
+
+	/* lo0 gets its addresses from user space, so the binds fail until launchd has run: keep trying. */
+	socket_t listeners[2] = { nullptr, nullptr };
+	for (unsigned attempt = 0U; !listeners[0] && !listeners[1]; attempt++) {
+		IOSleep(attempt < 120U ? 500U : 5000U);
+		errno_t e4 = 0, e6 = 0;
+		listeners[0] = diag_tcp_listen(false, (uint16_t)port, &e4);
+		listeners[1] = diag_tcp_listen(true, (uint16_t)port, &e6);
+		if (!listeners[0] && !listeners[1] && (attempt % 40U) == 0U) {
+			printf("wuji: diag: bind loopback:%u -> v4=%d v6=%d (retrying)\n", port, (int)e4, (int)e6);
+		}
+	}
+	printf("wuji: diag: kernel console on loopback:%u (v4=%u v6=%u), reach it with usbmux Connect\n",
+	    port, listeners[0] ? 1U : 0U, listeners[1] ? 1U : 0U);
+	wuji_boot_log("wuji: diag: kernel console on loopback:%u (v4=%u v6=%u)\r\n",
+	    port, listeners[0] ? 1U : 0U, listeners[1] ? 1U : 0U);
+
+	for (;;) {
+		bool served = false;
+		for (unsigned i = 0U; i < 2U; i++) {
+			if (!listeners[i]) continue;
+			socket_t client = nullptr;
+			if (sock_accept(listeners[i], nullptr, 0, MSG_DONTWAIT, nullptr, nullptr, &client) != 0 || !client) {
+				continue;
+			}
+			__atomic_fetch_add(&gDiagTcpSessions, 1U, __ATOMIC_RELAXED);
+			diag_tcp_session(client);
+			(void)sock_shutdown(client, SHUT_RDWR);
+			sock_close(client);
+			served = true;
+		}
+		if (!served) {
+			IOSleep(100);
+		}
+	}
+}
+
+static void
+wuji_diag_tcp_schedule(void)
+{
+	unsigned port = 0U;
+	if (!PE_parse_boot_argn("wuji-diag-port", &port, sizeof(port)) || port == 0U) return;
+	if (__atomic_exchange_n(&gDiagTcpSched, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+	thread_t thread = nullptr;
+	if (kernel_thread_start(wuji_diag_tcp_thread, nullptr, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 static thread_call_t gUsbProbeCall = nullptr;
 static volatile uint32_t gUsbProbeSched = 0U;
 
@@ -1177,7 +1386,11 @@ void
 wuji_usb_cdc_schedule_probe(void)
 {
 	unsigned native_usb = 0U;
-	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) return;
+	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) {
+		/* AppleUSBXDCI owns the DWC3: serve the same console through usbmux instead (wuji-diag-port). */
+		wuji_diag_tcp_schedule();
+		return;
+	}
 	if (__atomic_exchange_n(&gUsbProbeSched, 1U, __ATOMIC_ACQ_REL) != 0U) return;
 	unsigned delay_ms = 12000U; /* 12s: safe post-UFS/APFS bring-up, 3s before touch SMMU probe */
 	(void)PE_parse_boot_argn("wuji-usb-delay", &delay_ms, sizeof(delay_ms));
