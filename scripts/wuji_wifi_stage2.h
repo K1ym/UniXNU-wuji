@@ -232,6 +232,41 @@ void   wuji_wifi_stage2_wake(void);
 /* Formatted logging routed into Wuji boot log + console. */
 void   wuji_wifi_stage2_logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
+/* Boot-time UFS LUN4 readiness wait budget (wuji_ufs verified-root scan takes ~66s). */
+#define WUJI_WIFI_LUN4_WAIT_MAX_MS   120000U
+#define WUJI_WIFI_LUN4_WAIT_STEP_MS    1000U
+
+enum wuji_wifi_wait_action {
+	WUJI_WAIT_DONE    = 0,
+	WUJI_WAIT_RETRY   = 1,
+	WUJI_WAIT_STOPPED = 2,
+	WUJI_WAIT_TIMEOUT = 3,
+	WUJI_WAIT_FAIL    = 4,
+};
+
+static inline enum wuji_wifi_wait_action
+wuji_wifi_lun4_wait_step(bool ready, bool retryable, bool stop_req,
+                         uint32_t waited_ms, uint32_t max_ms, uint32_t step_ms,
+                         uint32_t *sleep_ms_out)
+{
+	if (sleep_ms_out) *sleep_ms_out = 0U;
+	if (ready) return WUJI_WAIT_DONE;
+	if (stop_req) return WUJI_WAIT_STOPPED;
+	if (!retryable) return WUJI_WAIT_FAIL;
+	if (waited_ms >= max_ms) return WUJI_WAIT_TIMEOUT;
+	uint32_t rem = max_ms - waited_ms;
+	uint32_t s   = (step_ms == 0U || step_ms > rem) ? rem : step_ms;
+	if (sleep_ms_out) *sleep_ms_out = s;
+	return WUJI_WAIT_RETRY;
+}
+
+/* Control socket org.unixnu.wifi.control accepts clients only once WMI+en0 are up. */
+static inline bool
+wuji_wifi_ctl_ready(unsigned mode, uint32_t nw_stage, bool net_started)
+{
+	return mode >= WUJI_WIFI_MODE_STAGE3 && nw_stage >= 4U && net_started;
+}
+
 /* Compact one-line status and multi-line AP scan dump for USB diag console. */
 size_t wuji_wifi_stage2_format_status(char *buf, size_t len);
 size_t wuji_wifi_stage2_format_scan(char *buf, size_t len);

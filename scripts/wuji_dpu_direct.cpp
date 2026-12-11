@@ -743,6 +743,8 @@ wuji_dpu_vsync_irq_start(void (*cb)(void *), void *ctx, uint32_t mode)
 	const uint32_t initMdssSt = rd(mdssVa, WUJI_DPU_MDSS_HW_INTR_STATUS);
 	const uint32_t initTearSt = rd(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_ST);
 	const uint32_t teEn       = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_EN);
+	const uint32_t teInit     = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_INIT) & 0xFFFFU;
+	const uint32_t syncH      = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_SYNC_HEIGHT) & 0xFFFFU;
 	const uint32_t rdPtrCfg0  = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG);
 	const uint32_t wrPtrCfg0  = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_WR_PTR_IRQ_CFG);
 	const uint32_t arReg      = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_AUTOREF);
@@ -752,8 +754,8 @@ wuji_dpu_vsync_irq_start(void (*cb)(void *), void *ctx, uint32_t mode)
 
 	uint32_t rdPtrCfg1 = rdPtrCfg0;
 	if (mode == WUJI_DPU_VSYNC_MODE_RD_PTR) {
-		const uint32_t wantCfg = wuji_dpu_vsync_rdptr_cfg_sanitize(
-		    rdPtrCfg0, gDpu.height ? gDpu.height : 2560U);
+		const uint32_t wantCfg = wuji_dpu_vsync_rdptr_cfg_sanitize_v2(
+		    rdPtrCfg0, teInit, syncH, gDpu.height ? gDpu.height : 2560U);
 		if (wantCfg != rdPtrCfg0) {
 			wr(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG, wantCfg);
 			rdPtrCfg1 = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG);
@@ -800,10 +802,13 @@ wuji_dpu_vsync_irq_start(void (*cb)(void *), void *ctx, uint32_t mode)
 		}
 	}
 
+	const uint32_t enRb = rd(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN);
 	wuji_boot_log("wuji-vsync-irq: attach rc=0 intid=%u rb=0x%x router=0x%llx mode=%u mask=0x%x "
-	              "mdss=0x%x tear_st=0x%x te_en=0x%x rd_cfg=%u->%u wr_cfg=%u ar=0x%x\r\n",
+	              "en_rb=0x%x mdss=0x%x tear_st=0x%x te_en=0x%x te_init=%u sync_h=0x%x "
+	              "rd_cfg=%u->%u wr_cfg=%u ar=0x%x\r\n",
 	    WUJI_DPU_MDSS_INTID, gVsyncIrq.attachRb, (unsigned long long)gVsyncIrq.attachRouter,
-	    mode, mask, initMdssSt, initTearSt, teEn, rdPtrCfg0, rdPtrCfg1, wrPtrCfg0, arReg);
+	    mode, mask, enRb, initMdssSt, initTearSt, teEn, teInit, syncH,
+	    rdPtrCfg0, rdPtrCfg1, wrPtrCfg0, arReg);
 	return 0;
 }
 
@@ -839,6 +844,17 @@ wuji_dpu_vsync_irq_set_sleep(bool sleeping)
 	if (__atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U &&
 	    __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U &&
 	    gVsyncIrq.targetMask != 0U) {
+		if (gVsyncIrq.mode == WUJI_DPU_VSYNC_MODE_RD_PTR) {
+			const uintptr_t mdssVa = gDpu.mdss.va;
+			const uint32_t teInit  = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_INIT) & 0xFFFFU;
+			const uint32_t syncH   = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_SYNC_HEIGHT) & 0xFFFFU;
+			const uint32_t rdCfg   = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG);
+			const uint32_t wantCfg = wuji_dpu_vsync_rdptr_cfg_sanitize_v2(
+			    rdCfg, teInit, syncH, gDpu.height ? gDpu.height : 2560U);
+			if (wantCfg != rdCfg) {
+				wr(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG, wantCfg);
+			}
+		}
 		__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_ACQ_REL);
 		wuji_dpu_vsync_stats_on_wake(&gVsyncIrq.stats);
 		__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_RELEASE);
@@ -854,9 +870,12 @@ wuji_dpu_vsync_irq_set_sleep(bool sleeping)
 extern "C" bool
 wuji_dpu_vsync_irq_active(void)
 {
+	/* Only suppress flip-driven DCVS / SW latch fallbacks once HW VSync IRQ is proven firing
+	 * (count > 0); avoids starving A830Dcvs TE cadence if SPI delivery is silent. */
 	return __atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U &&
 	       __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) == 0U &&
-	       __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U;
+	       __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U &&
+	       __atomic_load_n(&gVsyncIrq.stats.count, __ATOMIC_ACQUIRE) > 0ULL;
 }
 
 extern "C" bool
@@ -900,14 +919,24 @@ wuji_dpu_format_diag(char *buf, size_t cap)
 	if (used + 32U < cap) {
 		struct wuji_dpu_vsync_snap snap = {};
 		(void)wuji_dpu_vsync_irq_snapshot(&snap);
-		const unsigned en = wuji_dpu_vsync_irq_active() ? 1U : 0U;
-		const unsigned sl = __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) ? 1U : 0U;
+		const unsigned en  = (__atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U &&
+		                      __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U) ? 1U : 0U;
+		const unsigned act = wuji_dpu_vsync_irq_active() ? 1U : 0U;
+		const unsigned sl  = __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) ? 1U : 0U;
 		const uint64_t spiCnt = (gVsyncIrq.spiAttached != 0U) ? armcpu_spi_count(WUJI_DPU_MDSS_INTID) : 0ULL;
+		uint32_t enReg = 0U, rdCfg = 0U, mdssSt = 0U, tearSt = 0U;
+		if (gDpu.mdss.va && sl == 0U && gVsyncIrq.mode != WUJI_DPU_VSYNC_MODE_OFF) {
+			enReg  = rd(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_EN);
+			rdCfg  = rd(gDpu.mdss.va, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG) & 0xFFFFU;
+			mdssSt = rd(gDpu.mdss.va, WUJI_DPU_MDSS_HW_INTR_STATUS);
+			tearSt = rd(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_ST);
+		}
 		int m = snprintf(buf + used, cap - used,
-		    "  VSYNC-IRQ en=%u mode=%u sleep=%u cnt=%llu spi=%llu spurious=%u dt_last=%u dt_min=%u dt_max=%u storm=%u\r\n",
-		    en, gVsyncIrq.mode, sl,
+		    "  VSYNC-IRQ en=%u act=%u mode=%u sleep=%u cnt=%llu spi=%llu spurious=%u dt_last=%u dt_min=%u dt_max=%u storm=%u en_reg=0x%x rd_cfg=%u mdss=0x%x tear=0x%x\r\n",
+		    en, act, gVsyncIrq.mode, sl,
 		    (unsigned long long)snap.count, (unsigned long long)spiCnt,
-		    snap.spurious, snap.dt_last_us, snap.dt_min_us, snap.dt_max_us, snap.storm_tripped);
+		    snap.spurious, snap.dt_last_us, snap.dt_min_us, snap.dt_max_us, snap.storm_tripped,
+		    enReg, rdCfg, mdssSt, tearSt);
 		if (m > 0) {
 			const size_t rem = cap - used;
 			used += ((size_t)m < rem) ? (size_t)m : rem - 1U;

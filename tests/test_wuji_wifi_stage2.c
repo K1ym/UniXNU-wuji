@@ -356,11 +356,59 @@ static void test_scan_ring_and_net_helpers(void) {
 	printf("[PASS] test_scan_ring_and_net_helpers\n");
 }
 
+static void test_lun4_wait_and_ctl_policy(void) {
+	uint32_t sleep_ms = 999U;
+	/* Ready immediately -> DONE */
+	assert(wuji_wifi_lun4_wait_step(true, false, false, 0U,
+	                                WUJI_WIFI_LUN4_WAIT_MAX_MS,
+	                                WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleep_ms) == WUJI_WAIT_DONE);
+	assert(sleep_ms == 0U);
+
+	/* Boot-time -ENXIO retries up to 120s in 1s increments, then times out */
+	uint32_t waited = 0U;
+	unsigned iters = 0U;
+	for (;;) {
+		enum wuji_wifi_wait_action act = wuji_wifi_lun4_wait_step(
+		    false, true, false, waited,
+		    WUJI_WIFI_LUN4_WAIT_MAX_MS, WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleep_ms);
+		if (act == WUJI_WAIT_TIMEOUT) break;
+		assert(act == WUJI_WAIT_RETRY && sleep_ms == WUJI_WIFI_LUN4_WAIT_STEP_MS);
+		waited += sleep_ms;
+		iters++;
+		assert(iters <= 120U);
+	}
+	assert(waited == WUJI_WIFI_LUN4_WAIT_MAX_MS && iters == 120U && sleep_ms == 0U);
+
+	/* Partial tail clamp when remaining < step */
+	assert(wuji_wifi_lun4_wait_step(false, true, false, 119600U,
+	                                WUJI_WIFI_LUN4_WAIT_MAX_MS,
+	                                WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleep_ms) == WUJI_WAIT_RETRY);
+	assert(sleep_ms == 400U);
+
+	/* Stop request cancels immediately; non-retryable error fails immediately */
+	assert(wuji_wifi_lun4_wait_step(false, true, true, 5000U,
+	                                WUJI_WIFI_LUN4_WAIT_MAX_MS,
+	                                WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleep_ms) == WUJI_WAIT_STOPPED);
+	assert(wuji_wifi_lun4_wait_step(false, false, false, 0U,
+	                                WUJI_WIFI_LUN4_WAIT_MAX_MS,
+	                                WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleep_ms) == WUJI_WAIT_FAIL);
+
+	/* Control socket readiness policy (prevents supplicant storm while nw_stage < 4) */
+	assert(!wuji_wifi_ctl_ready(WUJI_WIFI_MODE_STAGE2, 4U, true));
+	assert(!wuji_wifi_ctl_ready(WUJI_WIFI_MODE_STAGE3, 0U, false));
+	assert(!wuji_wifi_ctl_ready(WUJI_WIFI_MODE_STAGE3, 2U, false));
+	assert(!wuji_wifi_ctl_ready(WUJI_WIFI_MODE_STAGE3, 4U, false));
+	assert(wuji_wifi_ctl_ready(WUJI_WIFI_MODE_STAGE3, 4U, true));
+
+	printf("[PASS] test_lun4_wait_and_ctl_policy\n");
+}
+
 int main(void) {
 	test_dma_arena();
 	test_imsi_controller_and_storm_guard();
 	test_bdf_selector_and_mac();
 	test_scan_ring_and_net_helpers();
+	test_lun4_wait_and_ctl_policy();
 	printf("ALL wuji_wifi_stage2 TESTS PASSED!\n");
 	return 0;
 }

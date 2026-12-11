@@ -1,0 +1,80 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: boot-arg-gated one-shot migration rerun (wuji-rerun-migration=1)
+
+On persistent iPadOS 27 (24A446) Data seeds that already carry com.apple.migration.plist
+(buildVersion 24A446), datamigrator skips first-boot migration and never creates
+/containers/Data/Application or /containers/Shared/AppGroup, causing Files and
+DockFolderViewService to crash-loop in +[FILocalStorageNode sharedNodeWithDomain:] on a
+nil local-storage URL.
+
+Add a strictly boot-arg-gated helper in load_init_program() (wuji-rerun-migration=1,
+default 0) that unlinks ONLY /private/var/mobile/Library/Preferences/com.apple.migration.plist
+after the Data volume mounts and before launchd starts. Default 0 performs zero filesystem
+operations; ENOENT is treated as success and any error logs and continues booting.
+
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cfa322b..dbbced6 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9375,6 +9375,46 @@ wuji_launch_policy_apply(proc_t p, user_addr_t scratch)
+ 	}
+ 	return error;
+ }
++
++/*
++ * WUJI fix18c: opt-in one-shot migration rerun (wuji-rerun-migration=1, default 0).
++ *
++ * When a persistent Data seed already carries com.apple.migration.plist (e.g. buildVersion 24A446),
++ * datamigrator skips first-boot migration and never creates /containers/Data/Application or
++ * /containers/Shared/AppGroup, causing Files and DockFolderViewService to crash in
++ * +[FILocalStorageNode sharedNodeWithDomain:] on a nil local-storage URL.
++ *
++ * Strictly gated on boot-arg wuji-rerun-migration=1 (default 0: no-op). Unlinks ONLY
++ * /private/var/mobile/Library/Preferences/com.apple.migration.plist after the Data volume mounts
++ * and before launchd starts; never removes any other file or user data and never panics on error.
++ */
++volatile int wuji_migration_rerun_status = -1;
++static int
++wuji_migration_rerun_apply(proc_t p, user_addr_t scratch)
++{
++	static const char path[] = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
++	int rerun = 0;
++
++	if (!PE_parse_boot_argn("wuji-rerun-migration", &rerun, sizeof(rerun)) || rerun != 1) {
++		return 0;
++	}
++
++	struct unlink_args request = {.path = scratch + 0xa00};
++	int32_t result = 0;
++	int error = copyout(path, request.path, sizeof(path));
++	if (!error) {
++		error = unlink(p, &request, &result);
++	}
++	if (error == 0) {
++		printf("wuji: migration rerun: unlinked %s\n", path);
++		return 0;
++	}
++	if (error == ENOENT) {
++		printf("wuji: migration rerun: %s already absent (ENOENT)\n", path);
++		return 0;
++	}
++	return error;
++}
+ #endif
+ 
+ /*
+@@ -9449,6 +9489,13 @@ load_init_program(proc_t p)
+ 			printf("wuji: launch policy failed: %d (continuing)\n", wuji_launch_policy_status);
+ 		}
+ 	}
++	{
++		/* Opt-in one-shot migration rerun (wuji-rerun-migration=1); default 0 is a no-op. */
++		wuji_migration_rerun_status = wuji_migration_rerun_apply(p, (user_addr_t)scratch_addr);
++		if (wuji_migration_rerun_status) {
++			printf("wuji: migration rerun failed: %d (continuing)\n", wuji_migration_rerun_status);
++		}
++	}
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();

@@ -8,7 +8,9 @@ Zero proprietary blobs in repository. Fetches pinned public sources:
   - Linux v7.0.14      @ 458c6079fc1d41d564c37679c8ace02cd83ee817 (via fetch-sources.sh)
   - wpa_supplicant 2.12 (via fetch-sources.sh)
 
-Applies all 10 verified WCN7860 (Peach, 17cb:110e) patches with strict assertion
+Applies all verified WCN7860 (Peach, 17cb:110e) patches (32-vec MSI + WAKE,
+API-1-only BDF/regdb, QMI 0x0044 QDSS config download, FW_READY_IND TLVs,
+window reselect, MacPhyStride, non-MLO VDEV trailer, scan/GTK/TX tuning) with strict assertion
 guards, compiles ~125 arm64e kernel objects, namespaces internal globals with
 `_nwk` via llvm-objcopy, and produces `libWujiAth12kPeach.a` + `build-report.json`.
 """
@@ -102,12 +104,12 @@ def patch_fetch_sources_pinned_commit(module: Path) -> None:
 
 
 def apply_peach_patches(module: Path) -> list[str]:
-    """Apply all 10 verified WCN7860 (Peach, 17cb:110e) patches with strict assertions."""
+    """Apply all verified WCN7860 (Peach, 17cb:110e) patches with strict assertions."""
     applied: list[str] = []
     ath = module / "out/ath12k-src"
     mhi = module / "out/mhi-src"
 
-    # 1. WCN7860 (17cb:110e) PCI ID + Peach GCC hot reset (0x1e40304) + external sleep clock
+    # 1. WCN7860 (17cb:110e) PCI ID + 32-vec MSI layout (MHI+CE+WAKE+DP) + Peach GCC + board_api1_only
     patch_once(
         ath / "wifi7/pci.c",
         "#define QCC2072_DEVICE_ID\t\t0x1112\n",
@@ -124,8 +126,55 @@ def apply_peach_patches(module: Path) -> list[str]:
     )
     patch_once(
         ath / "wifi7/pci.c",
-        "\tcase QCC2072_DEVICE_ID:\n\t\tab->id.bdf_search",
-        "\tcase QCC2072_DEVICE_ID:\n\tcase WCN7860_DEVICE_ID:\n\t\tab->id.bdf_search",
+        "\t\t\t{ .name = \"MHI\", .num_vectors = 3, .base_vector = 0 },\n"
+        "\t\t\t{ .name = \"CE\", .num_vectors = 5, .base_vector = 3 },\n"
+        "\t\t\t{ .name = \"DP\", .num_vectors = 8, .base_vector = 8 },\n"
+        "\t\t},\n"
+        "\t},\n"
+        "};\n",
+        "\t\t\t{ .name = \"MHI\", .num_vectors = 3, .base_vector = 0 },\n"
+        "\t\t\t{ .name = \"CE\", .num_vectors = 5, .base_vector = 3 },\n"
+        "\t\t\t{ .name = \"DP\", .num_vectors = 8, .base_vector = 8 },\n"
+        "\t\t},\n"
+        "\t},\n"
+        "\t{ /* wuji-peach-msi-32: Peach HW2.0 32-vector MSI layout (MHI+CE+WAKE+DP) */\n"
+        "\t\t.total_vectors = 32,\n"
+        "\t\t.total_users = 4,\n"
+        "\t\t.users = (struct ath12k_msi_user[]) {\n"
+        "\t\t\t{ .name = \"MHI\", .num_vectors = 3, .base_vector = 0 },\n"
+        "\t\t\t{ .name = \"CE\", .num_vectors = 10, .base_vector = 3 },\n"
+        "\t\t\t{ .name = \"WAKE\", .num_vectors = 1, .base_vector = 13 },\n"
+        "\t\t\t{ .name = \"DP\", .num_vectors = 18, .base_vector = 14 },\n"
+        "\t\t},\n"
+        "\t},\n"
+        "};\n",
+        marker="wuji-peach-msi-32",
+        label="pci-peach-msi-32",
+    )
+    patch_once(
+        ath / "wifi7/pci.c",
+        "\tcase QCC2072_DEVICE_ID:\n"
+        "\t\tab->id.bdf_search = ATH12K_BDF_SEARCH_BUS_AND_BOARD;\n"
+        "\t\tab_pci->msi_config = &ath12k_wifi7_msi_config[0];\n"
+        "\t\tab->static_window_map = false;\n"
+        "\t\tab_pci->pci_ops = &ath12k_wifi7_pci_ops_wcn7850;\n"
+        "\t\tab_pci->window_reg_addr = WINDOW_REG_ADDRESS_QCC2072;\n"
+        "\t\tab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;\n"
+        "\t\t/* there is only one version till now */\n"
+        "\t\tab->hw_rev = ATH12K_HW_QCC2072_HW10;\n"
+        "\t\tbreak;\n",
+        "\tcase QCC2072_DEVICE_ID:\n"
+        "\tcase WCN7860_DEVICE_ID:\n"
+        "\t\tab->id.bdf_search = ATH12K_BDF_SEARCH_BUS_AND_BOARD;\n"
+        "\t\tab_pci->msi_config = (pci_dev->device == WCN7860_DEVICE_ID) ?\n"
+        "\t\t\t&ath12k_wifi7_msi_config[1] : &ath12k_wifi7_msi_config[0];\n"
+        "\t\tab->static_window_map = false;\n"
+        "\t\tab_pci->pci_ops = &ath12k_wifi7_pci_ops_wcn7850;\n"
+        "\t\tab_pci->window_reg_addr = WINDOW_REG_ADDRESS_QCC2072;\n"
+        "\t\tab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;\n"
+        "\t\t/* there is only one version till now */\n"
+        "\t\tab->hw_rev = ATH12K_HW_QCC2072_HW10;\n"
+        "\t\tbreak;\n",
         marker="case WCN7860_DEVICE_ID:",
         label="pci-probe-case",
     )
@@ -136,10 +185,25 @@ def apply_peach_patches(module: Path) -> list[str]:
         marker="0x1e40304",
         label="peach-gcc-hot-rst",
     )
+    patch_once(
+        ath / "hw.h",
+        "\t\tbool download_aux_ucode:1;\n",
+        "\t\tbool download_aux_ucode:1;\n\t\tbool board_api1_only:1;\t/* wuji-board-api1-only */\n",
+        marker="wuji-board-api1-only",
+        label="hw-h-board-api1-only",
+    )
     hw_c = ath / "wifi7/hw.c"
     detach_symlink(hw_c)
     hw_txt = hw_c.read_text()
     qcc_idx = hw_txt.index('.name = "qcc2072 hw1.0"')
+    if "/* wuji-board-api1-only */" not in hw_txt:
+        aux_old = ".download_aux_ucode = true,"
+        aux_idx = hw_txt.index(aux_old, qcc_idx)
+        hw_txt = (
+            hw_txt[:aux_idx]
+            + ".download_aux_ucode = true,\n\t\t\t.board_api1_only = true,\t/* wuji-board-api1-only */"
+            + hw_txt[aux_idx + len(aux_old):]
+        )
     if "/* wuji-peach-sleep-clk */" not in hw_txt:
         slp_old = ".internal_sleep_clock = true,"
         slp_idx = hw_txt.index(slp_old, qcc_idx)
@@ -164,7 +228,7 @@ def apply_peach_patches(module: Path) -> list[str]:
     hw_c.write_text(hw_txt)
     applied.append("1-wcn7860-hw20-pci-hal-hw")
 
-    # 2. Preserve 512 B PCIe MRRS on 0x110e (skip 128 B WCN7850 clamp)
+    # 2. Preserve 512 B PCIe MRRS on 0x110e + clamp MSI vectors to endpoint MMC & clear PVM mask
     patch_once(
         module / "src/nw_pci.c",
         '  { u32 ctl = 0; if (!nw_board->cfg_read(0x80000008, 2, &ctl)) { nw_board->cfg_write(0x80000008, 2, ctl & ~0x7000u); nw_board->cfg_read(0x80000008, 2, &sub_ctl_after); lx_log(6, "pci: device control %04x -> %04x", ctl, sub_ctl_after); } }',
@@ -172,9 +236,51 @@ def apply_peach_patches(module: Path) -> list[str]:
         marker="device_id != 0x110e",
         label="peach-512b-mrrs",
     )
-    applied.append("2-preserve-512b-mrrs")
+    patch_once(
+        module / "src/nw_pci.c",
+        "int pci_alloc_irq_vectors(struct pci_dev *d, unsigned int min, unsigned int max, unsigned int flags) {\n"
+        "  (void)flags; unsigned int n = max < 32 ? max : 32; if (n < min) return -ENOSPC;\n"
+        "  u32 lo, hi, data;\n"
+        "  if (nw_board->msi_target(&lo, &hi, &data)) return -ENOSPC;\n"
+        "  for (unsigned int i = 0; i < n; i++) { g_msi[i].msg.address_lo = lo; g_msi[i].msg.address_hi = hi; g_msi[i].msg.data = data + i; g_msi[i].pci.msi_attrib.is_64 = 1; }\n"
+        "  /* program the endpoint's MSI capability: target address, base data, number of vectors enabled, enable */\n"
+        "  int mme = 0; while ((1u << mme) < n) mme++;\n"
+        "  u32 ctl; nw_board->cfg_read(nw_board->msi_cap, 4, &ctl);\n"
+        "  int is64 = (ctl >> 23) & 1;\n"
+        "  nw_board->cfg_write(nw_board->msi_cap + 4, 4, lo);\n"
+        "  if (is64) { nw_board->cfg_write(nw_board->msi_cap + 8, 4, hi); nw_board->cfg_write(nw_board->msi_cap + 12, 4, data); }\n"
+        "  else nw_board->cfg_write(nw_board->msi_cap + 8, 4, data);\n"
+        "  ctl = (ctl & 0xff8fffffu) | ((u32)mme << 20) | (1u << 16);\n"
+        "  nw_board->cfg_write(nw_board->msi_cap, 4, ctl);\n"
+        "  d->nvec = n; d->msi_enabled = 1; d->irq = nw_board->irq_base; return n; }",
+        "int pci_alloc_irq_vectors(struct pci_dev *d, unsigned int min, unsigned int max, unsigned int flags) {\n"
+        "  (void)flags; /* wuji-msi-mmc-guard */\n"
+        "  u32 ctl = 0; if (nw_board->cfg_read(nw_board->msi_cap, 4, &ctl)) return -ENOSPC;\n"
+        "  u32 ctl_before = ctl;\n"
+        "  unsigned int mmc = (ctl >> 17) & 7u;\n"
+        "  unsigned int cap_max = (mmc <= 5u) ? (1u << mmc) : 32u;\n"
+        "  unsigned int n = max < cap_max ? max : cap_max;\n"
+        "  if (n > 32u) n = 32u;\n"
+        "  if (n < min) return -ENOSPC;\n"
+        "  u32 lo, hi, data;\n"
+        "  if (nw_board->msi_target(&lo, &hi, &data)) return -ENOSPC;\n"
+        "  int is64 = (ctl >> 23) & 1;\n"
+        "  for (unsigned int i = 0; i < n; i++) { g_msi[i].msg.address_lo = lo; g_msi[i].msg.address_hi = hi; g_msi[i].msg.data = data + i; g_msi[i].pci.msi_attrib.is_64 = is64; }\n"
+        "  int mme = 0; while ((1u << mme) < n) mme++;\n"
+        "  nw_board->cfg_write(nw_board->msi_cap + 4, 4, lo);\n"
+        "  if (is64) { nw_board->cfg_write(nw_board->msi_cap + 8, 4, hi); nw_board->cfg_write(nw_board->msi_cap + 12, 4, data); }\n"
+        "  else nw_board->cfg_write(nw_board->msi_cap + 8, 4, data);\n"
+        "  if ((ctl >> 24) & 1u) nw_board->cfg_write(nw_board->msi_cap + (is64 ? 16 : 12), 4, 0u);\n"
+        "  ctl = (ctl & 0xff8fffffu) | ((u32)mme << 20) | (1u << 16);\n"
+        "  nw_board->cfg_write(nw_board->msi_cap, 4, ctl);\n"
+        '  lx_log(4, "pci: msi cap=0x%x ctl=0x%08x->0x%08x mmc=%u n=%u", nw_board->msi_cap, ctl_before, ctl, mmc, n);\n'
+        "  d->nvec = n; d->msi_enabled = 1; d->irq = nw_board->irq_base; return (int)n; }",
+        marker="wuji-msi-mmc-guard",
+        label="pci-msi-mmc-guard",
+    )
+    applied.append("2-preserve-512b-mrrs-and-msi-cap")
 
-    # 3. MHI synchronous disable flush + PCIe global reset posted-write flush
+    # 3. MHI synchronous disable flush + PCIe global reset posted-write flush + Peach window reselect
     patch_once(
         mhi / "pm.c",
         "\t/* Wait for shutdown to complete */\n\tflush_work(&mhi_cntrl->st_worker);\n",
@@ -193,15 +299,421 @@ def apply_peach_patches(module: Path) -> list[str]:
         count=2,
         label="pci-global-reset-flush",
     )
-    applied.append("3-mhi-flush-and-reset-readback")
+    patch_once(
+        ath / "pci.c",
+        "\tif (window != ab_pci->register_window) {\n"
+        "\t\tiowrite32(WINDOW_ENABLE_BIT | window,\n"
+        "\t\t\t  ab->mem + ab_pci->window_reg_addr);\n",
+        "\tif (ab->hw_rev == ATH12K_HW_QCC2072_HW10 || window != ab_pci->register_window) { /* wuji-peach-window-reselect */\n"
+        "\t\tiowrite32(WINDOW_ENABLE_BIT | window,\n"
+        "\t\t\t  ab->mem + ab_pci->window_reg_addr);\n",
+        marker="wuji-peach-window-reselect",
+        label="pci-peach-window-reselect",
+    )
+    applied.append("3-mhi-flush-reset-and-window-reselect")
 
-    # 4. Peach GNG 2.0 QMI handshake: non-fatal aux_uc, omit forced TLV 0x33, respect !ag->mlo_capable
+    # 4. Peach GNG 2.0 QMI handshake: WAKE MSI in host_cap, QDSS 0x0044 download,
+    #    FW_READY_IND 0x0038 TLV decode, non-fatal aux_uc, omit TLV 0x33, milestone logs
+    patch_once(
+        ath / "qmi.h",
+        "struct qmi_wlanfw_fw_ready_ind_msg_v01 {\n\tchar placeholder;\n};\n",
+        "struct qmi_wlanfw_fw_ready_ind_msg_v01 { /* wuji-fw-ready-tlvs */\n"
+        "\tu8 hang_data_addr_offset_valid;\n"
+        "\tu32 hang_data_addr_offset;\n"
+        "\tu8 hang_data_length_valid;\n"
+        "\tu16 hang_data_length;\n"
+        "\tu8 soft_sku_features_valid;\n"
+        "\tu64 soft_sku_features;\n"
+        "};\n",
+        marker="wuji-fw-ready-tlvs",
+        label="qmi-h-fw-ready-tlvs",
+    )
+    patch_once(
+        ath / "qmi.h",
+        "struct qmi_wlanfw_bdf_download_resp_msg_v01 {\n"
+        "\tstruct qmi_response_type_v01 resp;\n"
+        "};\n",
+        "struct qmi_wlanfw_bdf_download_resp_msg_v01 {\n"
+        "\tstruct qmi_response_type_v01 resp;\n"
+        "};\n\n"
+        "/* wuji-qdss-qmi-0044: QDSS trace config download (required on Peach when QDSS_CFG_MISS is cleared) */\n"
+        "#define QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_V01\t\t0x0044\n"
+        "#define QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_RESP_V01\t\t0x0044\n"
+        "#define QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_MSG_V01_MAX_LEN\t6167\n"
+        "#define QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_RESP_MSG_V01_MAX_LEN\t7\n"
+        "#define ATH12K_QMI_QDSS_CFG_FILE\t\t\t\t\"qdss_trace_config.bin\"\n\n"
+        "struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01 {\n"
+        "\tu8 total_size_valid;\n"
+        "\tu32 total_size;\n"
+        "\tu8 seg_id_valid;\n"
+        "\tu32 seg_id;\n"
+        "\tu8 data_valid;\n"
+        "\tu32 data_len;\n"
+        "\tu8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];\n"
+        "\tu8 end_valid;\n"
+        "\tu8 end;\n"
+        "};\n\n"
+        "struct qmi_wlanfw_qdss_trace_config_download_resp_msg_v01 {\n"
+        "\tstruct qmi_response_type_v01 resp;\n"
+        "};\n",
+        marker="wuji-qdss-qmi-0044",
+        label="qmi-h-qdss-structs",
+    )
     patch_once(
         ath / "qmi.c",
-        '\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d\\n", ret);\n\t\t\treturn ret;\n',
-        '\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d (non-fatal on Peach)\\n", ret);\n\t\t\tret = 0;\n',
-        marker="non-fatal on Peach",
-        label="qmi-aux-uc-nonfatal",
+        '#include "debug.h"\n',
+        '#include "debug.h"\n#include "hif.h"\t/* wuji-qmi-hif */\n',
+        marker="wuji-qmi-hif",
+        label="qmi-c-include-hif",
+    )
+    patch_once(
+        ath / "qmi.c",
+        "static const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {\n",
+        "static const struct qmi_elem_info qmi_wlanfw_qdss_trace_config_download_req_msg_v01_ei[] = { /* wuji-qdss-ei */\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x10,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   total_size_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_4_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u32),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x10,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   total_size),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x11,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   seg_id_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_4_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u32),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x11,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   seg_id),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x12,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   data_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_DATA_LEN,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u16),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x12,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   data_len),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_1_BYTE,\n"
+        "\t\t.elem_len\t= QMI_WLANFW_MAX_DATA_SIZE_V01,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= VAR_LEN_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x12,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   data),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x13,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   end_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_1_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x13,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,\n"
+        "\t\t\t\t   end),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_EOTI,\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= QMI_COMMON_TLV_TYPE,\n"
+        "\t},\n"
+        "};\n\n"
+        "static const struct qmi_elem_info qmi_wlanfw_qdss_trace_config_download_resp_msg_v01_ei[] = {\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_STRUCT,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(struct qmi_response_type_v01),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x02,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_qdss_trace_config_download_resp_msg_v01,\n"
+        "\t\t\t\t   resp),\n"
+        "\t\t.ei_array\t= qmi_response_type_v01_ei,\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_EOTI,\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= QMI_COMMON_TLV_TYPE,\n"
+        "\t},\n"
+        "};\n\n"
+        "static const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {\n",
+        marker="wuji-qdss-ei",
+        label="qmi-c-qdss-ei",
+    )
+    patch_once(
+        ath / "qmi.c",
+        "static const struct qmi_elem_info qmi_wlanfw_fw_ready_ind_msg_v01_ei[] = {\n"
+        "\t{\n"
+        "\t\t.data_type = QMI_EOTI,\n"
+        "\t\t.array_type = NO_ARRAY,\n"
+        "\t},\n"
+        "};\n",
+        "static const struct qmi_elem_info qmi_wlanfw_fw_ready_ind_msg_v01_ei[] = { /* wuji-fw-ready-ei */\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x10,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   hang_data_addr_offset_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_4_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u32),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x10,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   hang_data_addr_offset),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x11,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   hang_data_length_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_2_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u16),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x11,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   hang_data_length),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_OPT_FLAG,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u8),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x12,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   soft_sku_features_valid),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type\t= QMI_UNSIGNED_8_BYTE,\n"
+        "\t\t.elem_len\t= 1,\n"
+        "\t\t.elem_size\t= sizeof(u64),\n"
+        "\t\t.array_type\t= NO_ARRAY,\n"
+        "\t\t.tlv_type\t= 0x12,\n"
+        "\t\t.offset\t\t= offsetof(struct qmi_wlanfw_fw_ready_ind_msg_v01,\n"
+        "\t\t\t\t   soft_sku_features),\n"
+        "\t},\n"
+        "\t{\n"
+        "\t\t.data_type = QMI_EOTI,\n"
+        "\t\t.array_type = NO_ARRAY,\n"
+        "\t},\n"
+        "};\n",
+        marker="wuji-fw-ready-ei",
+        label="qmi-c-fw-ready-ei",
+    )
+    patch_once(
+        ath / "qmi.c",
+        "\tif (ab->hw_params->qmi_cnss_feature_bitmap) {\n"
+        "\t\treq.feature_list_valid = 1;\n"
+        "\t\treq.feature_list = ab->hw_params->qmi_cnss_feature_bitmap;\n"
+        "\t}\n",
+        "\tif (ab->hw_params->qmi_cnss_feature_bitmap) {\n"
+        "\t\treq.feature_list_valid = 1;\n"
+        "\t\treq.feature_list = ab->hw_params->qmi_cnss_feature_bitmap;\n"
+        "\t}\n"
+        "\tif (ab->hw_rev == ATH12K_HW_QCC2072_HW10) { /* wuji-qmi-wake-msi */\n"
+        "\t\tu32 wake_data = 0, wake_base = 0;\n"
+        "\t\tint wake_n = 0;\n"
+        '\t\tif (!ath12k_hif_get_user_msi_vector(ab, "WAKE", &wake_n, &wake_data, &wake_base) &&\n'
+        "\t\t    wake_n > 0) {\n"
+        "\t\t\treq.wake_msi_valid = 1;\n"
+        "\t\t\treq.wake_msi = wake_data;\n"
+        "\t\t}\n"
+        '\t\tath12k_warn(ab, "qmi host_cap features=0x%llx wake_msi=%u (valid=%u)\\n",\n'
+        "\t\t\t    (unsigned long long)req.feature_list, req.wake_msi, req.wake_msi_valid);\n"
+        "\t}\n",
+        marker="wuji-qmi-wake-msi",
+        label="qmi-host-cap-wake-msi",
+    )
+    patch_once(
+        ath / "qmi.c",
+        '\tath12k_info(ab, "chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x\\n",\n'
+        "\t\t    ab->qmi.target.chip_id, ab->qmi.target.chip_family,\n"
+        "\t\t    ab->qmi.target.board_id, ab->qmi.target.soc_id);\n\n"
+        '\tath12k_info(ab, "fw_version 0x%x fw_build_timestamp %s fw_build_id %s",\n'
+        "\t\t    ab->qmi.target.fw_version,\n"
+        "\t\t    ab->qmi.target.fw_build_timestamp,\n"
+        "\t\t    ab->qmi.target.fw_build_id);\n",
+        '\tath12k_warn(ab, "chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x fw_caps 0x%llx\\n", /* wuji-target-cap-log */\n'
+        "\t\t    ab->qmi.target.chip_id, ab->qmi.target.chip_family,\n"
+        "\t\t    ab->qmi.target.board_id, ab->qmi.target.soc_id,\n"
+        "\t\t    (unsigned long long)(resp.fw_caps_valid ? resp.fw_caps : 0ULL));\n\n"
+        '\tath12k_warn(ab, "fw_version 0x%x fw_build_timestamp %s fw_build_id %s\\n",\n'
+        "\t\t    ab->qmi.target.fw_version,\n"
+        "\t\t    ab->qmi.target.fw_build_timestamp,\n"
+        "\t\t    ab->qmi.target.fw_build_id);\n",
+        marker="wuji-target-cap-log",
+        label="qmi-target-cap-log",
+    )
+    patch_once(
+        ath / "qmi.c",
+        "static int ath12k_qmi_wlanfw_mode_send(struct ath12k_base *ab,\n",
+        "static int ath12k_qmi_wlanfw_qdss_config_send(struct ath12k_base *ab) /* wuji-qdss-send */\n"
+        "{\n"
+        "\tstruct qmi_wlanfw_qdss_trace_config_download_req_msg_v01 *req;\n"
+        "\tstruct qmi_wlanfw_qdss_trace_config_download_resp_msg_v01 resp = {};\n"
+        "\tconst struct firmware *fw;\n"
+        "\tconst u8 *data;\n"
+        "\tu32 remaining;\n"
+        "\tu32 seg_id = 0;\n"
+        "\tstruct qmi_txn txn;\n"
+        "\tint ret;\n\n"
+        "\tfw = ath12k_core_firmware_request(ab, ATH12K_QMI_QDSS_CFG_FILE);\n"
+        "\tif (IS_ERR(fw)) {\n"
+        "\t\tret = PTR_ERR(fw);\n"
+        '\t\tath12k_warn(ab, "qmi failed to load %s: %d\\n", ATH12K_QMI_QDSS_CFG_FILE, ret);\n'
+        "\t\treturn ret;\n"
+        "\t}\n\n"
+        "\tif (!fw->size || fw->size > U32_MAX) {\n"
+        "\t\tret = fw->size ? -EFBIG : -EINVAL;\n"
+        "\t\tgoto out_release;\n"
+        "\t}\n\n"
+        "\treq = kzalloc_obj(*req);\n"
+        "\tif (!req) {\n"
+        "\t\tret = -ENOMEM;\n"
+        "\t\tgoto out_release;\n"
+        "\t}\n\n"
+        "\tdata = fw->data;\n"
+        "\tremaining = fw->size;\n"
+        "\twhile (remaining) {\n"
+        "\t\tmemset(req, 0, sizeof(*req));\n"
+        "\t\tmemset(&resp, 0, sizeof(resp));\n"
+        "\t\treq->total_size_valid = 1;\n"
+        "\t\treq->total_size = remaining;\n"
+        "\t\treq->seg_id_valid = 1;\n"
+        "\t\treq->seg_id = seg_id;\n"
+        "\t\treq->data_valid = 1;\n"
+        "\t\treq->data_len = min_t(u32, remaining, QMI_WLANFW_MAX_DATA_SIZE_V01);\n"
+        "\t\treq->end_valid = 1;\n"
+        "\t\treq->end = (remaining == req->data_len);\n"
+        "\t\tmemcpy(req->data, data, req->data_len);\n\n"
+        "\t\tret = qmi_txn_init(&ab->qmi.handle, &txn,\n"
+        "\t\t\t\t   qmi_wlanfw_qdss_trace_config_download_resp_msg_v01_ei,\n"
+        "\t\t\t\t   &resp);\n"
+        "\t\tif (ret < 0)\n"
+        "\t\t\tgoto out_free;\n\n"
+        "\t\tret = qmi_send_request(&ab->qmi.handle, NULL, &txn,\n"
+        "\t\t\t\t       QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_V01,\n"
+        "\t\t\t\t       QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_MSG_V01_MAX_LEN,\n"
+        "\t\t\t\t       qmi_wlanfw_qdss_trace_config_download_req_msg_v01_ei,\n"
+        "\t\t\t\t       req);\n"
+        "\t\tif (ret < 0) {\n"
+        "\t\t\tqmi_txn_cancel(&txn);\n"
+        "\t\t\tgoto out_free;\n"
+        "\t\t}\n\n"
+        "\t\tret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));\n"
+        "\t\tif (ret < 0)\n"
+        "\t\t\tgoto out_free;\n\n"
+        "\t\tif (resp.resp.result != QMI_RESULT_SUCCESS_V01) {\n"
+        '\t\t\tath12k_warn(ab, "qmi QDSS config seg %u failed, result=%u err=%u\\n",\n'
+        "\t\t\t\t    req->seg_id, resp.resp.result, resp.resp.error);\n"
+        "\t\t\tret = -EINVAL;\n"
+        "\t\t\tgoto out_free;\n"
+        "\t\t}\n\n"
+        "\t\tremaining -= req->data_len;\n"
+        "\t\tdata += req->data_len;\n"
+        "\t\tseg_id++;\n"
+        "\t}\n\n"
+        '\tath12k_warn(ab, "qmi QDSS config download ok (%zu B, %u segs)\\n", fw->size, seg_id);\n'
+        "\tret = 0;\n\n"
+        "out_free:\n"
+        "\tkfree(req);\n"
+        "out_release:\n"
+        "\trelease_firmware(fw);\n"
+        "\treturn ret;\n"
+        "}\n\n"
+        "static int ath12k_qmi_wlanfw_mode_send(struct ath12k_base *ab,\n",
+        marker="wuji-qdss-send",
+        label="qmi-c-qdss-send-fn",
+    )
+    patch_once(
+        ath / "qmi.c",
+        "\tif (hw_params->fw.download_aux_ucode) {\n"
+        "\t\tret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);\n"
+        "\t\tif (ret < 0) {\n"
+        '\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d\\n", ret);\n'
+        "\t\t\treturn ret;\n"
+        "\t\t}\n"
+        "\t}\n\n"
+        "\treturn ret;\n",
+        "\tif (hw_params->fw.download_aux_ucode) {\n"
+        "\t\tret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);\n"
+        "\t\tif (ret < 0) {\n"
+        '\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d (non-fatal on Peach)\\n", ret);\n'
+        "\t\t\tret = 0;\n"
+        "\t\t}\n"
+        "\t}\n\n"
+        "\tif (!(hw_params->qmi_cnss_feature_bitmap & BIT(CNSS_QDSS_CFG_MISS_V01))) { /* wuji-qdss-call */\n"
+        "\t\tret = ath12k_qmi_wlanfw_qdss_config_send(ab);\n"
+        "\t\tif (ret < 0) {\n"
+        '\t\t\tath12k_warn(ab, "qmi QDSS config download failed: %d (continuing)\\n", ret);\n'
+        "\t\t\tret = 0;\n"
+        "\t\t}\n"
+        "\t}\n\n"
+        "\treturn ret;\n",
+        marker="wuji-qdss-call",
+        label="qmi-aux-uc-and-qdss-call",
+    )
+    patch_once(
+        ath / "qmi.c",
+        '\tath12k_dbg(ab, ATH12K_DBG_QMI, "qmi firmware ready\\n");\n'
+        "\tath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, NULL);\n",
+        "\t{ /* wuji-fw-ready-log */\n"
+        "\t\tconst struct qmi_wlanfw_fw_ready_ind_msg_v01 *msg = decoded;\n"
+        '\t\tath12k_warn(ab, "qmi FW_READY_IND received (sku=0x%llx)\\n",\n'
+        "\t\t\t    (unsigned long long)(msg && msg->soft_sku_features_valid ? msg->soft_sku_features : 0ULL));\n"
+        "\t}\n"
+        "\tath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, NULL);\n",
+        marker="wuji-fw-ready-log",
+        label="qmi-fw-ready-ind-log",
     )
     patch_once(
         ath / "qmi.c",
@@ -222,12 +734,26 @@ def apply_peach_patches(module: Path) -> list[str]:
         marker="MLO disabled on Peach",
         label="qmi-mlo-respect",
     )
-    applied.append("4-peach-qmi-handshake")
+    applied.append("4-peach-qmi-qdss-wake-fw-ready")
 
-    # 5. OTP board_id dynamic BDF lookup (bdwlan.e<XX> -> bdwlan.elf fallback)
+    # 5. API-1-only Peach BDF & regdb fetch (zero board-2.bin invalid-magic errors) + OTP board_id lookup
+    patch_once(
+        ath / "core.c",
+        "\tfilename = ATH12K_BOARD_API2_FILE;\n\n"
+        "\tret = ath12k_core_create_board_name(ab, boardname, sizeof(boardname));\n",
+        "\tfilename = ATH12K_BOARD_API2_FILE;\n"
+        "\tboardname[0] = '\\0';\n"
+        "\tfallback_boardname[0] = '\\0';\n"
+        "\tif (ab->hw_params->fw.board_api1_only) /* wuji-bdf-api1-skip */\n"
+        "\t\tgoto api1;\n\n"
+        "\tret = ath12k_core_create_board_name(ab, boardname, sizeof(boardname));\n",
+        marker="wuji-bdf-api1-skip",
+        label="core-bdf-skip-api2",
+    )
     patch_once(
         ath / "core.c",
         "\tbd_api = 1;\n\tret = ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_DEFAULT_BOARD_FILE);\n",
+        "api1:\n"
         "\tbd_api = 1;\n\t{\n"
         "\t\tchar peach_bdf[24];\n"
         "\t\tu32 bid = ab->qmi.target.board_id;\n"
@@ -237,7 +763,7 @@ def apply_peach_patches(module: Path) -> list[str]:
         '\t\t\tsnprintf(peach_bdf, sizeof(peach_bdf), "bdwlan.e%02x", bid);\n'
         "\t\telse\n"
         '\t\t\tsnprintf(peach_bdf, sizeof(peach_bdf), "bdwlan%02x.e%02x", (bid >> 8) & 0xff, bid & 0xff);\n'
-        '\t\tath12k_info(ab, "peach board_id=0x%x -> %s\\n", bid, peach_bdf);\n'
+        '\t\tath12k_warn(ab, "peach board_id=0x%x -> %s\\n", bid, peach_bdf);\n'
         "\t\tif (!ath12k_core_fetch_board_data_api_1(ab, bd, peach_bdf) ||\n"
         '\t\t    !ath12k_core_fetch_board_data_api_1(ab, bd, "bdwlan.elf"))\n'
         "\t\t\tgoto success;\n"
@@ -246,9 +772,40 @@ def apply_peach_patches(module: Path) -> list[str]:
         marker="peach_bdf",
         label="core-otp-bdf-lookup",
     )
-    applied.append("5-otp-board-id-bdf")
+    patch_once(
+        ath / "core.c",
+        "int ath12k_core_fetch_regdb(struct ath12k_base *ab, struct ath12k_board_data *bd)\n"
+        "{\n"
+        "\tchar boardname[BOARD_NAME_SIZE], default_boardname[BOARD_NAME_SIZE];\n"
+        "\tint ret;\n\n"
+        "\tret = ath12k_core_create_board_name(ab, boardname, BOARD_NAME_SIZE);\n",
+        "int ath12k_core_fetch_regdb(struct ath12k_base *ab, struct ath12k_board_data *bd)\n"
+        "{\n"
+        "\tchar boardname[BOARD_NAME_SIZE], default_boardname[BOARD_NAME_SIZE];\n"
+        "\tint ret;\n\n"
+        "\tif (ab->hw_params->fw.board_api1_only) /* wuji-regdb-api1-skip */\n"
+        "\t\tgoto api1;\n\n"
+        "\tret = ath12k_core_create_board_name(ab, boardname, BOARD_NAME_SIZE);\n",
+        marker="wuji-regdb-api1-skip",
+        label="core-regdb-skip-api2",
+    )
+    patch_once(
+        ath / "core.c",
+        "\tret = ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_REGDB_FILE_NAME);\n",
+        "api1:\n\tret = ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_REGDB_FILE_NAME);\n",
+        marker="api1:\n\tret = ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_REGDB_FILE_NAME);",
+        label="core-regdb-api1-label",
+    )
+    patch_once(
+        ath / "core.c",
+        '\t\tath12k_dbg(ab, ATH12K_DBG_BOOT, "group %d started\\n", ag->id);\n',
+        '\t\tath12k_warn(ab, "core_qmi_firmware_ready: group %d started\\n", ag->id); /* wuji-fw-ready-done-log */\n',
+        marker="wuji-fw-ready-done-log",
+        label="core-fw-ready-done-log",
+    )
+    applied.append("5-otp-board-id-bdf-api1-only")
 
-    # 6. Disable MLO by default on Peach (avoids GNG 2.0 EAPOL 2/4 drop on MLO links)
+    # 6. Disable MLO on Peach + Linux v7.0.14 mac_phy_caps stride fix + non-MLO VDEV empty MLO trailer
     patch_once(
         ath / "core.c",
         "\tag->mlo_capable = true;\n",
@@ -256,7 +813,41 @@ def apply_peach_patches(module: Path) -> list[str]:
         marker="wuji-peach-no-mlo",
         label="core-disable-peach-mlo",
     )
-    applied.append("6-disable-peach-mlo")
+    patch_once(
+        ath / "wmi.c",
+        "\t\tsvc_rdy_ext->mac_phy_caps = kzalloc((svc_rdy_ext->tot_phy_id) * len,\n"
+        "\t\t\t\t\t\t    GFP_ATOMIC);\n",
+        "\t\tsvc_rdy_ext->mac_phy_caps = kzalloc((size_t)svc_rdy_ext->tot_phy_id *\n"
+        "\t\t\t\t\t\t    sizeof(*svc_rdy_ext->mac_phy_caps), /* wuji-mac-phy-stride */\n"
+        "\t\t\t\t\t\t    GFP_ATOMIC);\n",
+        marker="wuji-mac-phy-stride",
+        label="wmi-mac-phy-caps-stride",
+    )
+    patch_once(
+        ath / "wmi.c",
+        "\tlen = sizeof(*cmd) + TLV_HDR_SIZE +\n"
+        "\t\t(WMI_NUM_SUPPORTED_BAND_MAX * sizeof(*txrx_streams)) +\n"
+        "\t\t(is_ml_vdev ? TLV_HDR_SIZE + sizeof(*ml_params) : 0);\n",
+        "\tbool add_empty_mlo = (!is_ml_vdev && ar->ab->hw_rev == ATH12K_HW_QCC2072_HW10); /* wuji-vdev-mlo-trailer */\n"
+        "\tlen = sizeof(*cmd) + TLV_HDR_SIZE +\n"
+        "\t\t(WMI_NUM_SUPPORTED_BAND_MAX * sizeof(*txrx_streams)) +\n"
+        "\t\t(is_ml_vdev ? TLV_HDR_SIZE + sizeof(*ml_params) : (add_empty_mlo ? TLV_HDR_SIZE : 0));\n",
+        marker="wuji-vdev-mlo-trailer",
+        label="wmi-vdev-mlo-trailer-len",
+    )
+    patch_once(
+        ath / "wmi.c",
+        "\t\tether_addr_copy(ml_params->mld_macaddr.addr, args->mld_addr);\n"
+        "\t}\n",
+        "\t\tether_addr_copy(ml_params->mld_macaddr.addr, args->mld_addr);\n"
+        "\t} else if (add_empty_mlo) { /* wuji-vdev-mlo-trailer-hdr */\n"
+        "\t\ttlv = ptr;\n"
+        "\t\ttlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, 0);\n"
+        "\t}\n",
+        marker="wuji-vdev-mlo-trailer-hdr",
+        label="wmi-vdev-mlo-trailer-hdr",
+    )
+    applied.append("6-peach-mlo-mac-phy-stride-vdev-trailer")
 
     # 7. Scan dwell tuning (35ms active / 110ms passive) + skip 6 GHz / DFS in unconstrained scans
     patch_once(

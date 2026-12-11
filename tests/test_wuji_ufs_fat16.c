@@ -246,12 +246,16 @@ static void test_allowlist_and_mapping(void) {
 	       strcmp(out, "image/peach/aux_ucode20.elf") == 0);
 	assert(wuji_wifi_fw_map_name("qdss_trace_config.cfg", out, sizeof(out)) &&
 	       strcmp(out, "image/peach/qdss_trace_config_v2.cfg") == 0);
+	assert(wuji_wifi_fw_map_name("ath12k/QCC2072/hw1.0/qdss_trace_config.bin", out, sizeof(out)) &&
+	       strcmp(out, "image/peach/qdss_trace_config_v2.cfg") == 0);
 	assert(wuji_wifi_fw_map_name("bdwlan.e4f", out, sizeof(out)) &&
 	       strcmp(out, "image/peach/bdwlan.e4f") == 0);
 	assert(wuji_wifi_fw_map_name("board.bin", out, sizeof(out)) &&
 	       strcmp(out, "image/peach/bdwlan.elf") == 0);
 	assert(wuji_wifi_fw_map_name("regdb.bin", out, sizeof(out)) &&
 	       strcmp(out, "image/peach/regdb.bin") == 0);
+	assert(!wuji_wifi_fw_map_name("board-2.bin", out, sizeof(out)));
+	assert(!wuji_wifi_fw_map_name("ath12k/QCC2072/hw1.0/board-2.bin", out, sizeof(out)));
 	assert(!wuji_wifi_fw_map_name("bdwlan.e00", out, sizeof(out)));
 	assert(!wuji_wifi_fw_map_name("../amss.bin", out, sizeof(out)));
 	assert(!wuji_wifi_fw_map_name("wlan_mac.bin", out, sizeof(out)));

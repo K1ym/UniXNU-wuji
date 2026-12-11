@@ -857,8 +857,8 @@ wuji_wifi_fw_map_name(const char *fw_key, char *out_path, size_t out_cap)
 	if (streq_ci(base, "regdb.bin")) {
 		return copy_path("image/peach/regdb.bin", out_path, out_cap);
 	}
-	if (streq_ci(base, "board.bin") || streq_ci(base, "board-2.bin") ||
-	    streq_ci(base, "bdwlan.elf")) {
+	/* Raw API-1 BDF only; never map API-2 board-2.bin to raw ELF (causes invalid board magic) */
+	if (streq_ci(base, "board.bin") || streq_ci(base, "bdwlan.elf")) {
 		return copy_path("image/peach/bdwlan.elf", out_path, out_cap);
 	}
 	if (streq_ci(base, "Data.msc") || streq_ci(base, "Data20.msc")) {

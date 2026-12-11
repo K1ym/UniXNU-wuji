@@ -81,6 +81,7 @@ struct Stage2State {
 	bool     macReady;
 	bool     busMasterOn;
 	bool     diagLog;
+	bool     stormLogged;
 
 	int      lastErr;
 	char     stageStr[24];
@@ -239,15 +240,21 @@ int lun4BlockReadCb(void *, uint64_t lba, uint32_t count, void *dst) {
 	return wuji_ufs_lun4_read(lba, count, dst);
 }
 
-int mountModemPartitionLocked() {
+int mountModemPartitionLocked(bool quietEnxio = false, int *rawRcOut = nullptr,
+                              uint64_t *blksOut = nullptr, uint32_t *bsOut = nullptr) {
 	if (gS2.fatMounted) return 0;
 
 	uint64_t lun4Blocks = 0;
 	uint32_t lun4BlockBytes = 0;
 	int rc = wuji_ufs_lun4_capacity(&lun4Blocks, &lun4BlockBytes);
+	if (rawRcOut) *rawRcOut = rc;
+	if (blksOut)  *blksOut  = lun4Blocks;
+	if (bsOut)    *bsOut    = lun4BlockBytes;
 	if (rc != 0 || lun4BlockBytes != WUJI_UFS_BLOCK_BYTES || lun4Blocks < 64ULL) {
-		wuji_wifi_stage2_logf(3, "wuji: wifi: LUN4 capacity failed rc=%d blks=%llu bs=%u",
-		                      rc, static_cast<unsigned long long>(lun4Blocks), lun4BlockBytes);
+		if (!quietEnxio) {
+			wuji_wifi_stage2_logf(3, "wuji: wifi: LUN4 capacity failed rc=%d blks=%llu bs=%u",
+			                      rc, static_cast<unsigned long long>(lun4Blocks), lun4BlockBytes);
+		}
 		return -ENXIO;
 	}
 
@@ -651,6 +658,9 @@ errno_t ctlStatusToErrno(int status) {
 }
 
 errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *addr, void **unitinfo) {
+	if (!wuji_wifi_ctl_ready(gS2.mode, nw_wifi_stats.stage, gS2.netStarted)) {
+		return ENXIO;
+	}
 	auto *c = static_cast<ControlClient *>(IOMallocData(sizeof(ControlClient)));
 	if (!c) return ENOMEM;
 	memset(c, 0, sizeof(*c));
@@ -664,8 +674,10 @@ errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *addr, void **unitinfo) {
 	gS2.ctlClient = c;
 	IOLockUnlock(gS2.ctlLock);
 	*unitinfo = c;
-	wuji_wifi_stage2_logf(6, "wuji: wifi: control client connected session=%llu unit=%u",
-	                      static_cast<unsigned long long>(c->session), c->unit);
+	if (c->session <= 3U || gS2.diagLog) {
+		wuji_wifi_stage2_logf(6, "wuji: wifi: control client connected session=%llu unit=%u",
+		                      static_cast<unsigned long long>(c->session), c->unit);
+	}
 	return 0;
 }
 
@@ -727,6 +739,22 @@ void ctlWake(void *) {
 	wuji_wifi_stage2_wake();
 }
 
+/*
+ * Install the control transport callbacks BEFORE nw_wifi_start() for BOTH
+ * Stage 2a and Stage 2b (nw_wifi_control_bind requires transport.send != NULL).
+ * The user-visible kern_control socket itself is registered only once
+ * nw_wifi_stats.stage >= 4 && en0 is up, preventing supplicant reconnect storms.
+ */
+int installControlTransport() {
+	struct nw_control_transport tr = { nullptr, ctlSend, ctlWake };
+	int st = nw_wifi_control_transport_set(&tr);
+	if (st != NW_CONTROL_OK) {
+		wuji_wifi_stage2_logf(3, "wuji: wifi: control transport set failed: %d", st);
+		return -ctlStatusToErrno(st);
+	}
+	return 0;
+}
+
 int registerControlSocket() {
 	if (gS2.ctlRef) return 0;
 	struct kern_ctl_reg reg;
@@ -745,13 +773,6 @@ int registerControlSocket() {
 	if (rc != 0) {
 		wuji_wifi_stage2_logf(3, "wuji: wifi: ctl_register(%s) failed: %d", NW_CONTROL_NAME, rc);
 		return -rc;
-	}
-	struct nw_control_transport tr = { nullptr, ctlSend, ctlWake };
-	int st = nw_wifi_control_transport_set(&tr);
-	if (st != NW_CONTROL_OK) {
-		ctl_deregister(gS2.ctlRef);
-		gS2.ctlRef = nullptr;
-		return -ctlStatusToErrno(st);
 	}
 	wuji_wifi_stage2_logf(6, "wuji: wifi: registered control socket %s", NW_CONTROL_NAME);
 	return 0;
@@ -812,12 +833,53 @@ void stage2Worker(void *, wait_result_t) {
 	board.diagnostics = gS2.diagLog ? 1U : 0U;
 
 	setStage("s2-fw-mount", -20);
-	IOLockLock(gS2.fwLock);
-	int rc = mountModemPartitionLocked();
-	IOLockUnlock(gS2.fwLock);
-	if (rc != 0) {
-		setStage("s2-fw-fail", rc);
-		goto exit_worker;
+	int rc = 0;
+	{
+		int rawCapRc = 0;
+		uint64_t rawBlks = 0;
+		uint32_t rawBs = 0;
+		uint32_t lun4WaitedMs = 0U;
+		bool lun4WaitLogged = false;
+		for (;;) {
+			IOLockLock(gS2.fwLock);
+			rc = mountModemPartitionLocked(true, &rawCapRc, &rawBlks, &rawBs);
+			IOLockUnlock(gS2.fwLock);
+			uint32_t sleepMs = 0U;
+			enum wuji_wifi_wait_action act = wuji_wifi_lun4_wait_step(
+			    rc == 0, rc == -ENXIO,
+			    __atomic_load_n(&gS2.stopReq, __ATOMIC_ACQUIRE),
+			    lun4WaitedMs, WUJI_WIFI_LUN4_WAIT_MAX_MS,
+			    WUJI_WIFI_LUN4_WAIT_STEP_MS, &sleepMs);
+			if (act == WUJI_WAIT_DONE) {
+				if (lun4WaitLogged) {
+					wuji_wifi_stage2_logf(6, "wuji: wifi: UFS LUN4 ready after %us",
+					                      lun4WaitedMs / 1000U);
+				}
+				break;
+			}
+			if (act == WUJI_WAIT_RETRY) {
+				if (!lun4WaitLogged) {
+					lun4WaitLogged = true;
+					setStage("s2-wait-lun4", 0);
+					wuji_wifi_stage2_logf(6, "wuji: wifi: waiting for UFS LUN4 (rc=%d, up to %us)...",
+					                      rawCapRc, WUJI_WIFI_LUN4_WAIT_MAX_MS / 1000U);
+				}
+				workerSleepMs(sleepMs);
+				lun4WaitedMs += sleepMs;
+				continue;
+			}
+			if (act == WUJI_WAIT_STOPPED) {
+				setStage("stopped", 0);
+				goto exit_worker;
+			}
+			if (act == WUJI_WAIT_TIMEOUT) {
+				wuji_wifi_stage2_logf(3, "wuji: wifi: LUN4 capacity failed after %us rc=%d blks=%llu bs=%u",
+				                      lun4WaitedMs / 1000U, rawCapRc,
+				                      static_cast<unsigned long long>(rawBlks), rawBs);
+			}
+			setStage("s2-fw-fail", rc);
+			goto exit_worker;
+		}
 	}
 
 	setStage("s2-dma", -21);
@@ -860,10 +922,10 @@ void stage2Worker(void *, wait_result_t) {
 	}
 
 	nw_wifi_set_platform(&kPlat);
+	(void)installControlTransport();
 
 	if (gS2.mode >= WUJI_WIFI_MODE_STAGE3) {
 		publishMacToDt();
-		(void)registerControlSocket();
 	} else {
 		static const struct nw_wifi_events kStage2aEvents = {
 			stage2aOnScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
@@ -882,8 +944,12 @@ void stage2Worker(void *, wait_result_t) {
 	setStage("s2-booting", 0);
 
 	{
-		uint64_t sliceStart = nowNs();
-		uint64_t nextLogMs  = nowMs() + 15000ULL;
+		uint64_t sliceStart      = nowNs();
+		uint64_t nextLogMs       = nowMs() + 15000ULL;
+		uint32_t lastLoggedStage = nw_wifi_stats.stage;
+		uint32_t lastLoggedMsi   = 0U;
+		uint32_t lastLoggedScans = 0U;
+		uint32_t lastLoggedBss   = 0U;
 
 		while (!__atomic_load_n(&gS2.stopReq, __ATOMIC_ACQUIRE)) {
 			pPoll();
@@ -898,6 +964,7 @@ void stage2Worker(void *, wait_result_t) {
 						gS2.netStaticInited = true;
 					}
 					wuji_wifi_net_start(gS2.mac);
+					(void)registerControlSocket();
 				} else if (gS2.mode == WUJI_WIFI_MODE_STAGE2 && !gS2.initialScanSent) {
 					gS2.initialScanSent = true;
 					setStage("S2a-READY", 0);
@@ -909,7 +976,8 @@ void stage2Worker(void *, wait_result_t) {
 				}
 			}
 
-			if (gS2.imsi.storm_tripped) {
+			if (gS2.imsi.storm_tripped && !gS2.stormLogged) {
+				gS2.stormLogged = true;
 				wuji_wifi_stage2_logf(3, "wuji: wifi: iMSI empty-IRQ storm guard tripped (>= %u); falling back to polling",
 				                      WUJI_IMSI_EMPTY_STORM_LIMIT);
 				nw_wifi_irq_mode(0);
@@ -929,10 +997,19 @@ void stage2Worker(void *, wait_result_t) {
 			}
 
 			uint64_t curMs = nowMs();
-			if (curMs >= nextLogMs) {
-				nextLogMs = curMs + 30000ULL;
-				wuji_wifi_stage2_logf(6, "wuji: wifi: stage=%u msi=%u seen=0x%08x scans=%u bss=%u dma=%u/%uKiB",
-				                      nw_wifi_stats.stage, gS2.imsi.irq_count, gS2.imsi.seen_bits,
+			bool stageChanged = (nw_wifi_stats.stage != lastLoggedStage);
+			bool statsChanged = (gS2.imsi.irq_count != lastLoggedMsi ||
+			                     nw_wifi_stats.scans != lastLoggedScans ||
+			                     nw_wifi_stats.bss_seen != lastLoggedBss);
+			if (stageChanged || (curMs >= nextLogMs && (statsChanged || lastLoggedMsi == 0U || gS2.diagLog))) {
+				lastLoggedStage = nw_wifi_stats.stage;
+				lastLoggedMsi   = gS2.imsi.irq_count;
+				lastLoggedScans = nw_wifi_stats.scans;
+				lastLoggedBss   = nw_wifi_stats.bss_seen;
+				nextLogMs       = curMs + (nw_wifi_stats.stage < 4U ? 30000ULL : 120000ULL);
+				wuji_wifi_stage2_logf(6, "wuji: wifi: stage=%u err=%d msi=%u seen=0x%08x scans=%u bss=%u dma=%u/%uKiB",
+				                      nw_wifi_stats.stage, nw_wifi_stats.last_err,
+				                      gS2.imsi.irq_count, gS2.imsi.seen_bits,
 				                      nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
 				                      gS2.dmaArena.used_bytes >> 10, gS2.dmaArena.peak_bytes >> 10);
 			}
@@ -1001,6 +1078,7 @@ int wuji_wifi_stage2_start(unsigned mode, const struct wuji_wifi_pcie_handoff *h
 	gS2.mode            = mode;
 	gS2.handoff         = *handoff;
 	gS2.diagLog         = logWifi != 0U;
+	gS2.stormLogged     = false;
 	gS2.initialScanSent = false;
 	gS2.scanCompletions = 0U;
 	wuji_wifi_scan_ring_reset(&gS2.scanRing);
@@ -1065,9 +1143,9 @@ size_t wuji_wifi_stage2_format_status(char *buf, size_t len) {
 	}
 	const char *st = gS2.stageStr[0] ? gS2.stageStr : "idle";
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-s2] mode=%u st=%s err=%d nw_stage=%u msi=%u(empty=%u,storm=%u,seen=0x%08x) "
+	    "\r\n[wuji-wifi-s2] mode=%u st=%s err=%d nw_stage=%u(err=%d) msi=%u(empty=%u,storm=%u,seen=0x%08x) "
 	    "lun4=%s(%u fw) dma=%u/%uKiB scans=%u bss=%u ctl_sess=%llu\r\n",
-	    gS2.mode, st, gS2.lastErr, nw_wifi_stats.stage,
+	    gS2.mode, st, gS2.lastErr, nw_wifi_stats.stage, nw_wifi_stats.last_err,
 	    gS2.imsi.irq_count, gS2.imsi.empty_count, gS2.imsi.storm_tripped, gS2.imsi.seen_bits,
 	    gS2.fatMounted ? gS2.modemSlot : "none", gS2.fwCacheCount,
 	    gS2.dmaArena.used_bytes >> 10, gS2.dmaArena.peak_bytes >> 10,

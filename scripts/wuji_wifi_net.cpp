@@ -1482,6 +1482,15 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 	memcpy(gMac, mac, 6U);
 	if (!gLockGrp) gLockGrp = lck_grp_alloc_init("wuji-wifi-net", LCK_GRP_ATTR_NULL);
 	if (!gNetLock && gLockGrp) gNetLock = lck_mtx_alloc_init(gLockGrp, LCK_ATTR_NULL);
+	if (gIf != nullptr) {
+		ifnet_set_lladdr(gIf, gMac, 6U);
+		ifnet_set_flags(gIf, IFF_UP, IFF_UP);
+		nw_wifi_set_events(&kNetEvents);
+		gStarted = true;
+		netLog(6, "en0 resumed MAC=%02x:%02x:%02x:%02x:%02x:%02x",
+		       gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5]);
+		return;
+	}
 
 	struct ifnet_init_eparams p;
 	memset(&p, 0, sizeof(p));

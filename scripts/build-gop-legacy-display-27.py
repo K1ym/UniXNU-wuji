@@ -546,7 +546,7 @@ disp_patches = [
         '        if(!latchTimer)return;\n'
         '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active()) {\n'
         '            latchCoarseWake=false;\n'
-        '            latchTimer->setTimeoutUS(12000);\n'
+        '            latchTimer->setTimeoutUS(initial ? 12000 : 150);\n'
         '            return;\n'
         '        }'
     ),

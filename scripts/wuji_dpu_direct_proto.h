@@ -51,6 +51,7 @@ extern "C" {
 #define WUJI_DPU_INTF_LINES            0x00B0U
 #define WUJI_DPU_TEAR_EN               0x0284U
 #define WUJI_DPU_TEAR_VSYNC            0x0288U
+#define WUJI_DPU_TEAR_SYNC_HEIGHT      0x028CU  /* sde_hw_intf_setup_te_config: 0xFFF0 in cmd mode */
 #define WUJI_DPU_TEAR_INIT             0x0294U
 #define WUJI_DPU_TEAR_RDPTR            0x0298U
 #define WUJI_DPU_TEAR_RD_PTR_IRQ_CFG   0x02A4U  /* sde_hw_intf_setup_te_config: RD_PTR line match */
@@ -220,6 +221,10 @@ uint32_t wuji_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,
 
 uint32_t wuji_dpu_vsync_mode_mask(uint32_t mode);
 uint32_t wuji_dpu_vsync_rdptr_cfg_sanitize(uint32_t cur_cfg, uint32_t panel_height);
+uint32_t wuji_dpu_vsync_rdptr_cfg_sanitize_v2(uint32_t cur_cfg,
+                                              uint32_t tear_init,
+                                              uint32_t sync_height,
+                                              uint32_t panel_height);
 uint32_t wuji_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
 void     wuji_dpu_vsync_stats_init(struct wuji_dpu_vsync_stats *s, uint32_t mode, uint32_t storm_limit);
 void     wuji_dpu_vsync_stats_on_wake(struct wuji_dpu_vsync_stats *s);

@@ -184,15 +184,23 @@ test_vsync_irq_register_map_and_mode_helpers(void)
 	assert(wuji_dpu_vsync_mode_mask(5U) == 0U);
 	assert(wuji_dpu_vsync_mode_mask(99U) == 0U);
 
-	/* TEAR_RD_PTR_IRQ_CFG sanitization */
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(0U, 2560U) == 1U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(1U, 2560U) == 1U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(120U, 2560U) == 120U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2560U, 2560U) == 2560U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 2560U) == 1U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(0xFFFFU, 2560U) == 1U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2560U, 0U) == 2560U);
-	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 0U) == 1U);
+	/* TEAR_RD_PTR_IRQ_CFG sanitization (SM8850 cmd-mode: TEAR_INIT=2560, SYNC_H=0xFFF0, RD_PTR=2561) */
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(2561U, 2560U, 0xFFF0U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(2600U, 2560U, 0xFFF0U, 2560U) == 2600U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(0U, 2560U, 0xFFF0U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(1U, 2560U, 0xFFF0U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(2560U, 2560U, 0xFFF0U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(0xFFFFU, 2560U, 0xFFF0U, 2560U) == 2561U);
+	/* Zero-init counter fallback (tear_init=0): valid lines [1..sync_height] */
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(1U, 0U, 2560U, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(120U, 0U, 2560U, 2560U) == 120U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(0U, 0U, 2560U, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize_v2(0xFFFFU, 0U, 2560U, 2560U) == 1U);
+	/* Legacy wrapper assumes SM8850 defaults (tear_init=panel_height, sync_height=0xFFF0) */
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(1U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(0U, 2560U) == 2561U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 0U) == 2561U);
 
 	/* Overflow-safe tick -> microsecond conversion at SM8850 19.2 MHz */
 	assert(wuji_dpu_ticks_to_us(0ULL, 19200000ULL) == 0U);

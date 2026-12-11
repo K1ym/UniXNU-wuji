@@ -369,7 +369,10 @@ void A830Dcvs::window(uint64_t now)
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
         if(lateUs>=5500u) {
-            const uint8_t boost=max8(levelAtLeast(config_.touchBoostKhz),min8(uint8_t(policy_+2),table_.count));
+            /* Step above current level_ (not only policy_) so heavy stalls during touchBoost (826 MHz)
+             * can reach 1000 MHz + higher DDR bus while still strictly bounded by ceiling(). */
+            const uint8_t base=max8(policy_,level_);
+            const uint8_t boost=max8(levelAtLeast(config_.touchBoostKhz),min8(uint8_t(base+2),table_.count));
             lateLevel_=min8(boost,ceiling());
             lateUntil_=now+ms(config_.lateHoldMs);
             ++stats_.lateBoosts;
@@ -450,6 +453,20 @@ void A830Dcvs::steer(uint64_t now)
             wakeUntil_=now+ms(config_.wakeBoostMs);
             ++stats_.wakeBoosts;
         }
+    }
+    /* Immediate severe late-frame boost (>= 5.5 ms): honor noteLateFrame() mid-window wake
+     * without waiting up to 8-16 ms for the next window() boundary. Mild late signals
+     * (< 5.5 ms) remain queued for window() where GPU busy is measured. */
+    const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+    if(late!=seenLate_ && __atomic_load_n(&lateMaxUs_,__ATOMIC_ACQUIRE)>=5500u) {
+        (void)__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
+        stats_.lateFrames+=late-seenLate_;
+        seenLate_=late;
+        const uint8_t base=max8(policy_,level_);
+        const uint8_t boost=max8(levelAtLeast(config_.touchBoostKhz),min8(uint8_t(base+2),table_.count));
+        lateLevel_=min8(boost,ceiling());
+        lateUntil_=now+ms(config_.lateHoldMs);
+        ++stats_.lateBoosts;
     }
     const uint8_t level=wanted(now);
     vote(now,level,busOf(level),lastBusyPermille_);

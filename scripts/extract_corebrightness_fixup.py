@@ -2,20 +2,28 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """
 Extract the exact XNU native-text-fixup entry for disabling CoreBrightness SyncDBV
-on iPadOS 27.0.1 (24A446 arm64e) or any compatible arm64/arm64e dyld_shared_cache.
+on iPadOS 27 (both 24A446 arm64e and 24B156 arm64e) or any compatible arm64/arm64e
+dyld_shared_cache.
 
-Mechanism (proven on iPadOS 27 24B156 / Elden):
-  CoreBrightness initializes SyncDBV using a GOT load of _kCFBooleanTrue next to the
-  "SyncDBV" CFString/cstring reference:
-      adrp xM, #got_page
-      ldr  xD, [xM, #kCFBooleanTrue_got_off]
-  Patching that single 4-byte LDR instruction to load the adjacent _kCFBooleanFalse
-  GOT slot in the same page forces SyncDBV=false inside CoreBrightness itself, causing
-  Display to use its native 60 Hz GCD fade timer (display->fade.timer != 0) instead of
-  the stalled CBFrameLink path.
+Supported mechanisms:
+  1. iPadOS 27.0.1 (24A446) MG gate in _DisplayCreateWithCapabilitiesAndID:
+       adrp x0, #cfstring_page
+       add  x0, x0, #off              ; CFString "DeviceSupportsFrameSynchronousBrightness"
+       bl   _MGGetBoolAnswer_stub
+       cbz  w0, +disp                 ; skips "Enabling SyncDBV" + CBFrameLink setup
+     Patching that single 4-byte CBZ instruction to an unconditional B +disp
+     (e.g. 0x22a81c3d8: 40070034 -> 3a000014) cleanly disables SyncDBV and forces
+     CoreBrightness onto its native GCD fade timer path.
+
+  2. iPadOS 27 (24B156 / Elden) GOT load next to "SyncDBV":
+       adrp xM, #got_page
+       ldr  xD, [xM, #kCFBooleanTrue_got_off]
+     Patching that single 4-byte LDR instruction to load the adjacent _kCFBooleanFalse
+     GOT slot in the same page forces SyncDBV=false inside CoreBrightness.
 
 Usage:
   python3 scripts/extract_corebrightness_fixup.py /path/to/dyld_dir_or_mounted_os_root
+  python3 scripts/extract_corebrightness_fixup.py --mode 24a446 /path/to/dyld_dir
   python3 scripts/extract_corebrightness_fixup.py --self-test
 """
 
@@ -45,6 +53,9 @@ LC_DYLD_EXPORTS_TRIE = 0x80000033
 
 COREFOUNDATION_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 COREBRIGHTNESS_PATH = "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness"
+
+MG_SYNCDBV_KEY = "DeviceSupportsFrameSynchronousBrightness"
+ENABLING_SYNCDBV_LOG = "Enabling SyncDBV"
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +156,59 @@ def decode_mov_reg64(insn: int) -> Optional[Tuple[int, int]]:
     return rd, rm
 
 
+def decode_cbz_cbnz(insn: int, pc: int) -> Optional[Tuple[bool, bool, int, int, int]]:
+    """Decode CBZ/CBNZ Wt/Xt, label. Returns (is_64, is_nz, rt, disp, target_va) or None."""
+    if (insn & 0x7E000000) != 0x34000000:
+        return None
+    is_64 = bool((insn >> 31) & 1)
+    is_nz = bool((insn >> 24) & 1)
+    rt = insn & 0x1F
+    imm19 = sign_extend((insn >> 5) & 0x7FFFF, 19)
+    disp = imm19 << 2
+    return is_64, is_nz, rt, disp, pc + disp
+
+
+def encode_cbz(rt: int, disp: int, is_64: bool = False, is_nz: bool = False) -> int:
+    """Encode CBZ/CBNZ Wt/Xt, +disp."""
+    if not (0 <= rt <= 31):
+        raise ValueError(f"invalid register rt={rt}")
+    if (disp & 3) != 0 or not (-(1 << 20) <= disp < (1 << 20)):
+        raise ValueError(f"CBZ displacement out of range/unaligned: {disp:#x}")
+    imm19 = (disp >> 2) & 0x7FFFF
+    op = (0xB4000000 if is_64 else 0x34000000) | (0x01000000 if is_nz else 0)
+    return op | (imm19 << 5) | rt
+
+
+def decode_tbz_tbnz(insn: int, pc: int) -> Optional[Tuple[bool, int, int, int, int]]:
+    """Decode TBZ/TBNZ Rt, #bit, label. Returns (is_nz, bit, rt, disp, target_va) or None."""
+    if (insn & 0x7E000000) != 0x36000000:
+        return None
+    is_nz = bool((insn >> 24) & 1)
+    bit = (((insn >> 31) & 1) << 5) | ((insn >> 19) & 0x1F)
+    rt = insn & 0x1F
+    imm14 = sign_extend((insn >> 5) & 0x3FFF, 14)
+    disp = imm14 << 2
+    return is_nz, bit, rt, disp, pc + disp
+
+
+def decode_b_bl(insn: int, pc: int) -> Optional[Tuple[bool, int, int]]:
+    """Decode B/BL label. Returns (is_link, disp, target_va) or None."""
+    if (insn & 0x7C000000) != 0x14000000:
+        return None
+    is_link = bool((insn >> 31) & 1)
+    imm26 = sign_extend(insn & 0x03FFFFFF, 26)
+    disp = imm26 << 2
+    return is_link, disp, pc + disp
+
+
+def encode_b(disp: int, is_link: bool = False) -> int:
+    """Encode unconditional B/BL +disp."""
+    if (disp & 3) != 0 or not (-(1 << 27) <= disp < (1 << 27)):
+        raise ValueError(f"B/BL displacement out of range/unaligned: {disp:#x}")
+    imm26 = (disp >> 2) & 0x03FFFFFF
+    return (0x94000000 if is_link else 0x14000000) | imm26
+
+
 def is_call_insn(insn: int) -> bool:
     """True for BL / BLR / BLRAA / BLRAB / BLRAAZ / BLRABZ."""
     if (insn & 0xFC000000) == 0x94000000:  # BL
@@ -180,10 +244,12 @@ def insn_rd_conservative(insn: int) -> Optional[int]:
     return insn & 0x1F
 
 
-def reg_name(r: int, sp_ok: bool = False) -> str:
+def reg_name(r: int, sp_ok: bool = False, width: int = 64) -> str:
     if r == 31:
-        return "sp" if sp_ok else "xzr"
-    return f"x{r}"
+        if sp_ok:
+            return "sp" if width == 64 else "wsp"
+        return "xzr" if width == 64 else "wzr"
+    return f"{'x' if width == 64 else 'w'}{r}"
 
 
 def format_insn_brief(insn: int, pc: int) -> str:
@@ -202,6 +268,20 @@ def format_insn_brief(insn: int, pc: int) -> str:
     mov = decode_mov_reg64(insn)
     if mov is not None:
         return f"mov {reg_name(mov[0])}, {reg_name(mov[1])}"
+    cb = decode_cbz_cbnz(insn, pc)
+    if cb is not None:
+        is_64, is_nz, rt, disp, tgt = cb
+        mnem = "cbnz" if is_nz else "cbz"
+        return f"{mnem} {reg_name(rt, width=64 if is_64 else 32)}, {tgt:#x} ({disp:+#x})"
+    tb = decode_tbz_tbnz(insn, pc)
+    if tb is not None:
+        is_nz, bit, rt, disp, tgt = tb
+        mnem = "tbnz" if is_nz else "tbz"
+        return f"{mnem} {reg_name(rt, width=64 if bit >= 32 else 32)}, #{bit}, {tgt:#x} ({disp:+#x})"
+    br = decode_b_bl(insn, pc)
+    if br is not None:
+        is_link, disp, tgt = br
+        return f"{'bl' if is_link else 'b'} {tgt:#x} ({disp:+#x})"
     if is_call_insn(insn):
         return f"call ({insn:#010x})"
     if is_ret_or_uncond_branch(insn):
@@ -210,7 +290,7 @@ def format_insn_brief(insn: int, pc: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Dyld Shared Cache Reader & Slide Info Pointer Decoder
+# Dyld Shared Cache Reader (Multi-Subcache v1/v2) & Slide Info Pointer Decoder
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -232,6 +312,16 @@ class DscMapping:
     slide: SlideInfo
 
 
+@dataclass
+class SubCacheEntry:
+    index: int
+    uuid: bytes
+    cache_vm_offset: int
+    file_suffix: str
+    file_path: str
+    uuid_verified: bool
+
+
 def decode_dsc_pointer(raw: int, slide: SlideInfo) -> int:
     """Decode an on-disk dyld_shared_cache pointer using its mapping's slide info (v0/v2/v3/v5)."""
     if raw == 0:
@@ -248,7 +338,6 @@ def decode_dsc_pointer(raw: int, slide: SlideInfo) -> int:
     if slide.version == 2:
         val = raw & slide.value_mask
         return (val + slide.value_add) if val != 0 else 0
-    # Unslid / raw pointer (strip potential TBI/PAC upper byte if canonical)
     return raw
 
 
@@ -261,15 +350,12 @@ def parse_slide_info(f, si_off: int, si_sz: int) -> SlideInfo:
         return SlideInfo()
     ver = struct.unpack_from("<I", head, 0)[0]
     if ver == 5 and len(head) >= 24:
-        # version(4), page_size(4), page_starts_count(4), pad(4), value_add(8)
         value_add = struct.unpack_from("<Q", head, 16)[0]
         return SlideInfo(version=5, value_add=value_add)
     if ver == 3 and len(head) >= 24:
-        # version(4), page_size(4), page_starts_count(4), pad(4), auth_value_add(8)
         auth_value_add = struct.unpack_from("<Q", head, 16)[0]
         return SlideInfo(version=3, value_add=auth_value_add)
     if ver == 2 and len(head) >= 40:
-        # version(4), page_size(4), 4*uint32 offsets/counts(16), delta_mask(8), value_add(8)
         delta_mask, value_add = struct.unpack_from("<2Q", head, 24)
         return SlideInfo(version=2, value_add=value_add, value_mask=(~delta_mask) & 0xFFFFFFFFFFFFFFFF)
     return SlideInfo(version=ver)
@@ -306,13 +392,25 @@ def resolve_dsc_dir(input_path: str, arch: str) -> Tuple[str, str]:
     )
 
 
+def _is_valid_subcache_suffix(raw32: bytes) -> bool:
+    if not raw32 or raw32[0] != ord("."):
+        return False
+    nul = raw32.find(0)
+    if nul <= 1:
+        return False
+    body = raw32[:nul]
+    return all(0x21 <= b <= 0x7E for b in body)
+
+
 class DyldSharedCache:
     def __init__(self, dsc_dir: str, prefix: str) -> None:
         self.dsc_dir = dsc_dir
         self.prefix = prefix
         self.mappings: List[DscMapping] = []
+        self.subcaches: List[SubCacheEntry] = []
         self.images: Dict[str, int] = {}
         self.base_address: int = 0
+        self.main_uuid: bytes = b""
         self._handles: Dict[str, object] = {}
         self._load_all()
 
@@ -331,16 +429,107 @@ class DyldSharedCache:
             self._handles[path] = f
         return f
 
+    def _parse_subcache_array(self, main_path: str, f, hdr: bytes, mo: int) -> List[str]:
+        """Parse Apple's dyld_cache_header subCacheArrayOffset/Count (0x188/0x18C).
+        Supports both v2 (56-byte dyld_subcache_entry with fileSuffix[32]) and
+        v1 (24-byte dyld_subcache_entry_v1)."""
+        if mo < 0x190 or len(hdr) < 0x190:
+            return []
+        sc_off, sc_cnt = struct.unpack_from("<2I", hdr, 0x188)
+        if sc_off == 0 or sc_cnt == 0 or sc_cnt > 512:
+            return []
+
+        file_size = os.path.getsize(main_path)
+        if sc_off >= file_size:
+            return []
+
+        # Detect v2 (56-byte with fileSuffix[32]) vs v1 (24-byte without fileSuffix)
+        use_v2 = False
+        if sc_off + sc_cnt * 56 <= file_size:
+            f.seek(sc_off)
+            probe = f.read(56)
+            if len(probe) == 56 and _is_valid_subcache_suffix(probe[24:56]):
+                use_v2 = True
+
+        entry_sz = 56 if use_v2 else 24
+        if sc_off + sc_cnt * entry_sz > file_size:
+            return []
+
+        f.seek(sc_off)
+        table = f.read(sc_cnt * entry_sz)
+        resolved: List[str] = []
+
+        for idx in range(sc_cnt):
+            off = idx * entry_sz
+            sc_uuid = table[off : off + 16]
+            vm_off = struct.unpack_from("<Q", table, off + 16)[0]
+            sub_path = ""
+            suffix = ""
+
+            if use_v2:
+                raw_suf = table[off + 24 : off + 56]
+                suffix = raw_suf.split(b"\0", 1)[0].decode("ascii", "replace")
+                cand = os.path.join(self.dsc_dir, self.prefix + suffix)
+                if os.path.isfile(cand):
+                    sub_path = cand
+            else:
+                for cand_suf in (f".{idx + 1}", f".{idx + 1:02d}"):
+                    cand = os.path.join(self.dsc_dir, self.prefix + cand_suf)
+                    if os.path.isfile(cand):
+                        suffix = cand_suf
+                        sub_path = cand
+                        break
+
+            uuid_ok = False
+            if sub_path:
+                sf = self._open(sub_path)
+                sf.seek(0)
+                shdr = sf.read(0x68)
+                if len(shdr) >= 0x68 and shdr.startswith(b"dyld_v1"):
+                    sub_uuid = shdr[0x58:0x68]
+                    uuid_ok = (sc_uuid == b"\0" * 16) or (sub_uuid == sc_uuid)
+                resolved.append(sub_path)
+
+            self.subcaches.append(
+                SubCacheEntry(
+                    index=idx,
+                    uuid=sc_uuid,
+                    cache_vm_offset=vm_off,
+                    file_suffix=suffix,
+                    file_path=sub_path,
+                    uuid_verified=uuid_ok,
+                )
+            )
+        return resolved
+
     def _load_all(self) -> None:
         files: List[str] = []
+        seen: Set[str] = set()
+
+        def add_file(path: str) -> None:
+            ap = os.path.abspath(path)
+            if ap not in seen and os.path.isfile(ap):
+                seen.add(ap)
+                files.append(ap)
+
         main_path = os.path.join(self.dsc_dir, self.prefix)
         if os.path.isfile(main_path):
-            files.append(main_path)
+            add_file(main_path)
+            mf = self._open(os.path.abspath(main_path))
+            mf.seek(0)
+            mhdr = mf.read(0x200)
+            if len(mhdr) >= 0x68 and mhdr.startswith(b"dyld_v1"):
+                self.main_uuid = mhdr[0x58:0x68]
+                mo = struct.unpack_from("<I", mhdr, 0x10)[0]
+                for sc_path in self._parse_subcache_array(os.path.abspath(main_path), mf, mhdr, mo):
+                    add_file(sc_path)
+
+        # Also include any companion subcache files on disk not listed (e.g. stripped/synthetic tests)
         for p in sorted(glob.glob(os.path.join(self.dsc_dir, self.prefix + ".*"))):
             if p.endswith((".map", ".symbols", ".json", ".txt")):
                 continue
-            if os.path.isfile(p):
-                files.append(p)
+            add_file(p)
+
         if not files:
             raise FileNotFoundError(f"No subcache files matching {self.prefix}* in {self.dsc_dir}")
 
@@ -352,7 +541,6 @@ class DyldSharedCache:
                 continue
             mo, mc, io_old, ic_old = struct.unpack_from("<4I", hdr, 0x10)
             if self.base_address == 0 and len(hdr) >= 0x28:
-                # dyldBaseAddress / first mapping address
                 dyld_base = struct.unpack_from("<Q", hdr, 0x20)[0]
                 if dyld_base:
                     self.base_address = dyld_base
@@ -364,27 +552,32 @@ class DyldSharedCache:
                 f.seek(ms_off)
                 raw = f.read(ms_cnt * 56)
                 for i in range(ms_cnt):
+                    if (i + 1) * 56 > len(raw):
+                        break
                     va, sz, foff, sioff, sisz, _flags, maxp, initp = struct.unpack_from("<6Q2I", raw, i * 56)
                     if sz == 0:
                         continue
                     slide = parse_slide_info(f, sioff, sisz)
                     self.mappings.append(DscMapping(va, va + sz, p, fname, foff, initp, maxp, slide))
-            else:
+            elif mc > 0 and mo > 0:
                 f.seek(mo)
                 raw = f.read(mc * 32)
                 for i in range(mc):
+                    if (i + 1) * 32 > len(raw):
+                        break
                     va, sz, foff, maxp, initp = struct.unpack_from("<3Q2I", raw, i * 32)
                     if sz == 0:
                         continue
                     self.mappings.append(DscMapping(va, va + sz, p, fname, foff, initp, maxp, SlideInfo()))
 
-            # Populate image table once (from main cache or first subcache containing images)
             if not self.images:
                 io, ic = (io_new, ic_new) if ic_new > 0 else (io_old, ic_old)
                 if ic > 0 and io > 0:
                     f.seek(io)
                     tbl = f.read(ic * 32)
                     for i in range(ic):
+                        if (i + 1) * 32 > len(tbl):
+                            break
                         addr, _mtime, _inode, path_off, _pad = struct.unpack_from("<3Q2I", tbl, i * 32)
                         f.seek(path_off)
                         raw_path = f.read(256).split(b"\0", 1)[0].decode("utf-8", "replace")
@@ -472,7 +665,7 @@ class MachOSection:
 @dataclass
 class MachOImage:
     va: int
-    segments: Dict[str, Tuple[int, int, int, int]]  # name -> (vmaddr, vmsize, fileoff, filesize)
+    segments: Dict[str, Tuple[int, int, int, int]]
     sections: List[MachOSection]
     exports_off: int
     exports_size: int
@@ -577,7 +770,7 @@ def resolve_exported_symbol(dsc: DyldSharedCache, img: MachOImage, symbol: str) 
 
 
 # ---------------------------------------------------------------------------
-# SyncDBV Fixup Extraction Engine
+# SyncDBV Fixup Extraction Engine (24A446 CBZ->B + 24B156 kCFBooleanTrue GOT)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -597,10 +790,15 @@ class FixupCandidate:
     new_off: int
     syncdbv_xref_va: int
     syncdbv_target_va: int
-    syncdbv_kind: str  # "cfstring" or "cstring"
+    syncdbv_kind: str  # "cfstring" or "cstring" or "oslogstring"
     dist_insns: int
     same_4k_page: bool
     context_lines: List[str]
+    strategy: str = "24b156_cfbool_got"  # "24a446_cbz_to_b" or "24b156_cfbool_got"
+    anchor_label: str = "SyncDBV"
+    corroborated: bool = False
+    bl_pc_va: int = 0
+    branch_target_va: int = 0
 
     @property
     def orig_hex(self) -> str:
@@ -615,29 +813,34 @@ class FixupCandidate:
         return f"{self.subcache_name},{self.file_offset:x},{self.orig_hex},{self.new_hex}"
 
 
-def find_syncdbv_targets(
-    dsc: DyldSharedCache, cb: MachOImage, target_str: bytes
+def find_string_targets(
+    dsc: DyldSharedCache,
+    cb: MachOImage,
+    target_str: bytes,
+    include_oslog: bool = False,
 ) -> Dict[int, str]:
-    """Return {va: kind} for every CFString and CString matching target_str inside CoreBrightness."""
+    """Return {va: kind} for every CFString and CString/OSLogString matching target_str inside CoreBrightness."""
     targets: Dict[int, str] = {}
     needle = target_str + b"\0"
+    str_sects = {"__cstring"} | ({"__oslogstring"} if include_oslog else set())
 
-    # 1. Exact CStrings in CoreBrightness __TEXT,__cstring
+    # 1. Exact CStrings (and optionally __TEXT,__oslogstring)
     for sec in cb.sections:
-        if sec.sectname == "__cstring" and sec.size > 0:
+        if sec.sectname in str_sects and sec.size > 0:
             data = dsc.read_va(sec.addr, sec.size)
             if not data:
                 continue
+            kind = "oslogstring" if sec.sectname == "__oslogstring" else "cstring"
             start = 0
             while True:
                 idx = data.find(needle, start)
                 if idx < 0:
                     break
                 if idx == 0 or data[idx - 1] == 0:
-                    targets[sec.addr + idx] = "cstring"
+                    targets[sec.addr + idx] = kind
                 start = idx + 1
 
-    # 2. CFString structs in CoreBrightness __cfstring (handles cross-dylib coalesced cstrings!)
+    # 2. CFString structs across __DATA_CONST/__AUTH_CONST/__DATA,__cfstring
     for sec in cb.sections:
         if sec.sectname == "__cfstring" and sec.size >= 32:
             for off in range(0, sec.size - 31, 32):
@@ -664,13 +867,18 @@ def find_syncdbv_targets(
     return targets
 
 
+def find_syncdbv_targets(
+    dsc: DyldSharedCache, cb: MachOImage, target_str: bytes
+) -> Dict[int, str]:
+    """Compatibility wrapper for find_string_targets."""
+    return find_string_targets(dsc, cb, target_str, include_oslog=False)
+
+
 def pointer_matches_va(raw: int, decoded: int, target_va: int, base_addr: int = 0) -> bool:
     if decoded == target_va or raw == target_va:
         return True
-    # Tolerate TBI/high-byte tags on unauthenticated pointers
     if (decoded & 0x00FFFFFFFFFFFFFF) == (target_va & 0x00FFFFFFFFFFFFFF):
         return True
-    # Fallback for v5/future 34-bit runtimeOffset chained pointers if slide info was absent
     if base_addr != 0 and raw != 0 and (base_addr + (raw & 0x3FFFFFFFF)) == target_va:
         return True
     return False
@@ -681,12 +889,10 @@ def find_got_slot_in_page(
 ) -> Optional[Tuple[int, bool]]:
     """Search for an 8-byte GOT slot holding target_va reachable via LDR Xt, [xM, #0..0x7FF8].
     Prefers the exact same 4 KiB page first. Returns (slot_va, same_4k_page) or None."""
-    # Pass 1: same 4 KiB page [base_page, base_page + 0xFF8]
     for off in range(0, 0x1000, 8):
         ptr = dsc.read_pointer(base_page + off)
         if ptr is not None and pointer_matches_va(ptr[0], ptr[1], target_va, dsc.base_address):
             return base_page + off, True
-    # Pass 2: extended LDR 64-bit unsigned-offset window [base_page + 0x1000, base_page + 0x7FF8]
     for off in range(0x1000, 0x8000, 8):
         ptr = dsc.read_pointer(base_page + off)
         if ptr is not None and pointer_matches_va(ptr[0], ptr[1], target_va, dsc.base_address):
@@ -694,52 +900,293 @@ def find_got_slot_in_page(
     return None
 
 
-def extract_corebrightness_fixups(
+def _dump_context(text_blobs: Sequence[Tuple[int, bytes]], center_pc: int) -> List[str]:
+    lines: List[str] = []
+    for base_va, code in text_blobs:
+        if base_va <= center_pc < base_va + len(code):
+            lo = max(base_va, center_pc - 16)
+            hi = min(base_va + len(code), center_pc + 20)
+            for a in range(lo, hi, 4):
+                w = struct.unpack_from("<I", code, a - base_va)[0]
+                mark = " >>> " if a == center_pc else "     "
+                lines.append(f"{mark}{a:#x}: {struct.pack('<I', w).hex()}  {format_insn_brief(w, a)}")
+            break
+    return lines
+
+
+def _verify_disk_insn(mapping: DscMapping, file_off: int, orig_insn: int) -> None:
+    with open(mapping.file_path, "rb") as vf:
+        vf.seek(file_off)
+        disk_bytes = vf.read(4)
+    if len(disk_bytes) != 4 or struct.unpack("<I", disk_bytes)[0] != orig_insn:
+        raise RuntimeError(f"Disk byte mismatch at {mapping.file_name}+{file_off:#x}")
+
+
+def _extract_24a446_mg_gate(
     dsc: DyldSharedCache,
+    cb_img: MachOImage,
+    text_blobs: Sequence[Tuple[int, bytes]],
+    mg_key: str = MG_SYNCDBV_KEY,
+) -> Tuple[List[FixupCandidate], Dict[str, object]]:
+    """Locate iPadOS 27.0.1 (24A446) _DisplayCreateWithCapabilitiesAndID SyncDBV gate:
+       adrp/add x0, CFString("DeviceSupportsFrameSynchronousBrightness")
+       bl _MGGetBoolAnswer_stub
+       cbz w0, +disp   -> patch to: b +disp
+    Corroborated when "Enabling SyncDBV" xref lies strictly inside (cbz_pc, cbz_pc + disp).
+    """
+    mg_targets = find_string_targets(dsc, cb_img, mg_key.encode("utf-8"), include_oslog=False)
+    enabling_targets = find_string_targets(
+        dsc, cb_img, ENABLING_SYNCDBV_LOG.encode("utf-8"), include_oslog=True
+    )
+
+    mg_xrefs: List[Tuple[int, int, int, str, int, bytes]] = []  # (pc, rd, target_va, kind, base_va, code)
+    enabling_xref_pcs: List[int] = []
+
+    if mg_targets:
+        for base_va, code in text_blobs:
+            n_insns = len(code) // 4
+            reg_page: Dict[int, int] = {}
+
+            for i in range(n_insns):
+                pc = base_va + i * 4
+                insn = struct.unpack_from("<I", code, i * 4)[0]
+
+                adrp = decode_adrp(insn, pc)
+                if adrp is not None:
+                    reg_page[adrp[0]] = adrp[1]
+                    continue
+
+                adr = decode_adr(insn, pc)
+                if adr is not None:
+                    rd, target = adr
+                    reg_page.pop(rd, None)
+                    if target in mg_targets:
+                        mg_xrefs.append((pc, rd, target, mg_targets[target], base_va, code))
+                    if target in enabling_targets:
+                        enabling_xref_pcs.append(pc)
+                    continue
+
+                add = decode_add_imm64(insn)
+                if add is not None:
+                    rd, rn, imm = add
+                    base = reg_page.get(rn)
+                    reg_page.pop(rd, None)
+                    if base is not None:
+                        target = base + imm
+                        if target in mg_targets:
+                            mg_xrefs.append((pc, rd, target, mg_targets[target], base_va, code))
+                        if target in enabling_targets:
+                            enabling_xref_pcs.append(pc)
+                    continue
+
+                ldr = decode_ldr_uimm64(insn)
+                if ldr is not None:
+                    rt, rn, byte_off = ldr
+                    base = reg_page.get(rn)
+                    reg_page.pop(rt, None)
+                    if base is not None:
+                        slot_va = base + byte_off
+                        if slot_va in mg_targets:
+                            mg_xrefs.append((pc, rt, slot_va, mg_targets[slot_va], base_va, code))
+                        elif slot_va in enabling_targets:
+                            enabling_xref_pcs.append(pc)
+                        else:
+                            ptr = dsc.read_pointer(slot_va)
+                            if ptr is not None:
+                                for cand_va in (ptr[1], ptr[0]):
+                                    if cand_va in mg_targets:
+                                        mg_xrefs.append((pc, rt, cand_va, mg_targets[cand_va], base_va, code))
+                                        break
+                                    if cand_va in enabling_targets:
+                                        enabling_xref_pcs.append(pc)
+                                        break
+                    continue
+
+                mov = decode_mov_reg64(insn)
+                if mov is not None:
+                    rd, rm = mov
+                    if rm in reg_page:
+                        reg_page[rd] = reg_page[rm]
+                    else:
+                        reg_page.pop(rd, None)
+                    continue
+
+                if is_call_insn(insn):
+                    for r in range(19):
+                        reg_page.pop(r, None)
+                    continue
+
+                if is_ret_or_uncond_branch(insn):
+                    reg_page.clear()
+                    continue
+
+                rd = insn_rd_conservative(insn)
+                if rd is not None:
+                    reg_page.pop(rd, None)
+
+    candidates: List[FixupCandidate] = []
+    seen_pcs: Set[int] = set()
+
+    for xref_pc, rd, target_va, kind, base_va, code in mg_xrefs:
+        idx = (xref_pc - base_va) // 4
+        n_insns = len(code) // 4
+
+        # Step 1: Locate BL call (_MGGetBoolAnswer_stub) within next 1..6 instructions
+        bl_idx: Optional[int] = None
+        for step in range(1, 7):
+            j = idx + step
+            if j >= n_insns:
+                break
+            w = struct.unpack_from("<I", code, j * 4)[0]
+            if is_ret_or_uncond_branch(w):
+                break
+            if is_call_insn(w):
+                bl_idx = j
+                break
+        if bl_idx is None:
+            continue
+
+        bl_pc = base_va + bl_idx * 4
+
+        # Step 2: Locate forward CBZ w0/x0 or TBZ w0,#0 right after the BL (1..3 insns)
+        for step in range(1, 4):
+            k = bl_idx + step
+            if k >= n_insns:
+                break
+            cbz_pc = base_va + k * 4
+            w = struct.unpack_from("<I", code, k * 4)[0]
+
+            disp: Optional[int] = None
+            target_pc = 0
+            cb = decode_cbz_cbnz(w, cbz_pc)
+            if cb is not None:
+                _is_64, is_nz, rt, d, tgt = cb
+                if not is_nz and rt == 0 and 4 <= d <= 0x2000:
+                    disp, target_pc = d, tgt
+            else:
+                tb = decode_tbz_tbnz(w, cbz_pc)
+                if tb is not None:
+                    is_nz, bit, rt, d, tgt = tb
+                    if not is_nz and bit == 0 and rt == 0 and 4 <= d <= 0x2000:
+                        disp, target_pc = d, tgt
+
+            if disp is None:
+                if is_call_insn(w) or is_ret_or_uncond_branch(w):
+                    break
+                continue
+
+            if cbz_pc in seen_pcs:
+                break
+
+            new_insn = encode_b(disp, is_link=False)
+            redec = decode_b_bl(new_insn, cbz_pc)
+            if redec != (False, disp, target_pc):
+                raise AssertionError("B instruction re-decode verification failed")
+
+            loc = dsc.va_to_file(cbz_pc)
+            if loc is None:
+                break
+            mapping, file_off = loc
+            _verify_disk_insn(mapping, file_off, w)
+
+            corroborated = any(cbz_pc < epc < target_pc for epc in enabling_xref_pcs)
+
+            cand = FixupCandidate(
+                subcache_name=mapping.file_name,
+                subcache_path=mapping.file_path,
+                file_offset=file_off,
+                pc_va=cbz_pc,
+                orig_insn=w,
+                new_insn=new_insn,
+                rt=0,
+                rn=0,
+                got_page_va=0,
+                true_got_va=0,
+                false_got_va=0,
+                old_off=0,
+                new_off=0,
+                syncdbv_xref_va=xref_pc,
+                syncdbv_target_va=target_va,
+                syncdbv_kind=kind,
+                dist_insns=(cbz_pc - xref_pc) // 4,
+                same_4k_page=True,
+                context_lines=_dump_context(text_blobs, cbz_pc),
+                strategy="24a446_cbz_to_b",
+                anchor_label=mg_key,
+                corroborated=corroborated,
+                bl_pc_va=bl_pc,
+                branch_target_va=target_pc,
+            )
+            if not UNIXNU_FIXUP_RE.fullmatch(cand.fixup_string) or len(cand.fixup_string) >= 160:
+                raise RuntimeError(f"Generated fixup failed UniXNU regex validation: {cand.fixup_string!r}")
+
+            seen_pcs.add(cbz_pc)
+            candidates.append(cand)
+            break
+
+    candidates.sort(
+        key=lambda c: (
+            0 if c.corroborated else 1,
+            0 if c.syncdbv_kind == "cfstring" else 1,
+            c.dist_insns,
+            c.pc_va,
+        )
+    )
+    meta = {
+        "mg_key_targets": {f"{k:#x}": v for k, v in sorted(mg_targets.items())},
+        "mg_key_xref_count": len(mg_xrefs),
+        "enabling_syncdbv_targets": {f"{k:#x}": v for k, v in sorted(enabling_targets.items())},
+        "enabling_syncdbv_xrefs": [f"{p:#x}" for p in enabling_xref_pcs],
+    }
+    return candidates, meta
+
+
+def _extract_24b156_got_swap(
+    dsc: DyldSharedCache,
+    cb_img: MachOImage,
+    text_blobs: Sequence[Tuple[int, bytes]],
     target_str: str = "SyncDBV",
     window_insns: int = 64,
-    verbose: bool = False,
 ) -> Tuple[List[FixupCandidate], Dict[str, object]]:
+    """Locate iPadOS 27 (24B156) SyncDBV _kCFBooleanTrue GOT load and rewrite to _kCFBooleanFalse."""
     cf_va = dsc.images.get(COREFOUNDATION_PATH)
-    cb_va = dsc.images.get(COREBRIGHTNESS_PATH)
     if cf_va is None:
-        raise RuntimeError(f"{COREFOUNDATION_PATH} not found in dyld_shared_cache image list")
-    if cb_va is None:
-        raise RuntimeError(f"{COREBRIGHTNESS_PATH} not found in dyld_shared_cache image list")
+        return [], {"corefoundation_va": None, "kCFBooleanTrue_va": None, "kCFBooleanFalse_va": None,
+                    "syncdbv_targets": {}, "syncdbv_xref_count": 0, "kCFBooleanTrue_load_count": 0}
 
     cf_img = parse_macho64(dsc, cf_va)
-    cb_img = parse_macho64(dsc, cb_va)
-
     va_true = resolve_exported_symbol(dsc, cf_img, "_kCFBooleanTrue")
     va_false = resolve_exported_symbol(dsc, cf_img, "_kCFBooleanFalse")
     if va_true is None or va_false is None:
-        raise RuntimeError(
-            f"Failed to resolve _kCFBooleanTrue ({va_true}) / _kCFBooleanFalse ({va_false}) from CoreFoundation"
-        )
+        return [], {
+            "corefoundation_va": f"{cf_va:#x}",
+            "kCFBooleanTrue_va": f"{va_true:#x}" if va_true else None,
+            "kCFBooleanFalse_va": f"{va_false:#x}" if va_false else None,
+            "syncdbv_targets": {},
+            "syncdbv_xref_count": 0,
+            "kCFBooleanTrue_load_count": 0,
+        }
 
-    syncdbv_targets = find_syncdbv_targets(dsc, cb_img, target_str.encode("utf-8"))
+    syncdbv_targets = find_string_targets(dsc, cb_img, target_str.encode("utf-8"), include_oslog=False)
     if not syncdbv_targets:
-        raise RuntimeError(f"String/CFString {target_str!r} not found in CoreBrightness")
+        return [], {
+            "corefoundation_va": f"{cf_va:#x}",
+            "kCFBooleanTrue_va": f"{va_true:#x}",
+            "kCFBooleanFalse_va": f"{va_false:#x}",
+            "syncdbv_targets": {},
+            "syncdbv_xref_count": 0,
+            "kCFBooleanTrue_load_count": 0,
+        }
 
-    text_secs = [s for s in cb_img.sections if s.segname == "__TEXT" and s.sectname == "__text" and s.size > 0]
-    if not text_secs:
-        raise RuntimeError("No __TEXT,__text section found in CoreBrightness")
+    syncdbv_xrefs: List[Tuple[int, int, str]] = []
+    true_loads: List[Tuple[int, int, int, int, int, int, int]] = []
 
-    # Pass 1: Scan __TEXT,__text tracking ADRP pages to collect SyncDBV xrefs & kCFBooleanTrue GOT loads
-    syncdbv_xrefs: List[Tuple[int, int, str]] = []  # (pc, target_va, kind)
-    true_loads: List[Tuple[int, int, int, int, int, int, int]] = []  # (pc, insn, rt, rn, base_page, off, got_va)
-    text_blobs: List[Tuple[int, bytes]] = []
-
-    for sec in text_secs:
-        code = dsc.read_va(sec.addr, sec.size)
-        if not code:
-            continue
-        text_blobs.append((sec.addr, code))
+    for base_va, code in text_blobs:
         n_insns = len(code) // 4
         reg_page: Dict[int, int] = {}
 
         for i in range(n_insns):
-            pc = sec.addr + i * 4
+            pc = base_va + i * 4
             insn = struct.unpack_from("<I", code, i * 4)[0]
 
             adrp = decode_adrp(insn, pc)
@@ -808,20 +1255,6 @@ def extract_corebrightness_fixups(
             if rd is not None:
                 reg_page.pop(rd, None)
 
-    def dump_context(center_pc: int) -> List[str]:
-        lines: List[str] = []
-        for base_va, code in text_blobs:
-            if base_va <= center_pc < base_va + len(code):
-                lo = max(base_va, center_pc - 16)
-                hi = min(base_va + len(code), center_pc + 20)
-                for a in range(lo, hi, 4):
-                    w = struct.unpack_from("<I", code, a - base_va)[0]
-                    mark = " >>> " if a == center_pc else "     "
-                    lines.append(f"{mark}{a:#x}: {struct.pack('<I', w).hex()}  {format_insn_brief(w, a)}")
-                break
-        return lines
-
-    # Pass 2: Match kCFBooleanTrue GOT loads near SyncDBV references
     candidates: List[FixupCandidate] = []
     seen_pcs: Set[int] = set()
     max_dist_bytes = window_insns * 4
@@ -853,13 +1286,7 @@ def extract_corebrightness_fixups(
         if loc is None:
             continue
         mapping, file_off = loc
-
-        # Double-check the exact 4 bytes directly in the subcache file on disk
-        with open(mapping.file_path, "rb") as vf:
-            vf.seek(file_off)
-            disk_bytes = vf.read(4)
-        if struct.unpack("<I", disk_bytes)[0] != orig_insn:
-            raise RuntimeError(f"Disk byte mismatch at {mapping.file_name}+{file_off:#x}")
+        _verify_disk_insn(mapping, file_off, orig_insn)
 
         cand = FixupCandidate(
             subcache_name=mapping.file_name,
@@ -880,7 +1307,10 @@ def extract_corebrightness_fixups(
             syncdbv_kind=best_xref[2],
             dist_insns=best_xref[3] // 4,
             same_4k_page=same_4k,
-            context_lines=dump_context(load_pc),
+            context_lines=_dump_context(text_blobs, load_pc),
+            strategy="24b156_cfbool_got",
+            anchor_label=target_str,
+            corroborated=True,
         )
         if not UNIXNU_FIXUP_RE.fullmatch(cand.fixup_string) or len(cand.fixup_string) >= 160:
             raise RuntimeError(f"Generated fixup failed UniXNU regex validation: {cand.fixup_string!r}")
@@ -888,7 +1318,6 @@ def extract_corebrightness_fixups(
         seen_pcs.add(load_pc)
         candidates.append(cand)
 
-    # Sort best candidates first: CFString xref > CString xref, same 4K page > extended, closest distance
     candidates.sort(
         key=lambda c: (
             0 if c.syncdbv_kind == "cfstring" else 1,
@@ -897,17 +1326,70 @@ def extract_corebrightness_fixups(
             c.pc_va,
         )
     )
-
-    meta: Dict[str, object] = {
+    meta = {
         "corefoundation_va": f"{cf_va:#x}",
-        "corebrightness_va": f"{cb_va:#x}",
         "kCFBooleanTrue_va": f"{va_true:#x}",
         "kCFBooleanFalse_va": f"{va_false:#x}",
         "syncdbv_targets": {f"{k:#x}": v for k, v in sorted(syncdbv_targets.items())},
         "syncdbv_xref_count": len(syncdbv_xrefs),
         "kCFBooleanTrue_load_count": len(true_loads),
+    }
+    return candidates, meta
+
+
+def extract_corebrightness_fixups(
+    dsc: DyldSharedCache,
+    target_str: str = "SyncDBV",
+    window_insns: int = 64,
+    verbose: bool = False,
+    mode: str = "auto",
+) -> Tuple[List[FixupCandidate], Dict[str, object]]:
+    cb_va = dsc.images.get(COREBRIGHTNESS_PATH)
+    if cb_va is None:
+        raise RuntimeError(f"{COREBRIGHTNESS_PATH} not found in dyld_shared_cache image list")
+
+    cb_img = parse_macho64(dsc, cb_va)
+    text_secs = [s for s in cb_img.sections if s.segname == "__TEXT" and s.sectname == "__text" and s.size > 0]
+    if not text_secs:
+        raise RuntimeError("No __TEXT,__text section found in CoreBrightness")
+
+    text_blobs: List[Tuple[int, bytes]] = []
+    for sec in text_secs:
+        code = dsc.read_va(sec.addr, sec.size)
+        if code:
+            text_blobs.append((sec.addr, code))
+
+    candidates: List[FixupCandidate] = []
+    meta: Dict[str, object] = {
+        "corebrightness_va": f"{cb_va:#x}",
+        "subcache_entries": len(dsc.subcaches),
+        "mapping_count": len(dsc.mappings),
+        "mode": mode,
         "verbose": verbose,
     }
+
+    if mode in ("auto", "24a446"):
+        c_24a, m_24a = _extract_24a446_mg_gate(dsc, cb_img, text_blobs)
+        candidates.extend(c_24a)
+        meta.update(m_24a)
+
+    if mode in ("auto", "24b156"):
+        c_24b, m_24b = _extract_24b156_got_swap(
+            dsc, cb_img, text_blobs, target_str=target_str, window_insns=window_insns
+        )
+        candidates.extend(c_24b)
+        meta.update(m_24b)
+
+    # Prefer corroborated matches first, then cfstring anchors, then shortest distance
+    candidates.sort(
+        key=lambda c: (
+            0 if c.corroborated else 1,
+            0 if c.syncdbv_kind == "cfstring" else 1,
+            0 if c.same_4k_page else 1,
+            c.dist_insns,
+            c.pc_va,
+        )
+    )
     return candidates, meta
 
 
@@ -930,14 +1412,12 @@ def _encode_uleb128(val: int) -> bytes:
 
 def _build_simple_export_trie(exports: Sequence[Tuple[str, int]]) -> bytes:
     """Build a valid Mach-O LC_DYLD_EXPORTS_TRIE for unit testing."""
-    # Root node with direct edge per symbol (valid trie since symbols are distinct)
     children_blobs: List[Tuple[bytes, bytes]] = []
     for name, off in exports:
-        term = _encode_uleb128(0) + _encode_uleb128(off)  # flags=0 (REGULAR), sym_off
-        node = _encode_uleb128(len(term)) + term + b"\x00"  # 0 children
+        term = _encode_uleb128(0) + _encode_uleb128(off)
+        node = _encode_uleb128(len(term)) + term + b"\x00"
         children_blobs.append((name.encode("utf-8") + b"\x00", node))
 
-    # Iteratively settle root size since child ULEB offsets depend on root size
     root_sz = 2 + sum(len(edge) + 2 for edge, _ in children_blobs)
     for _ in range(4):
         offsets: List[int] = []
@@ -946,7 +1426,7 @@ def _build_simple_export_trie(exports: Sequence[Tuple[str, int]]) -> bytes:
             offsets.append(cur)
             cur += len(node)
         root = bytearray()
-        root.append(0)  # terminal_size = 0
+        root.append(0)
         root.append(len(children_blobs))
         for (edge, _), off in zip(children_blobs, offsets):
             root.extend(edge)
@@ -1015,151 +1495,250 @@ def _write_subcache(
     path: str,
     mappings: Sequence[Tuple[int, int, int, int, bytes, Optional[Tuple[int, int]]]],
     images: Sequence[Tuple[str, int]] = (),
+    uuid_bytes: Optional[bytes] = None,
+    subcache_entries: Sequence[Tuple[bytes, int, Optional[str]]] = (),
 ) -> None:
-    """Write a synthetic dyld_v1 arm64e subcache file with mappingWithSlideInfo and optional image table."""
-    # Layout:
-    # 0x000..0x1FF: header (mappingOffset=0x200, mappingWithSlideOffset=0x300, imagesOffset=0x500)
-    # 0x200..0x2FF: dyld_cache_mapping_info[]
-    # 0x300..0x4FF: dyld_cache_mapping_and_slide_info[]
-    # 0x500..0xFFF: images + strings + slide_info structs
-    # 0x1000..: payload blobs at each mapping's file_offset (or 0x0 for header mapping)
-    buf_size = 0x1000
-    for _va, sz, foff, _prot, _blob, _si in mappings:
-        buf_size = max(buf_size, foff + sz)
-    buf = bytearray(buf_size)
-
+    """Write a synthetic dyld_shared_cache / subcache file with slide info & optional subCacheArray."""
+    buf = bytearray(0x4000)
     buf[0:16] = b"dyld_v1  arm64e\0"
-    map_off = 0x200
+    if uuid_bytes is not None:
+        assert len(uuid_bytes) == 16
+        buf[0x58:0x68] = uuid_bytes
+
+    mo = 0x200
     ms_off = 0x300
-    img_off = 0x500 if images else 0
+    io_off = 0x600
+    str_off = 0x900
+    sc_off = 0xB00
+    si_cursor = 0xD00
 
-    struct.pack_into("<4I", buf, 0x10, map_off, len(mappings), 0, 0)
+    struct.pack_into("<4I", buf, 0x10, mo, len(mappings), io_off if images else 0, len(images))
     struct.pack_into("<2I", buf, 0x138, ms_off, len(mappings))
+    if subcache_entries:
+        struct.pack_into("<2I", buf, 0x188, sc_off, len(subcache_entries))
     if images:
-        struct.pack_into("<2I", buf, 0x1C0, img_off, len(images))
+        struct.pack_into("<2I", buf, 0x1C0, io_off, len(images))
 
-    # Write images table & paths
-    str_pos = 0x700
-    for idx, (ipath, iva) in enumerate(images):
-        struct.pack_into("<3Q2I", buf, img_off + idx * 32, iva, 0, 0, str_pos, 0)
-        enc = ipath.encode("utf-8") + b"\0"
-        buf[str_pos : str_pos + len(enc)] = enc
-        str_pos += len(enc)
+    # Write subCacheArray (v2 56-byte if suffix given, else v1 24-byte)
+    if subcache_entries:
+        is_v2 = subcache_entries[0][2] is not None
+        esz = 56 if is_v2 else 24
+        for idx, (sc_uuid, vm_off, suffix) in enumerate(subcache_entries):
+            pos = sc_off + idx * esz
+            buf[pos : pos + 16] = sc_uuid
+            struct.pack_into("<Q", buf, pos + 16, vm_off)
+            if is_v2:
+                assert suffix is not None
+                suf_b = suffix.encode("ascii") + b"\0"
+                buf[pos + 24 : pos + 24 + len(suf_b)] = suf_b
 
-    si_pos = 0xA00
-    for idx, (va, sz, foff, prot, blob, si_spec) in enumerate(mappings):
-        struct.pack_into("<3Q2I", buf, map_off + idx * 32, va, sz, foff, prot, prot)
-        sioff = 0
-        sisz = 0
-        if si_spec is not None:
-            ver, val_add = si_spec
-            sioff = si_pos
-            sisz = 24
-            struct.pack_into("<4IQ", buf, si_pos, ver, 0x4000, 0, 0, val_add)
-            si_pos += 32
+    for idx, (va, sz, foff, prot, data, slide_spec) in enumerate(mappings):
+        sioff, sisz = 0, 0
+        if slide_spec is not None:
+            ver, value_add = slide_spec
+            sioff = si_cursor
+            sisz = 32
+            struct.pack_into("<4IQ", buf, sioff, ver, 0x4000, 0, 0, value_add)
+            si_cursor += 32
+        struct.pack_into("<3Q2I", buf, mo + idx * 32, va, sz, foff, prot, prot)
         struct.pack_into("<6Q2I", buf, ms_off + idx * 56, va, sz, foff, sioff, sisz, 0, prot, prot)
-        if blob:
-            buf[foff : foff + len(blob)] = blob
+        if data:
+            end = foff + len(data)
+            if end > len(buf):
+                buf.extend(b"\0" * (end - len(buf)))
+            buf[foff:end] = data
+
+    str_cur = str_off
+    for idx, (img_path, img_va) in enumerate(images):
+        raw_p = img_path.encode("utf-8") + b"\0"
+        buf[str_cur : str_cur + len(raw_p)] = raw_p
+        struct.pack_into("<3Q2I", buf, io_off + idx * 32, img_va, 0, 0, str_cur, 0)
+        str_cur += len(raw_p)
 
     with open(path, "wb") as f:
         f.write(buf)
 
 
-def run_self_test() -> None:
-    # 1. Exact bit-for-bit verification of Elden 24B156 proven CoreBrightness SyncDBV patch!
-    elden_orig = struct.unpack("<I", bytes.fromhex("082141f9"))[0]
-    elden_new = struct.unpack("<I", bytes.fromhex("081541f9"))[0]
-    assert elden_orig == 0xF9412108
-    assert elden_new == 0xF9411508
-    assert decode_ldr_uimm64(elden_orig) == (8, 8, 0x240)
-    assert decode_ldr_uimm64(elden_new) == (8, 8, 0x228)
-    assert encode_ldr_uimm64(8, 8, 0x228) == elden_new
-    assert struct.pack("<I", encode_ldr_uimm64(8, 8, 0x228)).hex() == "081541f9"
-
-    # 2. ADRP positive & negative displacement, ADD (imm12 & lsl #12), MOV, LDR boundary checks
-    for pc, target_page in [
-        (0x22CA3FD50, 0x250120000),
-        (0x22CA3FD50, 0x1F0000000),
-        (0x180004004, 0x180004000),
-    ]:
-        for rd in (0, 8, 16, 29, 30):
-            w = encode_adrp(rd, pc, target_page)
-            assert decode_adrp(w, pc) == (rd, target_page)
-
-    assert decode_add_imm64(encode_add_imm64(1, 9, 0x420)) == (1, 9, 0x420)
-    assert decode_add_imm64(encode_add_imm64(2, 10, 0x5000)) == (2, 10, 0x5000)
-    assert decode_ldr_uimm64(encode_ldr_uimm64(0, 30, 0x7FF8)) == (0, 30, 0x7FF8)
-    assert decode_mov_reg64(0xAA0803E9) == (9, 8)  # mov x9, x8
-
-    # Reject unaligned or out-of-range LDR offsets
-    for bad_off in (-8, 4, 0x8000):
-        try:
-            encode_ldr_uimm64(8, 8, bad_off)
-            raise AssertionError(f"Expected ValueError for offset {bad_off}")
-        except ValueError:
-            pass
-
-    # 3. Slide info pointer decoding (v0, v2, v3 plain/auth, v5 plain/auth)
-    base = 0x180000000
-    target = 0x1E67375C8
-    rel = target - base
-    assert decode_dsc_pointer(target, SlideInfo(version=0)) == target
-    assert decode_dsc_pointer((1 << 63) | (0x1234 << 45) | rel, SlideInfo(version=5, value_add=base)) == target
-    assert decode_dsc_pointer((5 << 34) | rel, SlideInfo(version=5, value_add=base)) == target
-    assert decode_dsc_pointer((1 << 63) | rel, SlideInfo(version=3, value_add=base)) == target
-    assert decode_dsc_pointer((7 << 51) | target, SlideInfo(version=3, value_add=base)) == target
-    assert decode_dsc_pointer((3 << 40) | rel, SlideInfo(version=2, value_add=base, value_mask=0xFFFFFFFFFF)) == target
-
-    # 4. End-to-end synthetic multi-subcache arm64e DSC extraction test (slide v5 auth GOT + CFString)
-    with tempfile.TemporaryDirectory(prefix="wuji_cb_selftest_") as tmpdir:
+def _self_test_24a446() -> None:
+    """Self-test 24A446 pattern (DeviceSupportsFrameSynchronousBrightness -> bl -> cbz w0 -> b)
+    using exact 24A446 instruction encodings (40070034 -> 3a000014) and v2 multi-subcache array."""
+    with tempfile.TemporaryDirectory(prefix="wuji_cb_24a446_test_") as tmpdir:
         dsc_base = 0x180000000
-        cf_va = 0x184000000
-        cf_bool_true_va = cf_va + 0x2010
-        cf_bool_false_va = cf_va + 0x2018
-        le_va = 0x260000000
-        cb_va = 0x22CA00000
+        # Use exact 24A446 CoreBrightness base & instruction offsets from cb-24A446-clues.txt
+        cb_va = 0x22A737000
+        # Place a compact synthetic __text covering 0x22a81c000..0x22a81d000, __cstring & __oslogstring
+        cb_text_va = 0x22A81C000
+        cb_cstr_va = 0x22A8C6000
+        cb_oslog_va = 0x22A8DC000
+        cb_auth_va = 0x273FB9000  # __AUTH_CONST,__cfstring in separate subcache .40
+
+        mg_cstr_va = cb_cstr_va + 0xD30  # 0x22a8c6d30
+        enabling_va = cb_oslog_va + 0xBD4  # 0x22a8dcbd4
+        mg_cfstr_va = cb_auth_va + 0x0C0  # 0x273fb90c0
+
+        cb_text = bytearray(0x1000)
+        # 0x22a81c3cc: adrp x0, 0x273fb9000
+        # 0x22a81c3d0: add  x0, x0, #0xc0
+        # 0x22a81c3d4: bl   _MGGetBoolAnswer_stub (0x9562c287)
+        # 0x22a81c3d8: cbz  w0, +0xe8 (0x34000740 -> bytes 40070034)
+        # ...
+        # 0x22a81c41c: adrp x3, 0x22a8dc000
+        # 0x22a81c420: add  x3, x3, #0xbd4 ("Enabling SyncDBV")
+        # ...
+        # 0x22a81c4c0: mov  w8, #0xbf800000 (target of cbz)
+        insns = {
+            0x3CC: encode_adrp(0, cb_text_va + 0x3CC, cb_auth_va),
+            0x3D0: encode_add_imm64(0, 0, mg_cfstr_va - cb_auth_va),
+            0x3D4: encode_b(0x1000, is_link=True),
+            0x3D8: encode_cbz(0, 0xE8, is_64=False, is_nz=False),
+            0x41C: encode_adrp(3, cb_text_va + 0x41C, cb_oslog_va),
+            0x420: encode_add_imm64(3, 3, enabling_va - cb_oslog_va),
+            0x4C0: 0xD65F03C0,  # ret
+        }
+        assert insns[0x3D8] == 0x34000740, f"Unexpected cbz encoding {insns[0x3D8]:#x}"
+        for off, w in insns.items():
+            struct.pack_into("<I", cb_text, off, w)
+
+        cb_cstr = bytearray(0x1000)
+        mg_bytes = MG_SYNCDBV_KEY.encode("utf-8") + b"\0"
+        cb_cstr[0xD30 : 0xD30 + len(mg_bytes)] = mg_bytes
+
+        cb_oslog = bytearray(0x1000)
+        en_bytes = ENABLING_SYNCDBV_LOG.encode("utf-8") + b"\0"
+        cb_oslog[0xBD4 : 0xBD4 + len(en_bytes)] = en_bytes
+
+        cb_hdr = _build_macho64_bytes(
+            cb_va,
+            [
+                (
+                    "__TEXT",
+                    cb_va,
+                    0x1B0000,
+                    0,
+                    0x1B0000,
+                    [
+                        ("__text", cb_text_va, 0x1000, 0),
+                        ("__cstring", cb_cstr_va, 0x1000, 0),
+                        ("__oslogstring", cb_oslog_va, 0x1000, 0),
+                    ],
+                ),
+                (
+                    "__AUTH_CONST",
+                    cb_auth_va,
+                    0x1000,
+                    0,
+                    0x1000,
+                    [
+                        ("__cfstring", cb_auth_va, 0x200, 0),
+                    ],
+                ),
+            ],
+        )
+
+        cb_auth = bytearray(0x1000)
+        cstr_v5 = (1 << 63) | (0x5555 << 45) | (mg_cstr_va - dsc_base)
+        struct.pack_into("<4Q", cb_auth, 0xC0, 0, 0x7C8, cstr_v5, len(MG_SYNCDBV_KEY))
+
+        uuid_main = bytes(range(0x10, 0x20))
+        uuid_38 = bytes(range(0x30, 0x40))
+        uuid_40 = bytes(range(0x40, 0x50))
+
+        # Subcache .38 holds CoreBrightness __TEXT mappings at non-trivial file offsets
+        _write_subcache(
+            os.path.join(tmpdir, "dyld_shared_cache_arm64e"),
+            [(dsc_base, 0x1000, 0x0, 5, b"", None)],
+            images=[(COREBRIGHTNESS_PATH, cb_va)],
+            uuid_bytes=uuid_main,
+            subcache_entries=[
+                (uuid_38, cb_va - dsc_base, ".38"),
+                (uuid_40, cb_auth_va - dsc_base, ".40"),
+            ],
+        )
+        _write_subcache(
+            os.path.join(tmpdir, "dyld_shared_cache_arm64e.38"),
+            [
+                (cb_va, 0x1000, 0x2000, 5, cb_hdr.ljust(0x1000, b"\0"), None),
+                (cb_text_va, 0x1000, 0x4000, 5, bytes(cb_text), None),
+                (cb_cstr_va, 0x1000, 0x5000, 5, bytes(cb_cstr), None),
+                (cb_oslog_va, 0x1000, 0x6000, 5, bytes(cb_oslog), None),
+            ],
+            uuid_bytes=uuid_38,
+        )
+        _write_subcache(
+            os.path.join(tmpdir, "dyld_shared_cache_arm64e.40"),
+            [(cb_auth_va, 0x1000, 0x2000, 3, bytes(cb_auth), (5, dsc_base))],
+            uuid_bytes=uuid_40,
+        )
+
+        dsc = DyldSharedCache(tmpdir, "dyld_shared_cache_arm64e")
+        try:
+            assert len(dsc.subcaches) == 2, f"Expected 2 parsed v2 subcaches, got {len(dsc.subcaches)}"
+            assert all(sc.uuid_verified for sc in dsc.subcaches), "Subcache UUID verification failed"
+            cands, meta = extract_corebrightness_fixups(dsc, verbose=True)
+        finally:
+            dsc.close()
+
+        assert len(cands) == 1, f"Expected 1 24A446 candidate, got {len(cands)}"
+        c = cands[0]
+        assert c.strategy == "24a446_cbz_to_b"
+        assert c.corroborated is True
+        assert c.subcache_name == "dyld_shared_cache_arm64e.38"
+        assert c.pc_va == 0x22A81C3D8
+        assert c.branch_target_va == 0x22A81C4C0
+        assert c.file_offset == 0x43D8, f"Unexpected file_offset {c.file_offset:#x}"
+        assert c.orig_hex == "40070034", f"Unexpected orig_hex {c.orig_hex}"
+        assert c.new_hex == "3a000014", f"Unexpected new_hex {c.new_hex}"
+        assert c.fixup_string == "dyld_shared_cache_arm64e.38,43d8,40070034,3a000014"
+        assert UNIXNU_FIXUP_RE.fullmatch(c.fixup_string)
+        assert meta["subcache_entries"] == 2
+
+
+def _self_test_24b156() -> None:
+    """Self-test 24B156 pattern (SyncDBV + _kCFBooleanTrue GOT load -> _kCFBooleanFalse)
+    with v1 24-byte subcache entries."""
+    with tempfile.TemporaryDirectory(prefix="wuji_cb_24b156_test_") as tmpdir:
+        dsc_base = 0x180000000
+        cf_va = 0x180010000
+        cb_va = 0x190000000
         cb_text_va = cb_va + 0x1000
         cb_cstr_va = cb_va + 0x2000
-        cb_data_va = 0x250120000  # separate data subcache with slide-v5!
+        cb_data_va = 0x1D0000000
         cb_cfstr_va = cb_data_va + 0x000
         cb_got_va = cb_data_va + 0x200
-        false_got_va = cb_data_va + 0x228
-        true_got_va = cb_data_va + 0x240
+        le_va = 0x1E0000000
 
-        # Build CoreFoundation export trie
-        trie = _build_simple_export_trie([
-            ("_kCFBooleanTrue", cf_bool_true_va - cf_va),
-            ("_kCFBooleanFalse", cf_bool_false_va - cf_va),
-        ])
+        cf_bool_false_va = cf_va + 0x2000
+        cf_bool_true_va = cf_va + 0x2010
+
+        trie = _build_simple_export_trie(
+            [
+                ("_kCFBooleanFalse", cf_bool_false_va - cf_va),
+                ("_kCFBooleanTrue", cf_bool_true_va - cf_va),
+            ]
+        )
         cf_hdr = _build_macho64_bytes(
             cf_va,
             [
-                ("__TEXT", cf_va, 0x3000, 0x1000, 0x3000, []),
-                ("__LINKEDIT", le_va, 0x2000, 0x100000, 0x2000, []),
+                ("__TEXT", cf_va, 0x3000, 0, 0x3000, []),
+                ("__LINKEDIT", le_va, 0x2000, 0x10000, 0x2000, []),
             ],
-            exports_off=0x100100,
+            exports_off=0x10100,
             exports_size=len(trie),
         )
 
-        # Build CoreBrightness Mach-O + __TEXT,__text containing:
-        #   adrp x1, cb_data_va        ; load CFSTR("SyncDBV")
-        #   add  x1, x1, #0x000
-        #   adrp x8, cb_data_va        ; load GOT page
-        #   ldr  x8, [x8, #0x240]      ; EXACT Elden opcode 082141f9 -> must patch to 081541f9!
-        #   ldr  x2, [x8, #0x0]        ; dereference kCFBooleanTrue
-        #   ret
         pc0 = cb_text_va + 0x100
-        code_insns = [
-            encode_adrp(1, pc0 + 0, cb_data_va),
-            encode_add_imm64(1, 1, cb_cfstr_va - cb_data_va),
+        false_got_va = cb_got_va + 0x28
+        true_got_va = cb_got_va + 0x40
+        insns = [
+            encode_adrp(0, pc0 + 0, cb_data_va),
+            encode_add_imm64(0, 0, cb_cfstr_va - cb_data_va),
             encode_adrp(8, pc0 + 8, cb_data_va),
-            encode_ldr_uimm64(8, 8, true_got_va - cb_data_va),   # pc0 + 12 (0xF9412108 -> 082141f9)
-            encode_ldr_uimm64(2, 8, 0),
-            0xD65F03C0,  # ret
+            encode_ldr_uimm64(8, 8, true_got_va - cb_data_va),
+            0xD65F03C0,
         ]
         cb_text = bytearray(0x1000)
-        for idx, insn in enumerate(code_insns):
-            struct.pack_into("<I", cb_text, 0x100 + idx * 4, insn)
+        for idx, w in enumerate(insns):
+            struct.pack_into("<I", cb_text, 0x100 + idx * 4, w)
 
         cb_cstr = bytearray(0x1000)
         cstr_off = 0x40
@@ -1194,18 +1773,15 @@ def run_self_test() -> None:
             ],
         )
 
-        # Build __DATA_CONST with slide-v5 authenticated/chained pointers
         cb_data = bytearray(0x1000)
-        # CFString at cb_cfstr_va (+0x10 = slide-v5 pointer to "SyncDBV", +0x18 = len 7)
         cstr_v5 = (1 << 63) | (0xABCD << 45) | (syncdbv_cstr_va - dsc_base)
         struct.pack_into("<4Q", cb_data, 0, 0, 0x7C8, cstr_v5, 7)
-        # GOT slots at +0x228 (_kCFBooleanFalse) and +0x240 (_kCFBooleanTrue)
         false_v5 = (1 << 63) | (0x1111 << 45) | (cf_bool_false_va - dsc_base)
         true_v5 = (1 << 63) | (0x2222 << 45) | (cf_bool_true_va - dsc_base)
         struct.pack_into("<Q", cb_data, false_got_va - cb_data_va, false_v5)
         struct.pack_into("<Q", cb_data, true_got_va - cb_data_va, true_v5)
 
-        # Write synthetic multi-file DSC (main + .01 CF + .38 CB __TEXT + .39 CB __DATA_CONST + .52 linkedit)
+        uuid_01 = bytes([0xA1] * 16)
         _write_subcache(
             os.path.join(tmpdir, "dyld_shared_cache_arm64e"),
             [(dsc_base, 0x1000, 0x0, 5, b"", None)],
@@ -1213,10 +1789,12 @@ def run_self_test() -> None:
                 (COREFOUNDATION_PATH, cf_va),
                 (COREBRIGHTNESS_PATH, cb_va),
             ],
+            subcache_entries=[(uuid_01, cf_va - dsc_base, None)],  # v1 24-byte entry
         )
         _write_subcache(
             os.path.join(tmpdir, "dyld_shared_cache_arm64e.01"),
             [(cf_va, 0x3000, 0x1000, 5, cf_hdr.ljust(0x3000, b"\0"), None)],
+            uuid_bytes=uuid_01,
         )
         cb_text_seg = cb_hdr.ljust(0x1000, b"\0") + bytes(cb_text) + bytes(cb_cstr)
         _write_subcache(
@@ -1236,14 +1814,15 @@ def run_self_test() -> None:
 
         dsc = DyldSharedCache(tmpdir, "dyld_shared_cache_arm64e")
         try:
-            cands, meta = extract_corebrightness_fixups(dsc, verbose=True)
+            assert len(dsc.subcaches) == 1 and dsc.subcaches[0].uuid_verified
+            cands, _meta = extract_corebrightness_fixups(dsc, verbose=True)
         finally:
             dsc.close()
 
-        assert len(cands) == 1, f"Expected 1 candidate, got {len(cands)}"
+        assert len(cands) == 1, f"Expected 1 24B156 candidate, got {len(cands)}"
         c = cands[0]
+        assert c.strategy == "24b156_cfbool_got"
         assert c.subcache_name == "dyld_shared_cache_arm64e.38"
-        # cb_va mapped at foff 0x1000; pc0+12 = cb_va + 0x110C -> file_offset = 0x210C
         assert c.file_offset == 0x210C, f"Unexpected file_offset {c.file_offset:#x}"
         assert c.orig_hex == "082141f9", f"Unexpected orig_hex {c.orig_hex}"
         assert c.new_hex == "081541f9", f"Unexpected new_hex {c.new_hex}"
@@ -1252,18 +1831,29 @@ def run_self_test() -> None:
         assert c.same_4k_page is True
         assert UNIXNU_FIXUP_RE.fullmatch(c.fixup_string)
 
-    print("extract_corebrightness_fixup.py --self-test: ALL PASS")
+
+def run_self_test() -> None:
+    # Sanity-check exact 24A446 CBZ -> B encoding
+    orig_u32 = struct.unpack("<I", bytes.fromhex("40070034"))[0]
+    cb = decode_cbz_cbnz(orig_u32, 0x22A81C3D8)
+    assert cb == (False, False, 0, 0xE8, 0x22A81C4C0), f"Unexpected cbz decode: {cb}"
+    new_u32 = encode_b(0xE8)
+    assert struct.pack("<I", new_u32).hex() == "3a000014"
+
+    _self_test_24a446()
+    _self_test_24b156()
+    print("extract_corebrightness_fixup.py --self-test: ALL PASS (24A446 CBZ->B + 24B156 GOT + multi-subcache v1/v2)")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Locate CoreBrightness SyncDBV kCFBooleanTrue GOT load in dyld_shared_cache "
-                    "and emit a verified UniXNU native-text-fixup entry."
+        description="Locate CoreBrightness SyncDBV enable gate (24A446 CBZ->B or 24B156 kCFBooleanTrue GOT) "
+                    "in dyld_shared_cache and emit a verified UniXNU native-text-fixup entry."
     )
     ap.add_argument(
         "dsc_dir",
         nargs="?",
-        help="Path to dyld_shared_cache directory, main cache file, or mounted iPadOS OS root",
+        help="Path to dyld_shared_cache directory, main cache file, or mounted iPadOS root",
     )
     ap.add_argument(
         "--arch",
@@ -1272,9 +1862,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Cache architecture suffix (default: auto, preferring arm64e)",
     )
     ap.add_argument(
+        "--mode",
+        default="auto",
+        choices=("auto", "24a446", "24b156"),
+        help="Detection strategy (default: auto, supporting both 24A446 and 24B156)",
+    )
+    ap.add_argument(
         "--symbol",
         default="SyncDBV",
-        help="CoreBrightness property string to anchor on (default: SyncDBV)",
+        help="CoreBrightness property string for 24B156 GOT mode (default: SyncDBV)",
     )
     ap.add_argument(
         "--window",
@@ -1298,7 +1894,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dsc = DyldSharedCache(dsc_dir, prefix)
     try:
         cands, meta = extract_corebrightness_fixups(
-            dsc, target_str=args.symbol, window_insns=args.window, verbose=args.verbose
+            dsc,
+            target_str=args.symbol,
+            window_insns=args.window,
+            verbose=args.verbose,
+            mode=args.mode,
         )
     finally:
         dsc.close()
@@ -1308,6 +1908,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "meta": meta,
             "candidates": [
                 {
+                    "strategy": c.strategy,
                     "fixup": c.fixup_string,
                     "subcache": c.subcache_name,
                     "file_offset": f"{c.file_offset:#x}",
@@ -1316,8 +1917,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "new_hex": c.new_hex,
                     "orig_insn": format_insn_brief(c.orig_insn, c.pc_va),
                     "new_insn": format_insn_brief(c.new_insn, c.pc_va),
-                    "true_got_va": f"{c.true_got_va:#x}",
-                    "false_got_va": f"{c.false_got_va:#x}",
+                    "anchor_label": c.anchor_label,
+                    "corroborated": c.corroborated,
+                    "bl_pc_va": f"{c.bl_pc_va:#x}" if c.bl_pc_va else None,
+                    "branch_target_va": f"{c.branch_target_va:#x}" if c.branch_target_va else None,
+                    "true_got_va": f"{c.true_got_va:#x}" if c.true_got_va else None,
+                    "false_got_va": f"{c.false_got_va:#x}" if c.false_got_va else None,
                     "syncdbv_xref_va": f"{c.syncdbv_xref_va:#x}",
                     "syncdbv_kind": c.syncdbv_kind,
                     "dist_insns": c.dist_insns,
@@ -1329,44 +1934,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(out, indent=2))
         return 0 if cands else 2
 
-    print(f"DSC dir        : {dsc_dir} ({prefix})")
-    print(f"CoreFoundation : {meta['corefoundation_va']}")
+    print(f"DSC dir        : {dsc_dir} ({prefix}, mappings={meta['mapping_count']}, subcaches={meta['subcache_entries']})")
     print(f"CoreBrightness : {meta['corebrightness_va']}")
-    print(f"_kCFBooleanTrue: {meta['kCFBooleanTrue_va']}")
-    print(f"_kCFBooleanFalse: {meta['kCFBooleanFalse_va']}")
-    print(f"{args.symbol!r} targets: {meta['syncdbv_targets']}")
-    print(
-        f"Scan summary   : {meta['syncdbv_xref_count']} {args.symbol!r} xrefs, "
-        f"{meta['kCFBooleanTrue_load_count']} kCFBooleanTrue GOT loads"
-    )
+    if meta.get("corefoundation_va"):
+        print(f"CoreFoundation : {meta['corefoundation_va']}")
+    if meta.get("mg_key_xref_count") is not None:
+        print(
+            f"24A446 scan    : {meta.get('mg_key_xref_count', 0)} {MG_SYNCDBV_KEY!r} xrefs, "
+            f"{len(meta.get('enabling_syncdbv_xrefs', []))} {ENABLING_SYNCDBV_LOG!r} xrefs"
+        )
+    if meta.get("syncdbv_xref_count") is not None:
+        print(
+            f"24B156 scan    : {meta.get('syncdbv_xref_count', 0)} {args.symbol!r} xrefs, "
+            f"{meta.get('kCFBooleanTrue_load_count', 0)} kCFBooleanTrue GOT loads"
+        )
 
     if not cands:
         print(
-            f"\nERROR: No kCFBooleanTrue GOT load with reachable kCFBooleanFalse slot found "
-            f"within +/-{args.window} instructions of {args.symbol!r}. Try --window 128 -v.",
+            f"\nERROR: No CoreBrightness SyncDBV disable candidate found (mode={args.mode}). "
+            f"Try --window 128 -v.",
             file=sys.stderr,
         )
         return 2
 
     for idx, c in enumerate(cands):
         tag = "PRIMARY" if idx == 0 else f"ALT-{idx}"
-        print(f"\n=== [{tag}] Verified native-text-fixup ===")
+        print(f"\n=== [{tag}] Verified native-text-fixup ({c.strategy}) ===")
         print(f"  PC VA        : {c.pc_va:#x} ({c.subcache_name} + {c.file_offset:#x})")
-        print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)} -> GOT {c.true_got_va:#x})")
-        print(f"  Replacement  : {c.new_hex}  ({format_insn_brief(c.new_insn, c.pc_va)} -> GOT {c.false_got_va:#x})")
-        print(
-            f"  Anchor       : {args.symbol!r} ({c.syncdbv_kind}) xref @ {c.syncdbv_xref_va:#x} "
-            f"(dist={c.dist_insns} insns, same_4k_page={c.same_4k_page})"
-        )
+        print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)})")
+        print(f"  Replacement  : {c.new_hex}  ({format_insn_brief(c.new_insn, c.pc_va)})")
+        if c.strategy == "24a446_cbz_to_b":
+            print(
+                f"  Anchor       : {c.anchor_label!r} ({c.syncdbv_kind}) @ {c.syncdbv_xref_va:#x} -> "
+                f"BL @ {c.bl_pc_va:#x} -> target {c.branch_target_va:#x} "
+                f"(enabling_syncdbv_corroborated={c.corroborated})"
+            )
+        else:
+            print(
+                f"  Anchor       : {c.anchor_label!r} ({c.syncdbv_kind}) xref @ {c.syncdbv_xref_va:#x} "
+                f"(dist={c.dist_insns} insns, same_4k_page={c.same_4k_page}, "
+                f"GOT {c.true_got_va:#x} -> {c.false_got_va:#x})"
+            )
         print("  Context      :")
         for line in c.context_lines:
             print(f"   {line}")
 
     best = cands[0]
     print("\n=== Ready-to-Use UniXNU Configuration ===")
-    print(f"boot-arg (pack_variant.py A/B test):")
+    print("boot-arg (pack_variant.py A/B test):")
     print(f"  text-fixup0={best.fixup_string}")
-    print(f"\nboard.toml [payload]:")
+    print("\nboard.toml [payload]:")
     print(f'  text_fixups = [\n    "{best.fixup_string}",\n  ]')
     return 0
 

@@ -191,11 +191,26 @@ int main()
     dcvs.serviceTick(env.nowNs);
     assert(env.votedLevel > 3);
 
+    /* 5b. Verify mid-window severe late_frame (>= 5.5 ms) during active 826 MHz touchBoost
+     *     steps UP immediately above 826 MHz (to level 15 = 1000 MHz) without waiting for next TE! */
+    env.nowNs += 200ull * kNsPerMs; /* settle back to idle floor (level 3) before touchBoost */
+    dcvs.serviceTick(env.nowNs);
+    assert(env.votedLevel == 3);
+    pagani_input_touch_events = 2;
+    dcvs.serviceTick(env.nowNs);
+    assert(env.votedLevel == 13); /* 826 MHz touchBoost */
+    env.nowNs += 2000000ull; /* only 2 ms elapsed (< 8.33 ms TE, < 16 ms windowMs) */
+    uint32_t lateBefore = dcvs.stats().lateBoosts;
+    dcvs.noteLateFrame(9500u);
+    dcvs.serviceTick(env.nowNs); /* mid-window wake: window() does NOT run, steer() must boost! */
+    assert(env.votedLevel == 15); /* 1000 MHz (level 13 + 2) */
+    assert(dcvs.stats().lateBoosts == lateBefore + 1);
+
     /* 6. Verify emergency thermal cap (106 C -> 389 MHz) still overrides touch/late boosts! */
     env.tsensDeci = 1060;
     env.nowNs += 8333333ull;
     dcvs.noteVsync();
-    pagani_input_touch_events = 2;
+    pagani_input_touch_events = 3;
     dcvs.noteLateFrame(9000u);
     dcvs.serviceTick(env.nowNs);
     assert(env.votedLevel <= 6); /* <= 382 MHz emergency cap */

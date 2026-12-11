@@ -213,13 +213,44 @@ wuji_dpu_vsync_mode_mask(uint32_t mode)
 }
 
 uint32_t
-wuji_dpu_vsync_rdptr_cfg_sanitize(uint32_t cur_cfg, uint32_t panel_height)
+wuji_dpu_vsync_rdptr_cfg_sanitize_v2(uint32_t cur_cfg,
+                                     uint32_t tear_init,
+                                     uint32_t sync_height,
+                                     uint32_t panel_height)
 {
-	const uint32_t max_line = (panel_height > 0U) ? panel_height : 2560U;
-	if (cur_cfg >= 1U && cur_cfg <= max_line) {
-		return cur_cfg;
+	const uint32_t cfg   = cur_cfg & 0xFFFFU;
+	const uint32_t init  = tear_init & 0xFFFFU;
+	const uint32_t sh    = sync_height & 0xFFFFU;
+	const uint32_t h     = (panel_height > 0U && panel_height <= 0xFFFEU) ? panel_height : 2560U;
+
+	/* SM8850 DPU 13.0 command mode (_sde_encoder_phys_cmd_pingpong_config):
+	 *   TEAR_SYNC_CONFIG_HEIGHT (0x28C) = 0xFFF0
+	 *   TEAR_VSYNC_INIT_VAL     (0x294) = vdisplay (2560)
+	 *   TEAR_RD_PTR_IRQ_CFG     (0x2A4) = vdisplay + 1 (2561)
+	 * On every TE rising edge HW reloads RD_PTR to tear_init and counts upward toward
+	 * sync_height (~2560..~3500) before the next TE reloads tear_init; lines below
+	 * tear_init (such as 1) are never visited and permanently silence RD_PTR IRQ. */
+	if (init >= 1U) {
+		const uint32_t want  = (init < 0xFFFFU) ? (init + 1U) : init;
+		const uint32_t upper = (sh > init) ? sh
+		                                   : ((init <= 0xFFEFU) ? (init + 16U) : 0xFFFFU);
+		if (cfg >= want && cfg <= upper) {
+			return cfg;
+		}
+		return want;
+	}
+	const uint32_t upper = (sh >= 1U) ? sh : (h + 1U);
+	if (cfg >= 1U && cfg <= upper) {
+		return cfg;
 	}
 	return 1U;
+}
+
+uint32_t
+wuji_dpu_vsync_rdptr_cfg_sanitize(uint32_t cur_cfg, uint32_t panel_height)
+{
+	const uint32_t h = (panel_height > 0U && panel_height <= 0xFFFEU) ? panel_height : 2560U;
+	return wuji_dpu_vsync_rdptr_cfg_sanitize_v2(cur_cfg, h, 0xFFF0U, h);
 }
 
 uint32_t
