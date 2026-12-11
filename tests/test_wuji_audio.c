@@ -830,9 +830,14 @@ test_gpr_and_audioreach(void)
 	CHECK(n == 24U + 4U + 16U && rd_le32(buf + 24U) == 0x42U);
 	n = wuji_ar_write(buf, sizeof(buf), WUJI_GPR_CLIENT_PORT, 9U, dsp_pa + 1920U, 0x42U, 1920U);
 	CHECK(n == 24U + 44U && rd_le32(buf + 24U) == 0xD0000780U && rd_le32(buf + 28U) == 1U && rd_le32(buf + 36U) == 1920U);
-	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_GPR_CLIENT_PORT, 10U,
-	                      WUJI_AR_CLK_ID_PRI_MI2S_IBIT, WUJI_AR_PRI_MI2S_IBIT_HZ, WUJI_AR_CLK_ATTR_NO_COUPLE);
-	CHECK(n > 0U && rd_le32(buf + 60U) == 0x1000U && rd_le32(buf + 64U) == 3072000U);
+	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_AR_PRM_IID, 10U,
+	                      WUJI_AR_CLK_ID_PRI_MI2S_IBIT, WUJI_AR_PRI_MI2S_IBIT_HZ, 1U /* COUPLE_NO */);
+	CHECK(n > 0U && wuji_gpr_decode(buf, n, &d) == WUJI_GPR_OK);
+	CHECK(d.src_port == WUJI_AR_PRM_IID && d.dst_port == WUJI_AR_PRM_IID && d.opcode == WUJI_AR_OP_PRM_REQUEST);
+	CHECK(rd_le32(buf + 60U) == 0x1000U && rd_le32(buf + 64U) == 3072000U && rd_le32(buf + 68U) == 1U);
+	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_AR_PRM_IID, 11U,
+	                      WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
+	CHECK(n > 0U && wuji_gpr_decode(buf, n, &d) == WUJI_GPR_OK && d.opcode == WUJI_AR_OP_PRM_RELEASE);
 
 	/* Answer parsing */
 	struct wuji_ar_answer a;
@@ -844,6 +849,14 @@ test_gpr_and_audioreach(void)
 	uint32_t mwords[4] = { 0xCAFEU, 0U, 0U, 0U };
 	n = wuji_gpr_encode(buf, sizeof(buf), &rp, mwords, 4U);
 	CHECK(wuji_ar_parse(buf, n, &a) == WUJI_AR_ANS_MAPPED && a.handle == 0xCAFEU);
+	rp.opcode = WUJI_AR_OP_PRM_REQUEST_DONE;
+	mwords[0] = WUJI_AR_OP_PRM_REQUEST; mwords[1] = 0U;
+	n = wuji_gpr_encode(buf, sizeof(buf), &rp, mwords, 8U);
+	CHECK(wuji_ar_parse(buf, n, &a) == WUJI_AR_ANS_PRM_DONE && a.status == 0U);
+	rp.opcode = WUJI_AR_OP_PRM_RELEASE_DONE;
+	mwords[0] = 0U;
+	n = wuji_gpr_encode(buf, sizeof(buf), &rp, mwords, 4U);
+	CHECK(wuji_ar_parse(buf, n, &a) == WUJI_AR_ANS_PRM_DONE && a.status == 0U);
 	rp.opcode = WUJI_AR_OP_WRITE_DONE;
 	mwords[0] = 0xD0000000U; mwords[1] = 1U; mwords[2] = 0xCAFEU; mwords[3] = 0U;
 	n = wuji_gpr_encode(buf, sizeof(buf), &rp, mwords, 16U);

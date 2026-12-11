@@ -6,7 +6,9 @@
  * Verified SM8850 hardware facts:
  *   - QUP3 wrapper 0x019C0000 (HW_VER >= 0x20050000), SE5 UART 0x01994000 (proto == 2).
  *   - Serial IRQ: GIC SPI 587 -> INTID 619 (level-high via armcpu_spi_attach).
- *   - RX Wake IRQ: TLMM GPIO 27 via TLMM Summary SPI 208 -> INTID 240 (armcpu_spi_share).
+ *   - RX Wake IRQ: INTID 240 (TLMM Summary SPI 208) is intentionally NOT attached/unmasked
+ *     because 200+ GPIOs (including polled touch/PMIC/UEFI pins) share that level-high line;
+ *     host QUP3 SE5 stays clocked on dedicated SPI 587 (INTID 619) with IBS clock-gating off.
  *   - TLMM 0x0F100000: GPIOs 24..27 func 1 (qup3_se5_l0..l3); GPIO 18 SW_CTRL.
  *   - GCC 0x00100000: GPLL0 vote 0x52020 bit 0; QUP3+SE5 vote 0x52018 bits 8..11,17 via
  *     lock-free 3-way CAS arbiter (shared with Touch QUP4 and Wi-Fi PCIe0 PHY AUX);
@@ -44,6 +46,7 @@
 #include "wuji_gcc_arbiter.h"
 #include "wuji_wcn_power.h"
 #include "wuji_wifi_proto.h"
+#include "wuji_wifi_stage2.h"
 #include "wuji_ufs_fat16.h"
 #include "wuji_bt_proto.h"
 #include "wuji_bt.h"
@@ -52,7 +55,6 @@ extern "C" {
 __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
-IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
 int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
@@ -144,6 +146,7 @@ struct WujiBtState {
 	bool     loopbackMode;
 	bool     rawProbeMode;
 	bool     scanMode;
+	bool     wifiCoexSettled;
 
 	uint8_t  mac[6];
 	unsigned bootMode;
@@ -572,9 +575,9 @@ bool smmuProgramBypass(WujiBtState *st) {
 	wuji_apps_smmu_unlock();
 	if (ok) {
 		st->smmuActive = true;
-		wlog("wuji: bt: SMMU SID 0x%04x -> SMR=%u CB=%u (reuse=%d, UFS unchanged)\r\n",
+		wlog("wuji: bt: smmu-ok sid=0x%04x smr=%u cb=%u reuse=%u\r\n",
 		     WUJI_BT_QUP3_SMMU_SID, st->smmuPlan.slot, st->smmuPlan.bank,
-		     st->smmuPlan.reuse ? 1 : 0);
+		     st->smmuPlan.reuse ? 1U : 0U);
 	}
 	return ok;
 }
@@ -623,22 +626,9 @@ void disarmRxWake(WujiBtState *st) {
 	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_CFG_OFF, wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX, oldCfg, true));
 }
 
-void rxWakeIrq(void *ctx) {
-	WujiBtState *st = static_cast<WujiBtState *>(ctx);
-	if (!st || !st->tlmm.va) return;
-	uint32_t off = tlmmPinOff(WUJI_BT_GPIO_RX);
-	if ((rd32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_STATUS_OFF) & 1U) == 0U) return;
-	uint32_t icfg = rd32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_CFG_OFF);
-	if ((icfg & 1U) == 0U) {
-		st->ibsSpurious++;
-		return;
-	}
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_CFG_OFF, icfg & ~1U);
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_STATUS_OFF, 0U);
-	st->ibsWakes++;
-	__atomic_store_n(&st->rxWake, 1U, __ATOMIC_RELEASE);
-	wakeWorker(st);
-}
+/* NOTE: TLMM Summary IRQ (GIC SPI 208 / INTID 240) is intentionally NEVER attached on Wuji
+ * SM8850 because unserviced polled/UEFI TLMM pins share that level-high summary line and
+ * cause an instant infinite IRQ storm on CPU 0. Dedicated GENI SPI 587 (INTID 619) is used. */
 
 /* ---- SM8850 GCC QUP3 SE5 Clocks (CAS 0x52018 + GPLL0 0x52020 + DFS/RCG2) ---- */
 
@@ -822,7 +812,9 @@ void geniDmaSync(void *, const struct qbt_dma_buffer *buf, size_t bytes, bool fo
 
 void geniIrqMask(void *ctx, bool masked) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
-	if (st && st->serialIrq && armcpu_spi_mask) {
+	if (!st || !armcpu_spi_mask) return;
+	/* Always allow masking (even if serialIrq fires inside armcpu_spi_attach before return). */
+	if (masked || st->serialIrq) {
 		(void)armcpu_spi_mask(WUJI_BT_HSUART0_INTID, masked);
 	}
 }
@@ -928,41 +920,10 @@ int coreClockCb(void *ctx, bool enabled) {
 		st->gated = false;
 		return qbt_geni_resume(&st->geni);
 	}
-
-	if (st->gated) return 0;
-	uint64_t seq = st->rxSequence;
-	int e = quiesceGeni(st);
-	if (e != 0) return e;
-	if (seq != st->rxSequence || qbt_transport_tx_pending() != 0U) {
-		(void)qbt_geni_resume(&st->geni);
-		return -EBUSY;
-	}
-
-	/* Arm TLMM GPIO 27 falling-edge RX wake IRQ before gating QUP3 SE5 clock */
-	uint32_t off = tlmmPinOff(WUJI_BT_GPIO_RX);
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_CFG_OFF, 0U);
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_STATUS_OFF, 0U);
-	uint32_t oldCfg = rd32(st->tlmm.va, off + WUJI_TLMM_PIN_CFG_OFF);
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_CFG_OFF, wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX, oldCfg, false));
-	wr32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_CFG_OFF, WUJI_BT_TLMM_RX_WAKE_INTR_CFG);
-
-	if ((rd32(st->tlmm.va, off + WUJI_TLMM_PIN_IN_OUT_OFF) & 1U) == 0U ||
-	    (rd32(st->tlmm.va, off + WUJI_TLMM_PIN_INTR_STATUS_OFF) & 1U) != 0U) {
-		disarmRxWake(st);
-		(void)qbt_geni_resume(&st->geni);
-		return -EBUSY;
-	}
-
-	/* Leave RTS open so WCN7860 can send 0xFD IBS wake byte */
-	wr32(st->uart.va, 0x2ACU, 0x80000001U);
-	st->gated = true;
-	if (!qup3ClocksDisable(st, true)) {
-		st->gated = false;
-		disarmRxWake(st);
-		(void)qbt_geni_resume(&st->geni);
-		return -EIO;
-	}
-	return 0;
+	/* Keep QUP3 SE5 continuously clocked on dedicated SPI 587 (INTID 619): TLMM summary
+	 * INTID 240 is intentionally not attached on Wuji, so gating SE5 would miss 0xFD wakes.
+	 * Returning -EBUSY leaves q->clock_on=true with qbt_deadline()==UINT64_MAX (zero spin). */
+	return -EBUSY;
 }
 
 int coreUartSpeedCb(void *ctx, uint32_t baud) {
@@ -981,6 +942,10 @@ void  coreLogCb(void *, int level, const char *line) {
 
 int stopEngine(WujiBtState *st) {
 	if (!st->uart.va) return -ENODEV;
+	geniIrqMask(st, true);
+	wr32(st->uart.va, 0xE1CU, 0U);
+	wr32(st->uart.va, 0x614U, 0U);
+	wr32(st->uart.va, 0x644U, 0U);
 	if ((rd32(st->uart.va, 0x40U) & 0x1001U) != 0U || (rd32(st->uart.va, 0xE40U) & 3U) != 0U) {
 		wr32(st->uart.va, 0x604U, 2U);
 		wr32(st->uart.va, 0x634U, 2U);
@@ -1174,6 +1139,57 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	return e;
 }
 
+/* ---- Post-LUN4 Wi-Fi Stage 2 Coexistence Serialization ---- */
+
+void waitForWifiCoexSettle(WujiBtState *st) {
+	if (!st || st->wifiCoexSettled) return;
+	unsigned wifiMode = 0U;
+	(void)PE_parse_boot_argn("wuji-wifi", &wifiMode, sizeof(wifiMode));
+	if (wifiMode < 2U) {
+		st->wifiCoexSettled = true;
+		return;
+	}
+
+	uint32_t waitedMs = 0U;
+	uint32_t nwStage  = 0U;
+	bool terminal     = false;
+	bool loggedWait   = false;
+	char sbuf[192];
+	for (;;) {
+		nwStage = __atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE);
+		sbuf[0] = '\0';
+		(void)wuji_wifi_stage2_format_status(sbuf, sizeof(sbuf));
+		terminal = wuji_bt_wifi_status_is_terminal(sbuf);
+
+		uint32_t sleepMs = 0U;
+		enum wuji_bt_coex_action act = wuji_bt_wifi_coex_step(
+		    wifiMode, nwStage, terminal, waitedMs,
+		    WUJI_BT_WIFI_COEX_WAIT_MAX_MS, WUJI_BT_WIFI_COEX_STEP_MS, &sleepMs);
+		if (act == WUJI_BT_COEX_PROCEED) {
+			if (waitedMs > 0U && nwStage >= 4U) {
+				IOSleep(WUJI_BT_WIFI_COEX_SETTLE_MS);
+				waitedMs += WUJI_BT_WIFI_COEX_SETTLE_MS;
+			}
+			break;
+		}
+		if (act == WUJI_BT_COEX_TIMEOUT) {
+			wlog("wuji: bt: wifi-coex timeout after %ums (nw=%u); proceeding\r\n", waitedMs, nwStage);
+			break;
+		}
+		if (!loggedWait) {
+			loggedWait = true;
+			setStage(st, "wait-wifi", 0);
+			wlog("wuji: bt: waiting for Wi-Fi S2 settle (mode=%u nw=%u, up to %us)...\r\n",
+			     wifiMode, nwStage, WUJI_BT_WIFI_COEX_WAIT_MAX_MS / 1000U);
+		}
+		IOSleep(sleepMs);
+		waitedMs += sleepMs;
+	}
+	st->wifiCoexSettled = true;
+	wlog("wuji: bt: wifi-coex-ok mode=%u nw=%u term=%u wait=%ums\r\n",
+	     wifiMode, nwStage, terminal ? 1U : 0U, waitedMs);
+}
+
 /* ---- Hardware Bring-Up (Stage 1 or Full Stage 2/3) ---- */
 
 int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
@@ -1186,13 +1202,17 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 	int rc = ensureResources(st);
 	if (rc != 0) { setStage(st, "resources-fail", rc); return rc; }
 
-	/* Wait for verified-root + UFS LUN4 bluetooth_a BEFORE pulsing BT_EN so ROM bootloader never idles */
+	/* Wait for verified-root + UFS LUN4 bluetooth_a BEFORE pulsing BT_EN so ROM bootloader never idles.
+	 * Serialize post-LUN4 bring-up AFTER Wi-Fi Stage 2 finishes amss20.bin download & PCIe0 cold boot. */
 	if (!stage1Only) {
 		setStage(st, "wait-lun4", 0);
 		if (!ensureBluetoothFatMounted(st)) {
 			setStage(st, "lun4-fail", -EIO);
 			return -EIO;
 		}
+		wlog("wuji: bt: lun4-ok slot=%s blks=%llu\r\n",
+		     st->btSlot, (unsigned long long)st->btPartBlocks);
+		waitForWifiCoexSettle(st);
 	}
 
 	setStage(st, "wcn-pwr", -2);
@@ -1201,6 +1221,8 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 	st->powered    = true;
 	st->stage1Only = stage1Only;
 	st->gated      = true;
+	wlog("wuji: bt: wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
+	     wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
 
 	/* Hold UART GPIOs 24..27 in GPIO func=0 & drive BT_EN LOW for 100 ms before clocks/release */
 	setUartPins(st, false);
@@ -1219,8 +1241,8 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 
 	st->wrapperVer = rd32(st->wrapper.va, WUJI_BT_QUP3_HW_VER_OFF);
 	st->seFwRev    = rd32(st->uart.va, WUJI_BT_GENI_FW_REV_OFF);
-	wlog("wuji: bt: QUP3 wrap=0x%08x SE5 fw=0x%08x (proto=%u)\r\n",
-	     st->wrapperVer, st->seFwRev, (st->seFwRev >> 8) & 0xFFU);
+	wlog("wuji: bt: gcc-clk-ok wrap=0x%08x fw=0x%08x proto=%u dfs=%u\r\n",
+	     st->wrapperVer, st->seFwRev, (st->seFwRev >> 8) & 0xFFU, st->dfsEn);
 	if (st->wrapperVer < WUJI_BT_QUP3_HW_VER_MIN) {
 		setStage(st, "wrap-ver-fail", -ENOTSUP);
 		(void)powerOffInternal(st, "wrap-ver");
@@ -1247,22 +1269,21 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 		(void)powerOffInternal(st, "geni-prep");
 		return rc;
 	}
+	wlog("wuji: bt: geni-prep-ok baud=%u se=%ukHz slot=%u\r\n",
+	     st->baud, st->activeSeHz / 1000U, st->dfsSlot);
 
 	if (!st->serialIrq) {
+		uint32_t rb = 0U;
+		uint64_t router = 0ULL;
 		if (!armcpu_spi_attach ||
-		    armcpu_spi_attach(WUJI_BT_HSUART0_INTID, false, serialIrq, st, nullptr, nullptr) != kIOReturnSuccess) {
+		    armcpu_spi_attach(WUJI_BT_HSUART0_INTID, false, serialIrq, st, &rb, &router) != kIOReturnSuccess) {
 			setStage(st, "spi-attach-fail", -EIO);
 			(void)powerOffInternal(st, "spi-attach");
 			return -EIO;
 		}
 		st->serialIrq = true;
 		geniIrqMask(st, true);
-	}
-	if (!st->wakeIrq) {
-		if (armcpu_spi_share &&
-		    armcpu_spi_share(WUJI_BT_TLMM_SUMMARY_INTID, rxWakeIrq, st) == kIOReturnSuccess) {
-			st->wakeIrq = true;
-		}
+		wlog("wuji: bt: spi-ok intid=%u rb=0x%x wake=0\r\n", WUJI_BT_HSUART0_INTID, rb);
 	}
 
 	/* Optional internal DMA loopback check while WCN7860 is still held in reset */
@@ -1288,6 +1309,7 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 	st->swCtrlIo = rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_SW_CTRL) + WUJI_TLMM_PIN_IN_OUT_OFF);
 	setUartPins(st, true);
 	disarmRxWake(st);
+	wlog("wuji: bt: bt-en-hi sw=%u\r\n", st->swCtrlIo & 1U);
 
 	rc = qbt_geni_start(&st->geni);
 	if (rc != 0) {
@@ -1317,7 +1339,7 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 
 	qbt_transport_power_result(true, 0, info.firmware, info.baud);
 	setStage(st, "READY", 0);
-	wlog("wuji: bt: READY baud=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
+	wlog("wuji: bt: qbt-boot-ok READY baud=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
 	     info.baud, info.product, info.soc, info.rom, info.patch, info.firmware, wuji_wcn_power_owners());
 	return 0;
 }
@@ -1438,7 +1460,12 @@ void btWorkerThread(void *arg, wait_result_t) {
 			(void)publishDtAndService(st);
 		}
 		IOSleep(4500);
-		(void)powerOnInternal(st, false, false);
+		int brc = powerOnInternal(st, false, false);
+		if (brc != 0 && st->core) {
+			struct qbt_info info;
+			qbt_get_info(st->core, &info);
+			qbt_transport_power_result(false, brc < 0 ? -brc : brc, info.firmware, info.baud);
+		}
 	}
 
 	uint64_t closeAt = 0ULL;

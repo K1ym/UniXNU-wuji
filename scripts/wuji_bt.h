@@ -30,7 +30,8 @@ int wuji_bt_stage1_probe(void);
 
 /* Stage 2 / 3 bring-up: full QcaBluetooth qbt_boot(3.2 Mbaud) loading
  * bluetooth_a:/image/brhbtfw20.tlv + brhbtnv20.b<id>/brhbtnv20.bin via read-only
- * UFS LUN 4 FAT12, IBS sleep/wake on TLMM GPIO 27 (INTID 240), and UART.SK transport. */
+ * UFS LUN 4 FAT12, dedicated GENI SPI 587 (INTID 619; TLMM summary INTID 240
+ * intentionally NOT unmasked), and UART.SK transport. */
 int wuji_bt_bringup(unsigned mode);
 
 /* Symmetric quiesce: qbt_shutdown, quiesce GENI, mask IRQs, drive BT_EN LOW,

@@ -130,15 +130,18 @@ struct wuji_thp_frame_meta {
 };
 
 struct wuji_thp_slot {
-	uint8_t  state;    /* 0 = free, 1 = pending (1st frame), 2 = confirmed active */
-	uint16_t r_q;      /* Q8 row coordinate */
-	uint16_t c_q;      /* Q8 col coordinate */
-	uint16_t smooth_x; /* smoothed display X (0..WUJI_DISP_WIDTH) */
-	uint16_t smooth_y; /* smoothed display Y (0..WUJI_DISP_HEIGHT) */
-	uint16_t anchor_x; /* stuck-slot stationary anchor X */
-	uint16_t anchor_y; /* stuck-slot stationary anchor Y */
+	uint8_t  state;     /* 0 = free, 1 = pending (1st frame), 2 = confirmed active */
+	uint8_t  drop_flag; /* 1 if previous frame saw sharp liftoff capacitance drop */
+	uint16_t r_q;       /* Q8 row coordinate */
+	uint16_t c_q;       /* Q8 col coordinate */
+	int16_t  vr_q;      /* previous-frame Q8 row velocity (for velocity-aware match radius) */
+	int16_t  vc_q;      /* previous-frame Q8 col velocity (for velocity-aware match radius) */
+	uint16_t smooth_x;  /* smoothed display X (0..WUJI_DISP_WIDTH) */
+	uint16_t smooth_y;  /* smoothed display Y (0..WUJI_DISP_HEIGHT) */
+	uint16_t anchor_x;  /* stuck-slot stationary anchor X */
+	uint16_t anchor_y;  /* stuck-slot stationary anchor Y */
 	uint16_t still_frames;
-	uint16_t weight;   /* peak net diff */
+	uint16_t weight;    /* peak net diff */
 };
 
 struct wuji_thp_top_cell {
@@ -159,7 +162,7 @@ struct wuji_thp_tracker {
 	uint8_t  multi_finger_streak;
 	uint8_t  cm_bad_streak;
 	int16_t  press_peak_cfg;   /* runtime-tunable via COM4 `e <press> <rel>` (0 = use arg/default) */
-	int16_t  release_peak_cfg; /* runtime-tunable via COM4 `e <press> <rel>` (0 = auto 55%) */
+	int16_t  release_peak_cfg; /* runtime-tunable via COM4 `e <press> <rel>` (0 = auto ~68% / WUJI_THP_RELEASE_PEAK) */
 	int16_t  baseline[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 	int32_t  base_q5[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];   /* Q5 fixed-point baseline for zero-drift 1/32 IIR */
 	int32_t  base_accum[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];

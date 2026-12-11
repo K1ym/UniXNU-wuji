@@ -478,10 +478,13 @@ void pSleepMs(unsigned int ms) { IOSleep(ms); }
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 
 void pPoll() {
+	nw_wifi_irq_mode((gS2.imsi.state == WUJI_IMSI_ARMED && !gS2.imsi.storm_tripped) ? 1 : 0);
 	uint32_t vecs = wuji_wifi_imsi_take_pending(&gS2.imsi);
 	if (vecs != 0U) {
 		nw_wifi_irq_pending(vecs);
 	}
+	/* Keep TX and org.unixnu.wifi.control RPC queues serviced during nested lx_pump() waits. */
+	nw_wifi_poll();
 }
 
 void pLog(int level, const char *line) {
@@ -687,11 +690,17 @@ errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *addr, void **unitinfo) {
 errno_t ctlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
 	if (!unitinfo) return 0;
 	auto *c = static_cast<ControlClient *>(unitinfo);
-	nw_wifi_control_detach(c->session);
+	uint64_t sess = c->session;
+	uint32_t unit = c->unit;
+	nw_wifi_control_detach(sess);
 	IOLockLock(gS2.ctlLock);
 	if (gS2.ctlClient == c) gS2.ctlClient = nullptr;
 	IOLockUnlock(gS2.ctlLock);
 	IOFreeData(c, sizeof(ControlClient));
+	if (sess <= 5U || gS2.diagLog) {
+		wuji_wifi_stage2_logf(6, "wuji: wifi: control client disconnected session=%llu unit=%u",
+		                      static_cast<unsigned long long>(sess), unit);
+	}
 	return 0;
 }
 
@@ -1162,14 +1171,16 @@ size_t wuji_wifi_stage2_format_status(char *buf, size_t len) {
 	}
 	const char *st = gS2.stageStr[0] ? gS2.stageStr : "idle";
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-s2] mode=%u st=%s err=%d nw_stage=%u(err=%d) msi=%u(empty=%u,storm=%u,seen=0x%08x) "
-	    "lun4=%s(%u fw) dma=%u/%uKiB scans=%u bss=%u ctl_sess=%llu\r\n",
+	    "\r\n[wuji-wifi-s2] m=%u st=%s err=%d nw=%u(%d) msi=%u(e=%u,s=%u,0x%x) "
+	    "lun4=%s(%u) dma=%u/%uK sc=%u bss=%u ctl=%llu(%llu/%llu)\r\n",
 	    gS2.mode, st, gS2.lastErr, nw_wifi_stats.stage, nw_wifi_stats.last_err,
 	    gS2.imsi.irq_count, gS2.imsi.empty_count, gS2.imsi.storm_tripped, gS2.imsi.seen_bits,
 	    gS2.fatMounted ? gS2.modemSlot : "none", gS2.fwCacheCount,
 	    gS2.dmaArena.used_bytes >> 10, gS2.dmaArena.peak_bytes >> 10,
 	    nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
-	    static_cast<unsigned long long>(cs.active_session));
+	    static_cast<unsigned long long>(cs.active_session),
+	    static_cast<unsigned long long>(cs.connections),
+	    static_cast<unsigned long long>(cs.disconnections));
 	return (r > 0) ? (static_cast<size_t>(r) < len ? static_cast<size_t>(r) : len - 1U) : 0U;
 }
 

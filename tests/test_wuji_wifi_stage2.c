@@ -403,12 +403,121 @@ static void test_lun4_wait_and_ctl_policy(void) {
 	printf("[PASS] test_lun4_wait_and_ctl_policy\n");
 }
 
+static void test_packet_classifier(void) {
+	struct wuji_wifi_pkt_stats st;
+	memset(&st, 0, sizeof(st));
+	struct wuji_wifi_pkt_info info;
+
+	/* Null / runt frames -> OTHER */
+	assert(wuji_wifi_classify_eth(NULL, 0U, &info) == WUJI_PKT_OTHER);
+	uint8_t runt[10] = { 0 };
+	assert(wuji_wifi_classify_eth(runt, sizeof(runt), &info) == WUJI_PKT_OTHER);
+	wuji_wifi_pkt_stats_add(&st, WUJI_PKT_OTHER);
+
+	/* ARP request (42 B) */
+	uint8_t arp[42];
+	memset(arp, 0, sizeof(arp));
+	arp[12] = 0x08U; arp[13] = 0x06U;
+	arp[21] = 1U; /* ARP request */
+	arp[28] = 192U; arp[29] = 168U; arp[30] = 1U; arp[31] = 10U;
+	arp[38] = 192U; arp[39] = 168U; arp[40] = 1U; arp[41] = 1U;
+	assert(wuji_wifi_classify_eth(arp, sizeof(arp), &info) == WUJI_PKT_ARP);
+	assert(info.ethertype == 0x0806U && info.arp_op == 1U);
+	assert(info.ip_src[0] == 192U && info.ip_src[3] == 10U);
+	assert(info.ip_dst[0] == 192U && info.ip_dst[3] == 1U);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* Truncated ARP (20 B) still classified as ARP without OOB read */
+	assert(wuji_wifi_classify_eth(arp, 20U, &info) == WUJI_PKT_ARP);
+	assert(info.arp_op == 0U);
+
+	/* EAPOL (0x888E) */
+	uint8_t eapol[20];
+	memset(eapol, 0, sizeof(eapol));
+	eapol[12] = 0x88U; eapol[13] = 0x8EU;
+	assert(wuji_wifi_classify_eth(eapol, sizeof(eapol), &info) == WUJI_PKT_EAPOL);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* IPv6 (0x86DD) */
+	uint8_t ip6[54];
+	memset(ip6, 0, sizeof(ip6));
+	ip6[12] = 0x86U; ip6[13] = 0xDDU;
+	assert(wuji_wifi_classify_eth(ip6, sizeof(ip6), &info) == WUJI_PKT_IP6);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* IPv4 TCP (not DHCP) */
+	uint8_t ip4_tcp[54];
+	memset(ip4_tcp, 0, sizeof(ip4_tcp));
+	ip4_tcp[12] = 0x08U; ip4_tcp[13] = 0x00U;
+	ip4_tcp[14] = 0x45U; /* v4, ihl=20 */
+	ip4_tcp[23] = 6U;    /* TCP */
+	assert(wuji_wifi_classify_eth(ip4_tcp, sizeof(ip4_tcp), &info) == WUJI_PKT_IP4);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* IPv4 UDP non-DHCP (DNS port 53) */
+	uint8_t ip4_dns[46];
+	memset(ip4_dns, 0, sizeof(ip4_dns));
+	ip4_dns[12] = 0x08U; ip4_dns[13] = 0x00U;
+	ip4_dns[14] = 0x45U;
+	ip4_dns[23] = 17U; /* UDP */
+	ip4_dns[34] = 0xD0U; ip4_dns[35] = 0x01U;
+	ip4_dns[36] = 0x00U; ip4_dns[37] = 53U;
+	assert(wuji_wifi_classify_eth(ip4_dns, sizeof(ip4_dns), &info) == WUJI_PKT_IP4);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* DHCP Offer with IPv4 options (ihl=24), pad option 0, subnet opt 1, msg type 53=2 (OFFER) */
+	uint8_t dhcp[14 + 24 + 8 + 256];
+	memset(dhcp, 0, sizeof(dhcp));
+	dhcp[12] = 0x08U; dhcp[13] = 0x00U;
+	dhcp[14] = 0x46U; /* v4, ihl=24 */
+	dhcp[23] = 17U;   /* UDP */
+	uint8_t *udp = dhcp + 14 + 24;
+	udp[0] = 0U; udp[1] = 67U; /* sport 67 */
+	udp[2] = 0U; udp[3] = 68U; /* dport 68 */
+	uint8_t *bootp = udp + 8;
+	bootp[4] = 0xDEU; bootp[5] = 0xADU; bootp[6] = 0xBEU; bootp[7] = 0xEFU;
+	bootp[10] = 0x80U; bootp[11] = 0x00U;
+	bootp[16] = 10U; bootp[17] = 0U; bootp[18] = 0U; bootp[19] = 42U; /* yiaddr */
+	bootp[236] = 99U; bootp[237] = 130U; bootp[238] = 83U; bootp[239] = 99U; /* magic */
+	bootp[240] = 0U; /* pad */
+	bootp[241] = 1U; bootp[242] = 4U; /* subnet mask */
+	bootp[243] = 255U; bootp[244] = 255U; bootp[245] = 255U; bootp[246] = 0U;
+	bootp[247] = 53U; bootp[248] = 1U; bootp[249] = 2U; /* DHCP Offer */
+	bootp[250] = 255U; /* end */
+	assert(wuji_wifi_classify_eth(dhcp, sizeof(dhcp), &info) == WUJI_PKT_DHCP);
+	assert(info.dhcp_msg_type == 2U);
+	assert(info.dhcp_xid[0] == 0xDEU && info.dhcp_xid[3] == 0xEFU);
+	assert(info.dhcp_flags[0] == 0x80U && info.dhcp_flags[1] == 0x00U);
+	assert(info.ip_src[0] == 10U && info.ip_src[3] == 42U);
+	wuji_wifi_pkt_stats_add(&st, info.kind);
+
+	/* Malformed DHCP option length exceeding buffer -> safe (ASan/UBSan), msg_type=0 */
+	bootp[241] = 50U; bootp[242] = 200U;
+	assert(wuji_wifi_classify_eth(dhcp, sizeof(dhcp), &info) == WUJI_PKT_DHCP);
+	assert(info.dhcp_msg_type == 0U);
+
+	/* Bad IPv4 IHL (< 20) -> classified as IP4 without OOB read */
+	uint8_t bad_ihl[42];
+	memset(bad_ihl, 0, sizeof(bad_ihl));
+	bad_ihl[12] = 0x08U; bad_ihl[13] = 0x00U;
+	bad_ihl[14] = 0x42U; /* v4, ihl=8 (invalid) */
+	bad_ihl[23] = 17U;
+	assert(wuji_wifi_classify_eth(bad_ihl, sizeof(bad_ihl), &info) == WUJI_PKT_IP4);
+
+	/* Verify stats: DHCP incremented both dhcp and ip4 */
+	assert(st.other == 1U && st.arp == 1U && st.eapol == 1U &&
+	       st.ip6 == 1U && st.dhcp == 1U && st.ip4 == 3U);
+
+	printf("[PASS] test_packet_classifier\n");
+}
+
 int main(void) {
 	test_dma_arena();
 	test_imsi_controller_and_storm_guard();
 	test_bdf_selector_and_mac();
 	test_scan_ring_and_net_helpers();
 	test_lun4_wait_and_ctl_policy();
+	test_packet_classifier();
 	printf("ALL wuji_wifi_stage2 TESTS PASSED!\n");
 	return 0;
 }

@@ -38,6 +38,7 @@ extern "C" bool wuji_spmi_write_reboot_bootloader(uint8_t *old_out, uint8_t *new
 extern "C" bool wuji_spmi_write_reboot_reason(uint8_t reason, uint8_t *old_out, uint8_t *new_out, uint8_t *rb_out, int32_t *apid_out, uint8_t *own_out);
 extern "C" void wuji_hw_probe_run_all(void);
 extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit);
+extern "C" size_t wuji_backlight_format_diag(char *buf, size_t cap);
 extern "C" void wuji_te_set_phase_us(uint32_t phase_us);
 extern "C" void wuji_te_present_stats(uint32_t *imm_out, uint32_t *def_out, uint32_t *phase_out);
 extern "C" void wuji_te_get_diag(uint32_t *hz_out, uint32_t *period_us_out, uint32_t *relocks_out);
@@ -661,6 +662,29 @@ psci_system_reset(void)
 static void
 usb_handle_console_cmd(char ch)
 {
+	/* fix21: Read-only bare `bl` console status dump (zero changes to wuji_usb_cdc_proto.c). */
+	if ((ch == '\r' || ch == '\n') && gUsb.cmdParser.overflow == 0U && gUsb.cmdParser.len >= 2U) {
+		uint8_t bln = gUsb.cmdParser.len;
+		while (bln > 0U && (gUsb.cmdParser.line[bln - 1U] == ' ' || gUsb.cmdParser.line[bln - 1U] == '\t')) {
+			bln--;
+		}
+		if (bln == 2U &&
+		    (gUsb.cmdParser.line[0] == 'b' || gUsb.cmdParser.line[0] == 'B') &&
+		    (gUsb.cmdParser.line[1] == 'l' || gUsb.cmdParser.line[1] == 'L')) {
+			gUsb.cmdParser.len = 0U;
+			gUsb.cmdParser.overflow = 0U;
+			char bbuf[320];
+			size_t bn = wuji_backlight_format_diag(bbuf, sizeof(bbuf));
+			usb_ring_puts("\r\n");
+			if (bn > 0U) {
+				(void)wuji_log_ring_write(&gUsb.ring, bbuf, bn);
+			} else {
+				usb_ring_puts("HW BL_SVC: unavailable");
+			}
+			usb_ring_puts("\r\n");
+			return;
+		}
+	}
 	struct wuji_usb_cmd_result cmd;
 	if (!wuji_usb_cmd_parser_feed(&gUsb.cmdParser, ch, &cmd)) return;
 
@@ -930,7 +954,7 @@ usb_handle_console_cmd(char ch)
 		break;
 	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0..3|scan]' 'bt [0..3|scan|status]' 'vib [l|r|lr|test|stop]' 'audio [probe|test|vol <0..100>|stop]' 'rot [0..3|off|live]' adsp 'imu [axis <hex>]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0..3|scan]' 'bt [0..3|scan|status]' 'vib [l|r|lr|test|stop]' 'audio [probe|test|vol <0..100>|stop]' 'rot [0..3|off|live]' adsp 'imu [axis <hex>]' t=touch m=matrix p=<us> 'bl [0..4095]' probe BOOTFB! BOOTOS!\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");

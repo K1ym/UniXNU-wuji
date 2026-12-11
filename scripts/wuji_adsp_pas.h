@@ -27,8 +27,11 @@ struct wuji_adsp_diag {
 	uint32_t glink_tx;
 	uint32_t glink_flags;   /* up_mask | (version_agreed<<14) | (broken<<15) */
 	uint32_t unknown_opens;
+	int32_t  last_scm_status; /* Sm8750ScmStatus of last PAS SMC */
 	int64_t  last_scm_x0;
 	uint64_t last_scm_x1;
+	uint32_t scm_calls;
+	uint32_t scm_waitq;
 	uint32_t rpmh_votes;    /* lcx | (lmx<<8) | (bcm_cnt<<16) */
 	char     note[96];
 };

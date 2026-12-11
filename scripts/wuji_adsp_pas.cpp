@@ -23,10 +23,13 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <vm/memory_types.h>
 
 extern "C" {
+#include "adreno840/platform/sm8750/Sm8750Scm.h"
 #include "wuji_adsp_pas.h"
 #include "wuji_adsp_pas_proto.h"
 #include "wuji_qcom_glink.h"
@@ -39,6 +42,7 @@ extern "C" {
 #include "wuji_ufs_fat16.h"
 }
 
+extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
                                       void *context, uint32_t *readback, uint64_t *router)
     __attribute__((weak_import));
@@ -69,11 +73,16 @@ struct QueuedMsg {
 };
 
 struct ModemSplitImage {
-	QcomMdtSplit          split;
-	QcomMdtImage          mdt;
-	struct wuji_fat16_file piece[QCOM_MDT_MAX_SEGMENTS];
-	uint64_t              total_size;
+	QcomMdtSplit              split;
+	QcomMdtImage              mdt;
+	struct wuji_fat16_file    piece[QCOM_MDT_MAX_SEGMENTS];
+	uint64_t                  total_size;
 	IOBufferMemoryDescriptor *meta;
+	IOMemoryMap              *metaMap;
+	uint64_t                  metaPhys;
+	uint64_t                  metaAllocBytes;
+	bool                      metaWcSet;
+	bool                      metaTzLocked;
 };
 
 struct Lun4ReadCtx {
@@ -97,6 +106,10 @@ struct AdspRuntime {
 	bool              glinkStarted;
 	QcomRscLayout     rscLayout;
 	struct wuji_adsp_rpmh_plan rpmhPlan;
+
+	IOLock           *scmLock;
+	Sm8750ScmOps      scmOps;
+	Sm8750Scm         scm;
 
 	uint32_t          slaveBits;
 	bool              handedOver;
@@ -146,14 +159,17 @@ ensureRuntime(void)
 	if (__atomic_compare_exchange_n(&gInitState, &expected, 1U, false,
 	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		IOLock *lck = IOLockAlloc();
+		IOLock *scmLck = IOLockAlloc();
 		AdspRuntime *rt = static_cast<AdspRuntime *>(IOMallocData(sizeof(AdspRuntime)));
-		if (!lck || !rt) {
+		if (!lck || !scmLck || !rt) {
 			if (rt) IOFreeData(rt, sizeof(AdspRuntime));
+			if (scmLck) IOLockFree(scmLck);
 			if (lck) IOLockFree(lck);
 			__atomic_store_n(&gInitState, 0U, __ATOMIC_RELEASE);
 			return nullptr;
 		}
 		bzero(rt, sizeof(*rt));
+		rt->scmLock   = scmLck;
 		rt->stopEntry = -1;
 		rt->diag.slave_bits = -1;
 		gLock = lck;
@@ -406,9 +422,10 @@ rscSendPolledTcs1(AdspRuntime *rt, const uint32_t *addrs, const uint32_t *vals, 
 			wr32(rt->rscW, tcsOff + writes[i].offset, writes[i].value);
 		}
 		bool done = false;
+		IODelay(10);
 		for (unsigned i = 0U; i < 10000U; ++i) {
-			if ((rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U) ||
-			    (rd32(rt->rscW, tcsOff + rt->rscLayout.irq_status) & tcsBit)) {
+			if ((rd32(rt->rscW, tcsOff + rt->rscLayout.irq_status) & tcsBit) &&
+			    (rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U)) {
 				done = true;
 				break;
 			}
@@ -419,6 +436,8 @@ rscSendPolledTcs1(AdspRuntime *rt, const uint32_t *addrs, const uint32_t *vals, 
 		for (unsigned i = 0U; i < nf; ++i) {
 			wr32(rt->rscW, tcsOff + fin[i].offset, fin[i].value);
 		}
+		/* Leave WAIT_FOR_CMPL=0 so Sm8750Rpmh (GPU) sees TCS 1 as completely idle */
+		wr32(rt->rscW, tcsBase + rt->rscLayout.wait_for_cmpl, 0U);
 		if (!done) rc = -ETIMEDOUT;
 	}
 
@@ -457,63 +476,75 @@ voteProxyRails(AdspRuntime *rt, uint32_t lcxIdx, uint32_t lmxIdx, bool enableBcm
 	return 0;
 }
 
-/* --- SMCCC64 SCM PAS Calls --- */
-struct ScmResult {
-	int64_t  x0;
-	uint64_t x1;
-};
-
-ScmResult
-scmPas(AdspRuntime *rt, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c)
+/* --- SM8850 TrustZone SCM (Sm8750Scm: INTERRUPTED x0=1 + WAITQ_SLEEP/GET_WQ_CTX + EBUSY) --- */
+uint64_t
+scmNowUs(void *)
 {
-	ScmResult res = { -1, 0ULL };
-	for (unsigned busy = 0U; busy < 20U; ++busy) {
-		const uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, cmd);
-		uint64_t session = 0ULL;
-		for (unsigned resumes = 0U; resumes < 200U; ++resumes) {
-			register uint64_t x0 __asm__("x0") = fn;
-			register uint64_t x1 __asm__("x1") = arginfo;
-			register uint64_t x2 __asm__("x2") = a;
-			register uint64_t x3 __asm__("x3") = b;
-			register uint64_t x4 __asm__("x4") = c;
-			register uint64_t x5 __asm__("x5") = 0ULL;
-			register uint64_t x6 __asm__("x6") = session;
-			register uint64_t x7 __asm__("x7") = 0ULL;
-			__asm__ volatile("smc #0"
-			                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
-			                   "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
-			                 :
-			                 : "x8", "x9", "x10", "x11", "x12", "x13",
-			                   "x14", "x15", "x16", "x17", "memory");
-			res.x0 = (int64_t)x0;
-			res.x1 = x1;
-			if ((int64_t)x0 != QCOM_SCM_INTERRUPTED) {
-				break;
-			}
-			session = x6;
-		}
-		if (res.x0 != QCOM_SCM_V2_EBUSY) {
-			break;
-		}
-		IOSleep(30);
-	}
-	rt->diag.last_scm_x0 = res.x0;
-	rt->diag.last_scm_x1 = res.x1;
-	return res;
+	uint64_t ns = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000ULL;
 }
 
-bool
-scmOk(const ScmResult &r)
+void
+scmSleepUs(void *, uint32_t us)
 {
-	return r.x0 == 0 && r.x1 == 0ULL;
+	if (us >= 1000U) IOSleep(us / 1000U);
+	if (us % 1000U) IODelay(us % 1000U);
+}
+
+void
+scmLockFn(void *cookie)
+{
+	AdspRuntime *rt = static_cast<AdspRuntime *>(cookie);
+	if (rt && rt->scmLock) IOLockLock(rt->scmLock);
+}
+
+void
+scmUnlockFn(void *cookie)
+{
+	AdspRuntime *rt = static_cast<AdspRuntime *>(cookie);
+	if (rt && rt->scmLock) IOLockUnlock(rt->scmLock);
+}
+
+void
+initScmClient(AdspRuntime *rt)
+{
+	/* Polling WAITQ mode (irq_attached=0): Sm8750Scm shares static all_wakes[] across
+	 * GPU (INTID 994) and ADSP, AND polls GET_WQ_CTX every 1 ms when unattached. */
+	rt->scmOps = {
+		rt,
+		Sm8750ScmSmcInstruction,
+		scmNowUs,
+		scmSleepUs,
+		rt->scmLock ? scmLockFn : nullptr,
+		rt->scmLock ? scmUnlockFn : nullptr,
+		nullptr,
+		nullptr,
+	};
+	Sm8750ScmInit(&rt->scm, &rt->scmOps);
+	rt->scm.budget_us = 10U * 1000000U; /* 10 s per PAS call (70 MiB ADSP SHA/auth + WAITQ) */
+}
+
+void
+recordScm(AdspRuntime *rt, Sm8750ScmStatus st, const Sm8750SmcResult &res)
+{
+	rt->diag.last_scm_status = (int32_t)st;
+	rt->diag.last_scm_x0     = res.x0;
+	rt->diag.last_scm_x1     = res.x1;
+	rt->diag.scm_calls      += res.calls;
+	rt->diag.scm_waitq      += res.waitq;
 }
 
 void
 cleanToPoc(const void *va, size_t bytes)
 {
-	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~(uintptr_t)63U;
+	uint64_t ctr = 0ULL;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	uintptr_t line = static_cast<uintptr_t>(4U) << ((ctr >> 16) & 15U);
+	if (line == 0U || line > 4096U) line = 64U;
+	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~(line - 1U);
 	const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
-	for (; p < end; p += 64U) {
+	for (; p < end; p += line) {
 		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -558,9 +589,13 @@ mountModemFat16(struct wuji_fat16_vol *vol)
 	for (unsigned attempt = 0U; attempt <= 124U; ++attempt) {
 		rc = wuji_ufs_lun4_capacity(&blocks, &blkBytes);
 		if (rc == 0 && blocks > 0ULL && blkBytes == WUJI_UFS_BLOCK_BYTES) {
-			if (loggedWait) {
-				wuji_boot_log("wuji: adsp: UFS LUN4 ready after %us (blks=%llu)\r\n",
-				              waitedMs / 1000U, (unsigned long long)blocks);
+			uint32_t wifiArg = 0U;
+			const bool stagger = (PE_parse_boot_argn("wuji-wifi", &wifiArg, sizeof(wifiArg)) != 0 && wifiArg != 0U);
+			wuji_boot_log("wuji: adsp: lun4-ok waited=%us blks=%llu stagger=%ums\r\n",
+			              waitedMs / 1000U, (unsigned long long)blocks, stagger ? 3000U : 0U);
+			if (stagger) {
+				/* Let Wi-Fi finish its initial 7.5 MB amss20.bin LUN4 read without contention */
+				IOSleep(3000);
 			}
 			break;
 		}
@@ -628,16 +663,44 @@ openSplitModemImage(struct wuji_fat16_vol *vol, const char *baseName, ModemSplit
 void
 releaseSplitImage(ModemSplitImage *img)
 {
-	if (img && img->meta) {
+	if (!img) return;
+	if (img->metaTzLocked) {
+		/* TrustZone may still hold an XPU lock over metaPhys: intentionally retain/leak
+		 * the pages (exact A830Zap.cpp rule) so XNU never touches or reclaims them! */
+		if (img->meta) {
+			wuji_boot_log("wuji: adsp: meta-held-xpu pa=0x%llx(%lluB) retained\r\n",
+			              (unsigned long long)img->metaPhys,
+			              (unsigned long long)img->metaAllocBytes);
+		}
+		img->metaMap        = nullptr;
+		img->meta           = nullptr;
+		img->metaPhys       = 0ULL;
+		img->metaAllocBytes = 0ULL;
+		img->metaWcSet      = false;
+		return;
+	}
+	if (img->metaMap) {
+		img->metaMap->release();
+		img->metaMap = nullptr;
+	}
+	if (img->metaWcSet && img->metaPhys != 0ULL) {
+		for (uint64_t off = 0ULL; off < img->metaAllocBytes; off += 4096ULL) {
+			pmap_set_cache_attributes((ppnum_t)((img->metaPhys + off) >> 12), VM_WIMG_USE_DEFAULT);
+		}
+		img->metaWcSet = false;
+	}
+	if (img->meta) {
 		img->meta->complete();
 		img->meta->release();
 		img->meta = nullptr;
 	}
+	img->metaPhys       = 0ULL;
+	img->metaAllocBytes = 0ULL;
 }
 
 int
 authenticateHeader(AdspRuntime *rt, struct wuji_fat16_vol *vol, ModemSplitImage *img,
-                   uint32_t pasId, uint64_t regionBase, uint64_t regionSize)
+                   uint32_t pasId, uint64_t regionBase, uint64_t regionSize, const char *tag)
 {
 	/* Strict bounds validation BEFORE touching TrustZone or carveout RAM! */
 	if (qcom_mdt_validate_region(&img->mdt, regionBase, regionSize) != QcomMdtOk) {
@@ -645,34 +708,93 @@ authenticateHeader(AdspRuntime *rt, struct wuji_fat16_vol *vol, ModemSplitImage 
 	}
 
 	const uint64_t metaBytes = qcom_mdt_metadata_size(&img->mdt);
+	if (metaBytes == 0ULL || metaBytes > 256ULL * 1024ULL) {
+		return -EINVAL;
+	}
+	/* 4 KiB page-aligned contiguous allocation below 40-bit PA (exact A830Zap.cpp pattern) */
+	const uint64_t allocBytes = (metaBytes + 4095ULL) & ~4095ULL;
+	constexpr uint64_t kMetaPhysMask = ((UINT64_C(1) << 40) - 1ULL) & ~0xFFFULL;
 	img->meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		kernel_task,
-		(IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
-		(mach_vm_size_t)metaBytes,
-		0xFFFFFFFFFFFFF000ULL);
-	if (!img->meta || img->meta->prepare() != kIOReturnSuccess) {
+		(IOOptionBits)kIODirectionInOut |
+		(IOOptionBits)kIOMemoryMapperNone |
+		(IOOptionBits)kIOMemoryPhysicallyContiguous,
+		(mach_vm_size_t)allocBytes,
+		kMetaPhysMask);
+	if (!img->meta) {
+		return -ENOMEM;
+	}
+	if (img->meta->prepare() != kIOReturnSuccess) {
+		img->meta->release();
+		img->meta = nullptr;
 		return -ENOMEM;
 	}
 
-	uint8_t *va = static_cast<uint8_t *>(img->meta->getBytesNoCopy());
+	uint64_t phys = 0ULL;
+	for (uint64_t off = 0ULL; off < allocBytes; off += 4096ULL) {
+		IOByteCount segLen = 0;
+		const uint64_t segPa = img->meta->getPhysicalSegment((IOByteCount)off, &segLen, kIOMemoryMapperNone);
+		if (!segPa || (segPa & 0xFFFULL) != 0ULL || segLen < 4096U ||
+		    (off != 0ULL && segPa != phys + off)) {
+			releaseSplitImage(img);
+			return -ENOMEM;
+		}
+		if (off == 0ULL) phys = segPa;
+	}
+	img->metaPhys       = phys;
+	img->metaAllocBytes = allocBytes;
+
+	/* Clean+invalidate default WB alias, switch pages to Write-Combined, and map WC:
+	 * no dirty cache line can be written back once TrustZone applies an XPU lock. */
+	void *vaWb = img->meta->getBytesNoCopy();
+	if (!vaWb) {
+		releaseSplitImage(img);
+		return -ENOMEM;
+	}
+	cleanToPoc(vaWb, (size_t)allocBytes);
+	for (uint64_t off = 0ULL; off < allocBytes; off += 4096ULL) {
+		pmap_set_cache_attributes((ppnum_t)((phys + off) >> 12), VM_WIMG_WCOMB);
+	}
+	img->metaWcSet = true;
+
+	img->metaMap = img->meta->createMappingInTask(kernel_task, 0,
+	                                              kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (!img->metaMap) {
+		releaseSplitImage(img);
+		return -ENOMEM;
+	}
+	uint8_t *va = reinterpret_cast<uint8_t *>(img->metaMap->getVirtualAddress());
+	bzero(va, (size_t)allocBytes); /* Zero-pad tail to 4 KiB page boundary */
 	SplitReadCtx sctx = { vol, img };
 	if (qcom_mdt_metadata(&img->mdt, mdtVirtualRead, &sctx, va, metaBytes) != QcomMdtOk) {
+		releaseSplitImage(img);
 		return -EIO;
 	}
-	cleanToPoc(va, (size_t)metaBytes);
+	cleanToPoc(va, (size_t)allocBytes);
 
-	const uint64_t phys = img->meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-	if (!scmOk(scmPas(rt, QCOM_SCM_PAS_INIT_IMAGE,
-	                  qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0),
-	                  pasId, phys, 0ULL))) {
+	/* Once PAS_INIT_IMAGE is invoked on phys, TZ owns an XPU lock until AUTH_AND_RESET succeeds. */
+	img->metaTzLocked = true;
+	Sm8750SmcResult res = {};
+	Sm8750ScmStatus st = Sm8750ScmPasInitImage(&rt->scm, pasId, phys, &res);
+	recordScm(rt, st, res);
+	wuji_boot_log("wuji: adsp: %s-init st=%d x0=%lld x1=0x%llx c=%u wq=%u pa=0x%llx(%lluB)\r\n",
+	              tag, (int)st, (long long)res.x0, (unsigned long long)res.x1,
+	              (unsigned)res.calls, (unsigned)res.waitq,
+	              (unsigned long long)phys, (unsigned long long)allocBytes);
+	if (st != Sm8750ScmOk) {
 		return -1;
 	}
 	if (img->mdt.relocatable) {
 		const uint64_t span = qcom_mdt_span(&img->mdt);
 		if (span > regionSize) return -ERANGE;
-		if (!scmOk(scmPas(rt, QCOM_SCM_PAS_MEM_SETUP,
-		                  qcom_scm_args(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL),
-		                  pasId, regionBase, span))) {
+		res = {};
+		st = Sm8750ScmPasMemSetup(&rt->scm, pasId, regionBase, span, &res);
+		recordScm(rt, st, res);
+		wuji_boot_log("wuji: adsp: %s-mem st=%d x0=%lld x1=0x%llx c=%u wq=%u base=0x%llx span=0x%llx\r\n",
+		              tag, (int)st, (long long)res.x0, (unsigned long long)res.x1,
+		              (unsigned)res.calls, (unsigned)res.waitq,
+		              (unsigned long long)regionBase, (unsigned long long)span);
+		if (st != Sm8750ScmOk) {
 			return -2;
 		}
 	}
@@ -849,6 +971,9 @@ serviceGlink(AdspRuntime *rt)
 	const int32_t cur = __atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE);
 	if (rt->glink.version_agreed && cur >= WUJI_ADSP_STATE_READY && cur < WUJI_ADSP_STATE_GLINK) {
 		setStage(rt, WUJI_ADSP_STATE_GLINK);
+		wuji_boot_log("wuji: adsp: glink-up rx=%u tx=%u flags=0x%x\r\n",
+		              (unsigned)rt->diag.glink_rx, (unsigned)rt->diag.glink_tx,
+		              (unsigned)rt->diag.glink_flags);
 	}
 	if (upMask && cur >= WUJI_ADSP_STATE_GLINK && cur < WUJI_ADSP_STATE_ACTIVE) {
 		setStage(rt, WUJI_ADSP_STATE_ACTIVE);
@@ -1117,14 +1242,25 @@ coldBootAdsp(AdspRuntime *rt)
 		return false;
 	}
 	setStage(rt, WUJI_ADSP_STATE_RAILS);
+	wuji_boot_log("wuji: adsp: votes-ok qmp=0x%x rpmh=0x%x dtb=%uKiB adsp=%uKiB\r\n",
+	              (unsigned)rt->diag.qmp_status, (unsigned)rt->diag.rpmh_votes,
+	              (unsigned)(dtbImg->total_size >> 10), (unsigned)rt->diag.adsp_kib);
 
 	/* Step 6a: PAS_ID_ADSP_DTB = 36 @ 0xA1380000 (512 KiB) */
-	rc = authenticateHeader(rt, vol, dtbImg, WUJI_PAS_ID_ADSP_DTB, WUJI_PA_ADSP_DTB, WUJI_SZ_ADSP_DTB);
+	rc = authenticateHeader(rt, vol, dtbImg, WUJI_PAS_ID_ADSP_DTB, WUJI_PA_ADSP_DTB, WUJI_SZ_ADSP_DTB, "dtb");
 	if (rc == 0) rc = loadSegments(vol, dtbImg, WUJI_PA_ADSP_DTB, WUJI_SZ_ADSP_DTB);
-	if (rc == 0 && !scmOk(scmPas(rt, QCOM_SCM_PAS_AUTH_AND_RESET,
-	                             qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
-	                             WUJI_PAS_ID_ADSP_DTB, 0ULL, 0ULL))) {
-		rc = -3;
+	if (rc == 0) {
+		Sm8750SmcResult dtbAuth = {};
+		Sm8750ScmStatus dtbSt = Sm8750ScmPasAuthAndReset(&rt->scm, WUJI_PAS_ID_ADSP_DTB, &dtbAuth);
+		recordScm(rt, dtbSt, dtbAuth);
+		wuji_boot_log("wuji: adsp: dtb-auth st=%d x0=%lld x1=0x%llx c=%u wq=%u\r\n",
+		              (int)dtbSt, (long long)dtbAuth.x0, (unsigned long long)dtbAuth.x1,
+		              (unsigned)dtbAuth.calls, (unsigned)dtbAuth.waitq);
+		if (dtbSt != Sm8750ScmOk) {
+			rc = -3;
+		} else {
+			dtbImg->metaTzLocked = false;
+		}
 	}
 	if (rc != 0) {
 		setFail(rt, WUJI_ADSP_STATE_DTB, rc);
@@ -1135,15 +1271,15 @@ coldBootAdsp(AdspRuntime *rt)
 		IOFreeData(vol, sizeof(*vol));
 		return false;
 	}
+	releaseSplitImage(dtbImg); /* DTB authenticated: release metadata page cleanly */
 	setStage(rt, WUJI_ADSP_STATE_DTB);
 
 	/* Step 6b: PAS_ID_ADSP = 1 @ 0xA1400000 (exact 70.00 MiB = 0x04600000) */
-	rc = authenticateHeader(rt, vol, adspImg, WUJI_PAS_ID_ADSP, WUJI_PA_ADSP, WUJI_SZ_ADSP);
+	rc = authenticateHeader(rt, vol, adspImg, WUJI_PAS_ID_ADSP, WUJI_PA_ADSP, WUJI_SZ_ADSP, "adsp");
 	if (rc == 0) rc = loadSegments(vol, adspImg, WUJI_PA_ADSP, WUJI_SZ_ADSP);
 	if (rc != 0) {
 		setFail(rt, WUJI_ADSP_STATE_LOADED, rc);
 		(void)voteProxyRails(rt, 0U, 0U, false);
-		releaseSplitImage(dtbImg);
 		releaseSplitImage(adspImg);
 		IOFreeData(adspImg, sizeof(*adspImg));
 		IOFreeData(dtbImg, sizeof(*dtbImg));
@@ -1151,20 +1287,26 @@ coldBootAdsp(AdspRuntime *rt)
 		return false;
 	}
 	setStage(rt, WUJI_ADSP_STATE_LOADED);
+	wuji_boot_log("wuji: adsp: adsp-load ok (%u KiB)\r\n", (unsigned)rt->diag.adsp_kib);
 
 	const uint64_t began = mach_absolute_time();
-	if (!scmOk(scmPas(rt, QCOM_SCM_PAS_AUTH_AND_RESET,
-	                  qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
-	                  WUJI_PAS_ID_ADSP, 0ULL, 0ULL))) {
+	Sm8750SmcResult adspAuth = {};
+	Sm8750ScmStatus adspSt = Sm8750ScmPasAuthAndReset(&rt->scm, WUJI_PAS_ID_ADSP, &adspAuth);
+	recordScm(rt, adspSt, adspAuth);
+	wuji_boot_log("wuji: adsp: adsp-auth st=%d x0=%lld x1=0x%llx c=%u wq=%u\r\n",
+	              (int)adspSt, (long long)adspAuth.x0, (unsigned long long)adspAuth.x1,
+	              (unsigned)adspAuth.calls, (unsigned)adspAuth.waitq);
+	if (adspSt != Sm8750ScmOk) {
 		setFail(rt, WUJI_ADSP_STATE_STARTED, -3);
 		(void)voteProxyRails(rt, 0U, 0U, false);
-		releaseSplitImage(dtbImg);
-		releaseSplitImage(adspImg);
+		releaseSplitImage(adspImg); /* Retains XPU-locked metadata safely */
 		IOFreeData(adspImg, sizeof(*adspImg));
 		IOFreeData(dtbImg, sizeof(*dtbImg));
 		IOFreeData(vol, sizeof(*vol));
 		return false;
 	}
+	adspImg->metaTzLocked = false;
+	releaseSplitImage(adspImg); /* ADSP authenticated: release metadata page cleanly */
 	setStage(rt, WUJI_ADSP_STATE_STARTED);
 
 	/* Step 6c: Wait up to 6 s for SMP2P slave-kernel READY (bit 1) or FATAL (bit 0) */
@@ -1176,9 +1318,6 @@ coldBootAdsp(AdspRuntime *rt)
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsedNs);
 	rt->diag.ready_ms = (uint32_t)(elapsedNs / 1000000ULL);
 
-	/* Free firmware buffers immediately once authenticated */
-	releaseSplitImage(dtbImg);
-	releaseSplitImage(adspImg);
 	IOFreeData(adspImg, sizeof(*adspImg));
 	IOFreeData(dtbImg, sizeof(*dtbImg));
 	IOFreeData(vol, sizeof(*vol));
@@ -1194,7 +1333,7 @@ coldBootAdsp(AdspRuntime *rt)
 	}
 
 	setStage(rt, WUJI_ADSP_STATE_READY);
-	wuji_boot_log("wuji: adsp: PAS 36+1 booted READY in %u ms (slave=0x%x)\r\n",
+	wuji_boot_log("wuji: adsp: smp2p-up ready=%ums slave=0x%x (PAS 36+1)\r\n",
 	              rt->diag.ready_ms, rt->slaveBits);
 	return true;
 }
@@ -1238,6 +1377,7 @@ adspThread(void *arg, wait_result_t)
 		return;
 	}
 
+	initScmClient(rt);
 	rt->smem.base = rt->smemW.va;
 	rt->smem.size = (uint32_t)WUJI_SZ_SMEM;
 	rt->rscLayout = qcom_rsc_layout(rd32(rt->rscW, 0x00U));
@@ -1253,10 +1393,12 @@ adspThread(void *arg, wait_result_t)
 	}
 
 	if (!coldBootAdsp(rt) || !startGlink(rt)) {
-		wuji_boot_log("wuji: adsp: boot failed stage=%d err=%d scm=(%lld,0x%llx) %s\r\n",
+		wuji_boot_log("wuji: adsp: boot failed stage=%d err=%d scm=(st=%d,x0=%lld,x1=0x%llx,c=%u,wq=%u) %s\r\n",
 		              rt->diag.stage, rt->diag.last_err,
+		              (int)rt->diag.last_scm_status,
 		              (long long)rt->diag.last_scm_x0,
 		              (unsigned long long)rt->diag.last_scm_x1,
+		              (unsigned)rt->diag.scm_calls, (unsigned)rt->diag.scm_waitq,
 		              rt->diag.note);
 		return;
 	}
@@ -1454,12 +1596,13 @@ wuji_adsp_format_status(char *buf, size_t cap)
 	int n = snprintf(
 		buf, cap,
 		"ADSP: stage=%d err=%d ipcc=%u slave=0x%x smem=0x%x qmp=0x%x rsc=0x%x "
-		"fw=%uKiB ready=%ums glink=(rx=%u,tx=%u,fl=0x%x,unk=%u) scm=(%lld,0x%llx) votes=0x%x%s%s",
+		"fw=%uKiB ready=%ums glink=(rx=%u,tx=%u,fl=0x%x,unk=%u) scm=(st=%d,x0=%lld,x1=0x%llx,c=%u,wq=%u) votes=0x%x%s%s",
 		(int)d.stage, (int)d.last_err, (unsigned)d.ipcc_irqs, (unsigned)d.slave_bits,
 		(unsigned)d.smem_items, (unsigned)d.qmp_status, (unsigned)d.rsc_drv_id,
 		(unsigned)d.adsp_kib, (unsigned)d.ready_ms,
 		(unsigned)d.glink_rx, (unsigned)d.glink_tx, (unsigned)d.glink_flags, (unsigned)d.unknown_opens,
-		(long long)d.last_scm_x0, (unsigned long long)d.last_scm_x1,
+		(int)d.last_scm_status, (long long)d.last_scm_x0, (unsigned long long)d.last_scm_x1,
+		(unsigned)d.scm_calls, (unsigned)d.scm_waitq,
 		(unsigned)d.rpmh_votes,
 		d.note[0] ? " " : "", d.note);
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;

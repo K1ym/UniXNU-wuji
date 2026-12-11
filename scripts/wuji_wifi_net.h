@@ -350,6 +350,135 @@ static inline bool wuji_wifi_scan_on_air(const struct wuji_wifi_air_state *air,
 	return false;
 }
 
+/* ---- Lightweight Ethernet Frame Classification (DHCP / ARP / EAPOL / IPv4 / IPv6) ---- */
+enum wuji_wifi_pkt_kind {
+	WUJI_PKT_OTHER = 0,
+	WUJI_PKT_ARP   = 1,
+	WUJI_PKT_EAPOL = 2,
+	WUJI_PKT_IP4   = 3,
+	WUJI_PKT_DHCP  = 4,
+	WUJI_PKT_IP6   = 5,
+};
+
+struct wuji_wifi_pkt_stats {
+	uint32_t arp;
+	uint32_t dhcp;
+	uint32_t eapol;
+	uint32_t ip4;
+	uint32_t ip6;
+	uint32_t other;
+};
+
+struct wuji_wifi_pkt_info {
+	enum wuji_wifi_pkt_kind kind;
+	uint16_t ethertype;
+	uint8_t  arp_op;        /* 1 = ARP request, 2 = ARP reply */
+	uint8_t  dhcp_msg_type; /* DHCP option 53: 1=DISCOVER, 2=OFFER, 3=REQUEST, 5=ACK, 6=NAK */
+	uint8_t  ip_src[4];     /* ARP sender IP or DHCP yiaddr */
+	uint8_t  ip_dst[4];     /* ARP target IP */
+	uint8_t  dhcp_xid[4];
+	uint8_t  dhcp_flags[2];
+};
+
+static inline enum wuji_wifi_pkt_kind
+wuji_wifi_classify_eth(const uint8_t *eth, size_t len, struct wuji_wifi_pkt_info *info_out) {
+	struct wuji_wifi_pkt_info local;
+	memset(&local, 0, sizeof(local));
+	if (!eth || len < 14U) {
+		if (info_out) *info_out = local;
+		return WUJI_PKT_OTHER;
+	}
+	uint16_t etype = (uint16_t)(((uint16_t)eth[12] << 8) | eth[13]);
+	local.ethertype = etype;
+
+	if (etype == 0x0806U) {
+		local.kind = WUJI_PKT_ARP;
+		if (len >= 42U) {
+			local.arp_op = eth[21];
+			memcpy(local.ip_src, eth + 28, 4U);
+			memcpy(local.ip_dst, eth + 38, 4U);
+		}
+		if (info_out) *info_out = local;
+		return WUJI_PKT_ARP;
+	}
+	if (etype == 0x888EU) {
+		local.kind = WUJI_PKT_EAPOL;
+		if (info_out) *info_out = local;
+		return WUJI_PKT_EAPOL;
+	}
+	if (etype == 0x86DDU) {
+		local.kind = WUJI_PKT_IP6;
+		if (info_out) *info_out = local;
+		return WUJI_PKT_IP6;
+	}
+	if (etype != 0x0800U || len < 34U) {
+		local.kind = WUJI_PKT_OTHER;
+		if (info_out) *info_out = local;
+		return WUJI_PKT_OTHER;
+	}
+
+	const uint8_t *ip = eth + 14;
+	if ((ip[0] >> 4) != 4U) {
+		local.kind = WUJI_PKT_OTHER;
+		if (info_out) *info_out = local;
+		return WUJI_PKT_OTHER;
+	}
+	size_t ihl = (size_t)(ip[0] & 0x0FU) * 4U;
+	local.kind = WUJI_PKT_IP4;
+	if (ihl < 20U || ip[9] != 17U || len < 14U + ihl + 8U) {
+		if (info_out) *info_out = local;
+		return WUJI_PKT_IP4;
+	}
+
+	const uint8_t *udp = ip + ihl;
+	uint16_t sp = (uint16_t)(((uint16_t)udp[0] << 8) | udp[1]);
+	uint16_t dp = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
+	if (!((sp == 67U || sp == 68U) && (dp == 67U || dp == 68U))) {
+		if (info_out) *info_out = local;
+		return WUJI_PKT_IP4;
+	}
+
+	local.kind = WUJI_PKT_DHCP;
+	const uint8_t *bootp = udp + 8;
+	size_t bl = len - (14U + ihl + 8U);
+	if (bl >= 240U) {
+		memcpy(local.dhcp_xid, bootp + 4, 4U);
+		memcpy(local.dhcp_flags, bootp + 10, 2U);
+		memcpy(local.ip_src, bootp + 16, 4U); /* yiaddr */
+		if (bootp[236] == 99U && bootp[237] == 130U &&
+		    bootp[238] == 83U && bootp[239] == 99U) {
+			for (size_t o = 240U; o < bl; ) {
+				uint8_t opt = bootp[o];
+				if (opt == 255U) break;
+				if (opt == 0U) { o++; continue; }
+				if (o + 2U > bl) break;
+				uint8_t olen = bootp[o + 1U];
+				if (o + 2U + olen > bl) break;
+				if (opt == 53U && olen >= 1U) {
+					local.dhcp_msg_type = bootp[o + 2U];
+					break;
+				}
+				o += 2U + (size_t)olen;
+			}
+		}
+	}
+	if (info_out) *info_out = local;
+	return WUJI_PKT_DHCP;
+}
+
+static inline void
+wuji_wifi_pkt_stats_add(struct wuji_wifi_pkt_stats *st, enum wuji_wifi_pkt_kind kind) {
+	if (!st) return;
+	switch (kind) {
+	case WUJI_PKT_ARP:   st->arp++; break;
+	case WUJI_PKT_EAPOL: st->eapol++; break;
+	case WUJI_PKT_IP4:   st->ip4++; break;
+	case WUJI_PKT_DHCP:  st->ip4++; st->dhcp++; break;
+	case WUJI_PKT_IP6:   st->ip6++; break;
+	default:             st->other++; break;
+	}
+}
+
 /* ---- Kernel Runtime Entry Points (wuji_wifi_net.cpp, late-init object) ---- */
 void   wuji_wifi_net_start(const uint8_t mac[6]);
 void   wuji_wifi_net_stop(void);

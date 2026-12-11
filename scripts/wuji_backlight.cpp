@@ -17,6 +17,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
@@ -39,18 +40,28 @@ constexpr uint32_t kWakeMinLevel    = 0x40U;               /* Never wake complet
 constexpr uint32_t kMinNits         = WUJI_BL_NITS_MIN;    /* 2 */
 constexpr uint32_t kMidNits         = WUJI_BL_NITS_MID;    /* 140 */
 constexpr uint32_t kMaxNits         = WUJI_BL_NITS_MAX;    /* 500 */
-constexpr uint64_t kWakeZeroGuardMs = 650ULL;              /* Ignore stale 0-nit right after wake */
-constexpr uint64_t kSwapWakeDebMs   = 220ULL;              /* Debounce trailing fade-out swaps */
+constexpr uint64_t kWakeZeroGuardMs   = 650ULL;            /* Ignore stale 0-nit right after wake */
+constexpr uint64_t kSwapWakeDebMs     = 650ULL;            /* Clear ~230-350ms lock fade-out swaps (fix21) */
+constexpr uint32_t kMaxApplyRetries   = 8U;                /* Bounded retry on DSI0 CMD_MODE_MDP_BUSY */
+constexpr uint32_t kApplyRetryMs      = 5U;                /* Retry at shifted 120Hz TE phase (~5ms) */
+constexpr uint64_t kCoalesceWindowMs  = 1000ULL;           /* Skip duplicate DBV writes within 1s */
 
 volatile int32_t  gStage = 0;         /* 0=off, 1=dsi-ok, 3=published, 4=impersonated, <0=fail */
 volatile uint32_t gReqCount = 0;
 volatile uint32_t gWriteOk = 0;
 volatile uint32_t gWriteFail = 0;
+volatile uint32_t gRetryCount = 0;
+volatile uint32_t gRetryStreak = 0;
+volatile uint32_t gCoalescedCount = 0;
+volatile uint32_t gApplyRunning = 0;
+volatile uint32_t gHasApplied = 0;
+volatile uint32_t gLastAppliedDbv = kInitLevel;
+volatile uint64_t gLastWriteMs = 0;
 volatile uint32_t gLastDbv = kInitLevel;
 volatile uint32_t gSavedDbv = kInitLevel;
-volatile uint32_t gLastKind = 0;      /* 1=brightness-nits, 2=brightness, 3=BrightnessMilliNits */
+volatile uint32_t gLastKind = 0;      /* 1=brightness-nits, 2=brightness, 3=milliNits, 4=DB, 5=slider */
 volatile int32_t  gLastRawReq = 0;
-volatile uint64_t gPendingReq = 0;    /* bit 63 = valid, bit 62 = sync_props, bits 15..0 = target DBV */
+volatile uint64_t gPendingReq = 0;    /* bit 63=valid, bit 62=sync_props, bit 61=force_write, bits 11..0=DBV */
 volatile uint32_t gPanelSleeping = 0;
 volatile uint32_t gPwrOffCount = 0;
 volatile uint32_t gPwrOnCount = 0;
@@ -62,6 +73,10 @@ volatile uint32_t gWakeGuardStage = 0;
 volatile uint64_t gLastWakeMs = 0;
 volatile uint64_t gZeroAtMs = 0;
 volatile uint32_t gFrameWakeCount = 0;
+volatile uint32_t gDbCount = 0;
+volatile uint32_t gLastDbNits = 0;
+volatile uint32_t gSliderCount = 0;
+volatile uint32_t gLastSlider = 0;
 volatile uint32_t gExtraCalls = 0;
 volatile uint32_t gExtraLogBudget = 16;
 volatile uint64_t gLastDirectNitsMs = 0;
@@ -78,8 +93,8 @@ bl_now_ms(void)
 class WujiBacklight : public IOService {
 	OSDeclareDefaultStructors(WujiBacklight)
 	IOWorkLoop *loop = nullptr;
-	IOTimerEventSource *applyTimer = nullptr;
 	IOTimerEventSource *wakeGuardTimer = nullptr;
+	thread_call_t applyCall = nullptr;
 	uint32_t curLevel = kInitLevel;
 
 	static inline const OSMetaClass *gAppleClass = nullptr;
@@ -96,11 +111,13 @@ class WujiBacklight : public IOService {
 		return true;
 	}
 
-	void publishParameters(uint32_t value) {
+	void publishParameters(uint32_t value, bool writeNitsProp = true) {
 		if (value > kMaxLevel) value = kMaxLevel;
-		const uint64_t nitsFixed =
-		    ((uint64_t)value * ((uint64_t)kMaxNits << 16) + (kMaxLevel / 2U)) / kMaxLevel;
-		setProperty("brightness-nits", nitsFixed, 32);
+		if (writeNitsProp) {
+			const uint64_t nitsFixed =
+			    ((uint64_t)value * ((uint64_t)kMaxNits << 16) + (kMaxLevel / 2U)) / kMaxLevel;
+			setProperty("brightness-nits", nitsFixed, 32);
+		}
 
 		OSDictionary *brightness = OSDictionary::withCapacity(3);
 		OSDictionary *milliNits  = OSDictionary::withCapacity(3);
@@ -175,22 +192,91 @@ class WujiBacklight : public IOService {
 
 	/* NOTE: Cast statically because after impersonate(), getMetaClass() answers AppleARMBacklight
 	 * so OSDynamicCast(WujiBacklight, owner) would return nullptr! */
-	static void applyFired(OSObject *owner, IOTimerEventSource *) {
-		WujiBacklight *self = static_cast<WujiBacklight *>(owner);
+	void scheduleApply(uint32_t goal, bool syncProps, bool forceWrite) {
+		if (goal > kMaxLevel) goal = kMaxLevel;
+		const uint64_t packed = (1ULL << 63) |
+		    (syncProps  ? (1ULL << 62) : 0ULL) |
+		    (forceWrite ? (1ULL << 61) : 0ULL) |
+		    (uint64_t)(goal & 0x0FFFU);
+		__atomic_store_n(&gPendingReq, packed, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (applyCall) {
+			thread_call_enter(applyCall);
+		}
+	}
+
+	/* Dedicated lock-free DSI0 backlight apply worker (fix21):
+	 * Runs off IOWorkLoop so backboardd/CoreBrightness setProperties() NEVER stalls waiting
+	 * for DSI0 CMD_MODE_MDP_BUSY (up to 12-17 ms during 120 Hz Control Center blur), coalesces
+	 * rapid duplicate writes, and retries boundedly on DSI0 busy failure instead of dropping DBV. */
+	static void applyWorker(thread_call_param_t p0, thread_call_param_t) {
+		WujiBacklight *self = static_cast<WujiBacklight *>(p0);
 		if (!self) return;
-		const uint64_t req = __atomic_exchange_n(&gPendingReq, 0ULL, __ATOMIC_ACQ_REL);
-		if (!(req >> 63)) return;
-		const bool syncProps = ((req >> 62) & 1ULL) != 0ULL;
-		const uint16_t goal = (uint16_t)(req & 0x0FFFU);
-		if (wuji_dsi0_set_backlight_dbv(goal, nullptr, nullptr)) {
-			self->curLevel = goal;
-			__atomic_store_n(&gLastDbv, (uint32_t)goal, __ATOMIC_RELEASE);
-			__atomic_fetch_add(&gWriteOk, 1U, __ATOMIC_RELAXED);
-			if (syncProps) {
-				self->publishParameters(goal);
+		if (__atomic_exchange_n(&gApplyRunning, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+
+		bool needDelayedRetry = false;
+		for (unsigned iter = 0U; iter < 16U; ++iter) {
+			const uint64_t req = __atomic_exchange_n(&gPendingReq, 0ULL, __ATOMIC_ACQ_REL);
+			if (!(req >> 63)) break;
+			const bool syncProps  = ((req >> 62) & 1ULL) != 0ULL;
+			const bool forceWrite = ((req >> 61) & 1ULL) != 0ULL;
+			const uint16_t goal   = (uint16_t)(req & 0x0FFFU);
+			const uint64_t nowMs  = bl_now_ms();
+			const uint64_t lastWr = __atomic_load_n(&gLastWriteMs, __ATOMIC_ACQUIRE);
+
+			if (!forceWrite &&
+			    __atomic_load_n(&gHasApplied, __ATOMIC_ACQUIRE) != 0U &&
+			    (uint32_t)goal == __atomic_load_n(&gLastAppliedDbv, __ATOMIC_ACQUIRE) &&
+			    (uint32_t)goal == __atomic_load_n(&gLastDbv, __ATOMIC_ACQUIRE) &&
+			    nowMs >= lastWr && (nowMs - lastWr) < kCoalesceWindowMs) {
+				__atomic_fetch_add(&gCoalescedCount, 1U, __ATOMIC_RELAXED);
+				__atomic_store_n(&self->curLevel, (uint32_t)goal, __ATOMIC_RELEASE);
+				if (syncProps) {
+					self->publishParameters(goal, true);
+				}
+				continue;
 			}
-		} else {
-			__atomic_fetch_add(&gWriteFail, 1U, __ATOMIC_RELAXED);
+
+			if (wuji_dsi0_set_backlight_dbv(goal, nullptr, nullptr)) {
+				__atomic_store_n(&self->curLevel, (uint32_t)goal, __ATOMIC_RELEASE);
+				__atomic_store_n(&gLastDbv, (uint32_t)goal, __ATOMIC_RELEASE);
+				__atomic_store_n(&gLastAppliedDbv, (uint32_t)goal, __ATOMIC_RELEASE);
+				__atomic_store_n(&gHasApplied, 1U, __ATOMIC_RELEASE);
+				__atomic_store_n(&gLastWriteMs, bl_now_ms(), __ATOMIC_RELEASE);
+				__atomic_store_n(&gRetryStreak, 0U, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&gWriteOk, 1U, __ATOMIC_RELAXED);
+				if (syncProps) {
+					self->publishParameters(goal, true);
+				}
+			} else {
+				__atomic_fetch_add(&gWriteFail, 1U, __ATOMIC_RELAXED);
+				const uint32_t streak = __atomic_fetch_add(&gRetryStreak, 1U, __ATOMIC_ACQ_REL) + 1U;
+				if (streak <= kMaxApplyRetries) {
+					uint64_t expected = 0ULL;
+					/* Re-queue failed goal only if no newer slider update superseded it. */
+					if (__atomic_compare_exchange_n(&gPendingReq, &expected, req, false,
+					                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+						__atomic_fetch_add(&gRetryCount, 1U, __ATOMIC_RELAXED);
+						needDelayedRetry = true;
+						break;
+					}
+					/* Newer update already arrived: reset streak and service it immediately. */
+					__atomic_store_n(&gRetryStreak, 0U, __ATOMIC_RELEASE);
+				} else {
+					__atomic_store_n(&gRetryStreak, 0U, __ATOMIC_RELEASE);
+				}
+			}
+		}
+
+		__atomic_store_n(&gApplyRunning, 0U, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+		if (needDelayedRetry && self->applyCall) {
+			uint64_t dl = 0ULL;
+			clock_interval_to_deadline(kApplyRetryMs, NSEC_PER_MSEC, &dl);
+			thread_call_enter_delayed(self->applyCall, dl);
+		} else if ((__atomic_load_n(&gPendingReq, __ATOMIC_ACQUIRE) >> 63) != 0ULL && self->applyCall) {
+			thread_call_enter(self->applyCall);
 		}
 	}
 
@@ -205,15 +291,10 @@ class WujiBacklight : public IOService {
 			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
 			if (restore < kWakeMinLevel) restore = kInitLevel;
 			if (restore > kMaxLevel) restore = kMaxLevel;
-			if (wuji_dsi0_set_backlight_dbv((uint16_t)restore, nullptr, nullptr)) {
-				self->curLevel = restore;
-				__atomic_store_n(&gLastDbv, restore, __ATOMIC_RELEASE);
-				__atomic_fetch_add(&gWriteOk, 1U, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&gWakeFixCount, 1U, __ATOMIC_RELAXED);
-				self->publishParameters(restore);
-				wuji_boot_log("wuji: backlight: wakeGuard restored dbv=%u (stage=%u)\r\n",
-				    (unsigned)restore, (unsigned)__atomic_load_n(&gWakeGuardStage, __ATOMIC_RELAXED));
-			}
+			__atomic_fetch_add(&gWakeFixCount, 1U, __ATOMIC_RELAXED);
+			self->scheduleApply(restore, true, true);
+			wuji_boot_log("wuji: backlight: wakeGuard queued dbv=%u (stage=%u)\r\n",
+			    (unsigned)restore, (unsigned)__atomic_load_n(&gWakeGuardStage, __ATOMIC_RELAXED));
 		}
 		uint32_t st = __atomic_fetch_add(&gWakeGuardStage, 1U, __ATOMIC_ACQ_REL);
 		if (st == 0U && self->wakeGuardTimer) {
@@ -233,12 +314,12 @@ public:
 			}
 			__atomic_store_n(&gZeroAtMs, bl_now_ms(), __ATOMIC_RELEASE);
 			if (wakeGuardTimer) wakeGuardTimer->cancelTimeout();
-			__atomic_store_n(&gPendingReq, (1ULL << 63) | (1ULL << 62) | 0ULL, __ATOMIC_RELEASE);
-			if (applyTimer) applyTimer->setTimeoutUS(1);
+			scheduleApply(0U, true, true);
 		} else {
 			__atomic_store_n(&gPanelSleeping, 0U, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gPwrOnCount, 1U, __ATOMIC_RELAXED);
 			__atomic_store_n(&gZeroAtMs, 0ULL, __ATOMIC_RELEASE);
+			__atomic_store_n(&gLastDirectNitsMs, 0ULL, __ATOMIC_RELEASE);
 			__atomic_store_n(&gLastWakeMs, bl_now_ms(), __ATOMIC_RELEASE);
 			__atomic_store_n(&gExtraLogBudget, 16U, __ATOMIC_RELEASE);
 			__atomic_store_n(&gWakeGuardSeq, __atomic_load_n(&gNonZeroReqSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -246,18 +327,16 @@ public:
 			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
 			if (restore < kWakeMinLevel) restore = kInitLevel;
 			if (restore > kMaxLevel) restore = kMaxLevel;
-			__atomic_store_n(&gPendingReq, (1ULL << 63) | (1ULL << 62) | (uint64_t)restore, __ATOMIC_RELEASE);
-			if (applyTimer) applyTimer->setTimeoutUS(1);
+			scheduleApply(restore, true, true);
 			if (wakeGuardTimer) wakeGuardTimer->setTimeoutMS(300);
 		}
 	}
 
 	bool startBacklight() {
 		loop = IOWorkLoop::workLoop();
-		applyTimer = IOTimerEventSource::timerEventSource(this, &WujiBacklight::applyFired);
 		wakeGuardTimer = IOTimerEventSource::timerEventSource(this, &WujiBacklight::wakeGuardFired);
-		if (!loop || !applyTimer || !wakeGuardTimer ||
-		    loop->addEventSource(applyTimer) != kIOReturnSuccess ||
+		applyCall = thread_call_allocate(&WujiBacklight::applyWorker, this);
+		if (!loop || !wakeGuardTimer || !applyCall ||
 		    loop->addEventSource(wakeGuardTimer) != kIOReturnSuccess) {
 			return false;
 		}
@@ -302,7 +381,7 @@ public:
 			it->release();
 		}
 
-		uint32_t goal = curLevel;
+		uint32_t goal = __atomic_load_n(&curLevel, __ATOMIC_ACQUIRE);
 		uint32_t kind = 0U;
 		int32_t raw_val = 0;
 		const uint64_t nowMs0 = bl_now_ms();
@@ -311,18 +390,18 @@ public:
 			raw_val = (int32_t)mn->unsigned32BitValue();
 			goal = (uint32_t)wuji_bl_millinits_to_dbv(raw_val, kMaxNits);
 			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
-			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
+			if (raw_val > 0) __atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
 			kind = 1U;
 			raw_val = (int32_t)nits->unsigned32BitValue();
 			goal = (uint32_t)wuji_bl_nits_to_dbv(raw_val, kMaxNits);
 			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
-			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
+			if (raw_val > 0) __atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
 			kind = 2U;
 			raw_val = (int32_t)brt->unsigned32BitValue();
 			goal = (raw_val <= 0) ? 0U : ((uint32_t)raw_val > kMaxLevel ? kMaxLevel : (uint32_t)raw_val);
-			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
+			if (raw_val > 0) __atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else {
 			/* fix17: Post-wake CoreBrightness continues sending DisplayBrightness (OSDictionary)
 			 * and DisplayBrightnessSliderPosition (OSNumber) even when SyncDBV stalls bare brightness-nits.
@@ -331,8 +410,16 @@ public:
 			const bool allowFallback = (lastDirect == 0ULL) || (nowMs0 >= lastDirect && (nowMs0 - lastDirect) >= 250ULL);
 			bool handled = false;
 			if (OSDictionary *dbDict = OSDynamicCast(OSDictionary, dict->getObject("DisplayBrightness"))) {
-				OSNumber *dn = OSDynamicCast(OSNumber, dbDict->getObject("Nits"));
-				if (!dn) dn = OSDynamicCast(OSNumber, dbDict->getObject("NitsPhysical"));
+				__atomic_fetch_add(&gDbCount, 1U, __ATOMIC_RELAXED);
+				int32_t nv = 0;
+				static const char * const kNitsKeys[3] = { "Nits", "NitsPhysical", "NitsSDR" };
+				for (unsigned ki = 0U; ki < 3U && nv <= 0; ++ki) {
+					if (OSNumber *cand = OSDynamicCast(OSNumber, dbDict->getObject(kNitsKeys[ki]))) {
+						int32_t v = (int32_t)cand->unsigned32BitValue();
+						if (v > 0) nv = v;
+					}
+				}
+				__atomic_store_n(&gLastDbNits, (nv > 0) ? (uint32_t)nv : 0U, __ATOMIC_RELAXED);
 				OSNumber *db = OSDynamicCast(OSNumber, dbDict->getObject("Brightness"));
 				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
 				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -360,17 +447,14 @@ public:
 					    (unsigned)dbDict->getCount(), summary, allowFallback ? 1 : 0);
 				}
 				if (allowFallback) {
-					if (dn) {
-						int32_t nv = (int32_t)dn->unsigned32BitValue();
-						if (nv > 0) {
-							/* CoreBrightness NitsPhysical arrives as integer nits (1..500), not 16.16 fixed-point. */
-							int32_t nvFixed = (nv <= (int32_t)kMaxNits) ? (nv << 16) : nv;
-							kind = 4U;
-							raw_val = nvFixed;
-							goal = (uint32_t)wuji_bl_nits_to_dbv(nvFixed, kMaxNits);
-							if (goal < kMinLitLevel) goal = kMinLitLevel;
-							handled = true;
-						}
+					if (nv > 0) {
+						/* CoreBrightness Nits/NitsPhysical arrives as integer nits (1..500), not 16.16 fixed-point. */
+						int32_t nvFixed = (nv <= (int32_t)kMaxNits) ? (nv << 16) : nv;
+						kind = 4U;
+						raw_val = nvFixed;
+						goal = (uint32_t)wuji_bl_nits_to_dbv(nvFixed, kMaxNits);
+						if (goal < kMinLitLevel) goal = kMinLitLevel;
+						handled = true;
 					}
 					if (!handled && db) {
 						int32_t bv = (int32_t)db->unsigned32BitValue();
@@ -384,7 +468,9 @@ public:
 					}
 				}
 			} else if (OSNumber *sp = OSDynamicCast(OSNumber, dict->getObject("DisplayBrightnessSliderPosition"))) {
+				__atomic_fetch_add(&gSliderCount, 1U, __ATOMIC_RELAXED);
 				int32_t sv = (int32_t)sp->unsigned32BitValue();
+				__atomic_store_n(&gLastSlider, (uint32_t)sv, __ATOMIC_RELAXED);
 				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
 				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 				if (b > 0U) {
@@ -463,9 +549,8 @@ public:
 			IOLog("wuji: backlight: req #%u kind=%u raw=%d -> dbv=%u\n",
 			    (unsigned)seq, (unsigned)kind, (int)raw_val, (unsigned)goal);
 		}
-		__atomic_store_n(&gPendingReq, (1ULL << 63) | (uint64_t)goal, __ATOMIC_RELEASE);
-		if (applyTimer) applyTimer->setTimeoutUS(1);
-		publishParameters(goal);
+		scheduleApply(goal, false, (goal == 0U));
+		publishParameters(goal, kind != 1U);
 		return kIOReturnSuccess;
 	}
 };
@@ -555,21 +640,33 @@ extern "C" size_t
 wuji_backlight_format_diag(char *buf, size_t cap)
 {
 	if (!buf || cap < 32U) return 0U;
+	const uint64_t nowMs = bl_now_ms();
+	const uint64_t lastDir = __atomic_load_n(&gLastDirectNitsMs, __ATOMIC_ACQUIRE);
+	const uint64_t dirAgeMs = (lastDir != 0ULL && nowMs >= lastDir) ? (nowMs - lastDir) : 0ULL;
 	int n = snprintf(buf, cap,
-	    "HW BL_SVC: stage=%d req=%u ok=%u fail=%u dbv=%u saved=%u sleep=%u pwr=%u/%u fw=%u wfix=%u ig0=%u kind=%u raw=%d",
+	    "HW BL_SVC: st=%d dbv=%u sav=%u req=%u ok=%u fl=%u rty=%u skp=%u k=%u raw=%d ld=%llu(age=%llu) db=%u(%u) sl=%u(0x%x) ex=%u slp=%u pwr=%u/%u fw=%u wf=%u ig0=%u",
 	    (int)__atomic_load_n(&gStage, __ATOMIC_ACQUIRE),
+	    (unsigned)__atomic_load_n(&gLastDbv, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gSavedDbv, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gReqCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteOk, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWriteFail, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gLastDbv, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gSavedDbv, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gRetryCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gCoalescedCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastKind, __ATOMIC_RELAXED),
+	    (int)__atomic_load_n(&gLastRawReq, __ATOMIC_RELAXED),
+	    (unsigned long long)lastDir,
+	    (unsigned long long)dirAgeMs,
+	    (unsigned)__atomic_load_n(&gDbCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastDbNits, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gSliderCount, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gLastSlider, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gExtraCalls, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gPanelSleeping, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gPwrOffCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gPwrOnCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gFrameWakeCount, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gWakeFixCount, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gStaleZeroIgnored, __ATOMIC_RELAXED),
-	    (unsigned)__atomic_load_n(&gLastKind, __ATOMIC_RELAXED),
-	    (int)__atomic_load_n(&gLastRawReq, __ATOMIC_RELAXED));
+	    (unsigned)__atomic_load_n(&gStaleZeroIgnored, __ATOMIC_RELAXED));
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }

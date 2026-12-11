@@ -1066,6 +1066,144 @@ def apply_peach_patches(module: Path) -> list[str]:
         label="nw-debug-ifdef",
     )
     applied.append("11-nw-debug-ifdef")
+
+    # 12. Fix Peach regulatory update completion wedge & 11d chan-list stall:
+    #     - wmi.c: capture pdev_idx before ath12k_reg_validate_reg_info() so DROP/FALLBACK
+    #       (rejected or unchanged CC) still wakes ar->regd_update_completed at out:.
+    #     - reg.c: complete_all on timeout (never stay permanently wedged), log status/phy/cc
+    #       on rejected CC, complete on country WMI send error, and only wait on 11d scan
+    #       when state_11d == ATH12K_11D_RUNNING (avoid 20s ab->workqueue block in PREPARING).
+    #     - core.c / mac.c: complete_all(&ar->regd_update_completed) if WMI country cmd send fails.
+    patch_once(
+        ath / "wmi.c",
+        "\tret = ath12k_pull_reg_chan_list_ext_update_ev(ab, skb, reg_info);\n"
+        "\tif (ret) {\n"
+        '\t\tath12k_warn(ab, "failed to extract regulatory info from received event\\n");\n'
+        "\t\tgoto mem_free;\n"
+        "\t}\n\n"
+        "\tret = ath12k_reg_validate_reg_info(ab, reg_info);\n",
+        "\tret = ath12k_pull_reg_chan_list_ext_update_ev(ab, skb, reg_info);\n"
+        "\tif (ret) {\n"
+        '\t\tath12k_warn(ab, "failed to extract regulatory info from received event\\n");\n'
+        "\t\tgoto mem_free;\n"
+        "\t}\n\n"
+        "\t/* wuji-regd-pdev-before-validate: ensure DROP/FALLBACK still completes regd_update_completed */\n"
+        "\tif (reg_info->phy_id < ab->num_radios)\n"
+        "\t\tpdev_idx = reg_info->phy_id;\n"
+        "\telse if (reg_info->status_code != REG_SET_CC_STATUS_PASS &&\n"
+        "\t\t ab->hw_params->single_pdev_only && ab->num_radios > 0)\n"
+        "\t\tpdev_idx = 0;\n\n"
+        "\tret = ath12k_reg_validate_reg_info(ab, reg_info);\n",
+        marker="wuji-regd-pdev-before-validate",
+        label="wmi-regd-pdev-before-validate",
+    )
+    patch_once(
+        ath / "reg.c",
+        "\tif (time_left == 0) {\n"
+        '\t\tath12k_warn(ab, "Timeout while waiting for regulatory update");\n',
+        "\tif (time_left == 0) {\n"
+        '\t\tath12k_warn(ab, "Timeout while waiting for regulatory update");\n'
+        "\t\tcomplete_all(&ar->regd_update_completed); /* wuji-regd-complete-on-timeout */\n",
+        marker="wuji-regd-complete-on-timeout",
+        label="reg-complete-on-timeout",
+    )
+    patch_once(
+        ath / "reg.c",
+        '\t\t\tif (ret)\n'
+        '\t\t\t\tath12k_warn(ar->ab,\n'
+        '\t\t\t\t\t    "failed set current country code: %d\\n", ret);\n'
+        '\t\t} else {\n'
+        '\t\t\targ.flags = ALPHA_IS_SET;\n'
+        '\t\t\tmemcpy(&arg.cc_info.alpha2, request->alpha2, 2);\n'
+        '\t\t\targ.cc_info.alpha2[2] = 0;\n\n'
+        '\t\t\tret = ath12k_wmi_send_init_country_cmd(ar, &arg);\n'
+        '\t\t\tif (ret)\n'
+        '\t\t\t\tath12k_warn(ar->ab,\n'
+        '\t\t\t\t\t    "failed set INIT Country code: %d\\n", ret);\n'
+        '\t\t}\n',
+        '\t\t\tif (ret) {\n'
+        '\t\t\t\tath12k_warn(ar->ab,\n'
+        '\t\t\t\t\t    "failed set current country code: %d\\n", ret);\n'
+        '\t\t\t\tcomplete_all(&ar->regd_update_completed); /* wuji-regd-notifier-err-complete */\n'
+        '\t\t\t}\n'
+        '\t\t} else {\n'
+        '\t\t\targ.flags = ALPHA_IS_SET;\n'
+        '\t\t\tmemcpy(&arg.cc_info.alpha2, request->alpha2, 2);\n'
+        '\t\t\targ.cc_info.alpha2[2] = 0;\n\n'
+        '\t\t\tret = ath12k_wmi_send_init_country_cmd(ar, &arg);\n'
+        '\t\t\tif (ret) {\n'
+        '\t\t\t\tath12k_warn(ar->ab,\n'
+        '\t\t\t\t\t    "failed set INIT Country code: %d\\n", ret);\n'
+        '\t\t\t\tcomplete_all(&ar->regd_update_completed);\n'
+        '\t\t\t}\n'
+        '\t\t}\n',
+        marker="wuji-regd-notifier-err-complete",
+        label="reg-notifier-err-complete",
+    )
+    patch_once(
+        ath / "reg.c",
+        "\t\tif (ar->state_11d != ATH12K_11D_IDLE) {\n"
+        "\t\t\tleft = wait_for_completion_timeout(&ar->completed_11d_scan,\n",
+        "\t\tif (ar->state_11d == ATH12K_11D_RUNNING) { /* wuji-regd-11d-running-only */\n"
+        "\t\t\tleft = wait_for_completion_timeout(&ar->completed_11d_scan,\n",
+        marker="wuji-regd-11d-running-only",
+        label="reg-11d-running-only",
+    )
+    patch_once(
+        ath / "reg.c",
+        '\t\tath12k_warn(ab, "Failed to set the requested Country regulatory setting\\n");\n',
+        '\t\tath12k_warn(ab, "Failed to set the requested Country regulatory setting (status=%d phy=%u cc=%c%c)\\n", /* wuji-regd-status-log */\n'
+        "\t\t\t    reg_info->status_code, reg_info->phy_id,\n"
+        "\t\t\t    reg_info->alpha2[0] ? reg_info->alpha2[0] : '?',\n"
+        "\t\t\t    reg_info->alpha2[1] ? reg_info->alpha2[1] : '?');\n",
+        marker="wuji-regd-status-log",
+        label="reg-status-log",
+    )
+    patch_once(
+        ath / "core.c",
+        "\t\tret = ath12k_wmi_send_set_current_country_cmd(ar, &arg);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tath12k_warn(ar->ab,\n"
+        '\t\t\t\t    "pdev id %d failed set current country code: %d\\n",\n'
+        "\t\t\t\t    i, ret);\n",
+        "\t\tret = ath12k_wmi_send_set_current_country_cmd(ar, &arg);\n"
+        "\t\tif (ret) {\n"
+        "\t\t\tath12k_warn(ar->ab,\n"
+        '\t\t\t\t    "pdev id %d failed set current country code: %d\\n",\n'
+        "\t\t\t\t    i, ret);\n"
+        "\t\t\tcomplete_all(&ar->regd_update_completed); /* wuji-regd-11d-err-complete */\n"
+        "\t\t}\n",
+        marker="wuji-regd-11d-err-complete",
+        label="core-11d-err-complete",
+    )
+    patch_once(
+        ath / "mac.c",
+        "\t\t\treinit_completion(&ar->regd_update_completed);\n"
+        "\t\t\tath12k_wmi_send_set_current_country_cmd(ar, &arg);\n",
+        "\t\t\treinit_completion(&ar->regd_update_completed);\n"
+        "\t\t\tif (ath12k_wmi_send_set_current_country_cmd(ar, &arg))\n"
+        "\t\t\t\tcomplete_all(&ar->regd_update_completed); /* wuji-regd-reconfig-err-complete */\n",
+        marker="wuji-regd-reconfig-err-complete",
+        label="mac-reconfig-err-complete",
+    )
+    patch_once(
+        ath / "mac.c",
+        "\t\t\tret = ath12k_wmi_send_set_current_country_cmd(ar, &current_cc);\n"
+        "\t\t\tif (ret)\n"
+        "\t\t\t\tath12k_warn(ar->ab,\n"
+        '\t\t\t\t\t    "failed set cc code for mac register: %d\\n",\n'
+        "\t\t\t\t\t    ret);\n",
+        "\t\t\tret = ath12k_wmi_send_set_current_country_cmd(ar, &current_cc);\n"
+        "\t\t\tif (ret) {\n"
+        "\t\t\t\tath12k_warn(ar->ab,\n"
+        '\t\t\t\t\t    "failed set cc code for mac register: %d\\n",\n'
+        "\t\t\t\t\t    ret);\n"
+        "\t\t\t\tcomplete_all(&ar->regd_update_completed); /* wuji-regd-hwreg-err-complete */\n"
+        "\t\t\t}\n",
+        marker="wuji-regd-hwreg-err-complete",
+        label="mac-hwreg-err-complete",
+    )
+    applied.append("12-peach-regd-completion-fix")
     return applied
 
 

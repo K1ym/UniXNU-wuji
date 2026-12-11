@@ -116,6 +116,7 @@ struct WujiAudioState {
 	volatile uint32_t          glinkUp;
 	bool                       spfReady;
 	bool                       graphReady;
+	bool                       prmClkHeld;
 	uint32_t                   gprToken;
 	uint32_t                   memHandle;
 	uint32_t                   lastDspStatus;
@@ -129,8 +130,10 @@ struct WujiAudioState {
 	uint32_t rxDropped;
 
 	/* Playback streaming state */
+	volatile uint32_t wakeSeq;     /* Monotonic event counter for zero-lost-wakeup waits */
 	volatile uint32_t wantBits;    /* ShengAudioOutputRunning from HAL */
 	volatile uint32_t serving;
+	volatile uint32_t forceStop;   /* Immediate console 'audio stop' request */
 	bool              running;
 	uint64_t          nextPeriod;
 	uint64_t          donePeriod;
@@ -334,6 +337,33 @@ static const struct wuji_audio_adsp_ops kLiveAdspOps = {
 	live_adsp_send,
 };
 
+/* --- Zero-Lost-Wakeup Worker Event Helpers --- */
+
+static void
+wake_worker(WujiAudioState *st)
+{
+	if (!st) {
+		return;
+	}
+	__atomic_fetch_add(&st->wakeSeq, 1U, __ATOMIC_RELEASE);
+	thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&st->wakeSeq)));
+}
+
+static void
+wait_worker_ms(WujiAudioState *st, uint32_t seenSeq, uint32_t ms)
+{
+	if (!st || ms == 0U) {
+		return;
+	}
+	assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&st->wakeSeq)),
+	                    THREAD_UNINT, ms, kMillisecondScale);
+	if (__atomic_load_n(&st->wakeSeq, __ATOMIC_ACQUIRE) != seenSeq) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 /* --- ADSP GLINK RX / State Callbacks (never sleep here!) --- */
 
 static void
@@ -344,7 +374,7 @@ adsp_on_state_cb(void *cb_ctx, bool up)
 		return;
 	}
 	__atomic_store_n(&st->glinkUp, up ? 1U : 0U, __ATOMIC_RELEASE);
-	IOLockWakeup(st->lock, &st->rxCount, false);
+	wake_worker(st);
 }
 
 static void
@@ -364,7 +394,7 @@ adsp_on_rx_cb(void *cb_ctx, const uint8_t *data, uint32_t length)
 		st->rxDropped++;
 	}
 	IOSimpleLockUnlock(st->rxLock);
-	IOLockWakeup(st->lock, &st->rxCount, false);
+	wake_worker(st);
 }
 
 static bool
@@ -372,6 +402,7 @@ pop_rx_answer(WujiAudioState *st, struct wuji_ar_answer *ans_out, uint32_t wait_
 {
 	const uint64_t end = now_ms() + wait_ms;
 	for (;;) {
+		const uint32_t seq = __atomic_load_n(&st->wakeSeq, __ATOMIC_ACQUIRE);
 		uint8_t  buf[kRxSlotBytes];
 		uint32_t len = 0U;
 
@@ -398,13 +429,9 @@ pop_rx_answer(WujiAudioState *st, struct wuji_ar_answer *ans_out, uint32_t wait_
 		if (now >= end) {
 			return false;
 		}
-		uint64_t deadline = 0ULL;
-		clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
-		IOLockLock(st->lock);
-		if (st->rxCount == 0U) {
-			IOLockSleepDeadline(st->lock, &st->rxCount, deadline, THREAD_UNINT);
-		}
-		IOLockUnlock(st->lock);
+		uint32_t rem = (uint32_t)(end - now);
+		if (rem > 50U) rem = 50U;
+		wait_worker_ms(st, seq, rem);
 	}
 }
 
@@ -431,8 +458,12 @@ send_apm_cmd(WujiAudioState *st, const uint8_t *pkt, uint32_t len, uint32_t opco
 	}
 	struct wuji_ar_answer a;
 	const uint64_t end = now_ms() + 2000ULL;
-	while (now_ms() < end) {
-		if (!pop_rx_answer(st, &a, 2000U)) {
+	for (;;) {
+		const uint64_t now = now_ms();
+		if (now >= end) {
+			break;
+		}
+		if (!pop_rx_answer(st, &a, (uint32_t)(end - now))) {
 			break;
 		}
 		if (a.opcode == WUJI_AR_OP_MEM_MAP_DONE && opcode == WUJI_AR_OP_MEM_MAP) {
@@ -701,14 +732,17 @@ bringup_audioreach_graph(WujiAudioState *st)
 	}
 	st->spfReady = true;
 
-	/* 2. Map 0xD0000000 64 KiB DMA ring into ADSP via AR_OP_MEM_MAP */
+	/* 2. Map 0xD0000000 64 KiB DMA ring into ADSP via AR_OP_MEM_MAP (idempotent on retry) */
 	st->stage = kStageGraphOpen;
-	uint32_t n = wuji_ar_mem_map(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
-	                             st->dmaRing.dsp_addr, st->dmaRing.region_bytes);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_MEM_MAP)) {
-		wuji_boot_log("wuji-audio: AR_OP_MEM_MAP failed status=0x%x\r\n",
-		              (unsigned)st->lastDspStatus);
-		return false;
+	uint32_t n = 0U;
+	if (st->memHandle == 0U) {
+		n = wuji_ar_mem_map(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+		                    st->dmaRing.dsp_addr, st->dmaRing.region_bytes);
+		if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_MEM_MAP)) {
+			wuji_boot_log("wuji-audio: AR_OP_MEM_MAP failed status=0x%x\r\n",
+			              (unsigned)st->lastDspStatus);
+			return false;
+		}
 	}
 
 	/* 3. Open & configure Speaker Device (MI2S-LPAIF-RX-PRIMARY SD1, 48 kHz 32-bit 2ch)
@@ -717,20 +751,35 @@ bringup_audioreach_graph(WujiAudioState *st)
 	const struct wuji_ar_format hwEpFmt   = { WUJI_AUDIO_RATE, 32U, WUJI_AUDIO_CHANNELS };
 
 	n = wuji_ar_open_speaker_device(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) return false;
+	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
+		wuji_boot_log("wuji-audio: open_speaker_device failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
 
 	n = wuji_ar_config_speaker_device(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, &hwEpFmt);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) return false;
+	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
+		wuji_boot_log("wuji-audio: config_speaker_device failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
 
 	n = wuji_ar_open_playback_stream(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) return false;
+	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
+		wuji_boot_log("wuji-audio: open_playback_stream failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
 
 	n = wuji_ar_config_playback_stream(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
 	                                   &streamFmt, &hwEpFmt);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) return false;
+	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
+		wuji_boot_log("wuji-audio: config_playback_stream failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
 
 	n = wuji_ar_config_playback_shmem(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, &streamFmt);
-	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) return false;
+	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
+		wuji_boot_log("wuji-audio: config_playback_shmem failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
 
 	st->graphReady = true;
 	wuji_boot_log("wuji-audio: AudioReach graph ready handle=0x%x (PRI MI2S SD1 48k/%ub->32b)\r\n",
@@ -767,7 +816,8 @@ submit_period(WujiAudioState *st, uint64_t period_idx, bool force_silence)
 		if (had_hole && start_frame + WUJI_AUDIO_PERIOD_FRAMES <= st->ctl->out_written) {
 			st->ctl->out_holes = st->ctl->out_holes + 1U;
 		}
-		if (start_frame >= st->ctl->out_written) {
+		if ((__atomic_load_n(&st->wantBits, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) != 0U &&
+		    start_frame >= st->ctl->out_written) {
 			st->ctl->out_late = st->ctl->out_late + 1U;
 		}
 		if (peak > (uint16_t)(wuji_audio_service_stats[7] & 0xFFFF)) {
@@ -867,11 +917,41 @@ start_output_path(WujiAudioState *st, bool for_tone)
 	}
 
 	int amp_rc = wuji_aw88480_drv_start_amps();
+	if (amp_rc == WUJI_AWPA_ERR_TIMEDOUT && !st->prmClkHeld) {
+		/* SM8850 qcom,mi2s-tdm-is-hw-vote-needed: explicitly request PRI_MI2S_IBIT 3.072 MHz via PRM */
+		uint8_t pkt[WUJI_GPR_MAX_PACKET];
+		static const uint32_t kAttrs[2] = { 1U /* COUPLE_NO */, WUJI_AR_CLK_ATTR_NO_COUPLE };
+		bool prmOk = false;
+		for (unsigned ai = 0U; ai < 2U && !prmOk; ++ai) {
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT,
+			                                WUJI_AR_PRI_MI2S_IBIT_HZ, kAttrs[ai]);
+			if (pn > 0U && send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_REQUEST)) {
+				prmOk = true;
+				st->prmClkHeld = true;
+			}
+		}
+		wuji_boot_log("wuji-audio: PRM PRI_MI2S_IBIT 3.072MHz vote ok=%u status=0x%x\r\n",
+		              prmOk ? 1U : 0U, (unsigned)st->lastDspStatus);
+		if (prmOk) {
+			IOSleep(5U);
+			amp_rc = wuji_aw88480_drv_start_amps();
+		}
+	}
 	if (amp_rc != 0) {
 		wuji_boot_log("wuji-audio: AW88480 start_amps failed rc=%d\r\n", amp_rc);
+		(void)wuji_aw88480_drv_stop_amps();
 		(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
+		if (st->prmClkHeld) {
+			uint8_t pkt[WUJI_GPR_MAX_PACKET];
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
+			if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
+			st->prmClkHeld = false;
+		}
 		st->running     = false;
 		st->toneRunning = false;
+		st->inFlight    = 0U;
 		return false;
 	}
 
@@ -892,10 +972,17 @@ stop_output_path(WujiAudioState *st)
 
 	/* Mandatory Wuji Safe Stop Order (plan_fix19_audio.md §3.3):
 	 * 1. Click-free mute + power-down AW88480 amps FIRST
-	 * 2. AR_OP_GRAPH_STOP
+	 * 2. AR_OP_GRAPH_STOP (+ PRM clock release if held)
 	 * 3. Drain any residual in-flight AR_OP_WRITE_DONE */
 	(void)wuji_aw88480_drv_stop_amps();
 	(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
+	if (st->prmClkHeld) {
+		uint8_t pkt[WUJI_GPR_MAX_PACKET];
+		uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+		                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
+		if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
+		st->prmClkHeld = false;
+	}
 
 	struct wuji_ar_answer a;
 	uint64_t drainEnd = now_ms() + 100ULL;
@@ -1003,12 +1090,9 @@ audio_worker_thread(void *arg, wait_result_t)
 					IOSleep(50U);
 				}
 			} else {
-				/* Wait gently for fix19-adsp-imu to register transport */
-				uint64_t dl = 0ULL;
-				clock_interval_to_deadline(250U, kMillisecondScale, &dl);
-				IOLockLock(st->lock);
-				IOLockSleepDeadline(st->lock, &st->rxCount, dl, THREAD_UNINT);
-				IOLockUnlock(st->lock);
+				/* Wait gently for ADSP GLINK transport to become ready */
+				const uint32_t seq = __atomic_load_n(&st->wakeSeq, __ATOMIC_ACQUIRE);
+				wait_worker_ms(st, seq, 250U);
 			}
 			continue;
 		}
@@ -1048,6 +1132,15 @@ audio_worker_thread(void *arg, wait_result_t)
 			if ((__atomic_load_n(&st->wantBits, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) == 0U) {
 				stop_output_path(st);
 			}
+		}
+
+		/* Handle immediate console 'audio stop' cleanly on worker thread */
+		if (__atomic_exchange_n(&st->forceStop, 0U, __ATOMIC_ACQ_REL) != 0U) {
+			IOLockLock(st->lock);
+			st->toneReqActive = false;
+			IOLockUnlock(st->lock);
+			st->stopAskedMs = 0ULL;
+			stop_output_path(st);
 		}
 
 		/* Handle CoreAudio HAL StartOutput / StopOutput + 5 s idle power-down */
@@ -1153,8 +1246,8 @@ wuji_audio_register_adsp_transport(const struct wuji_audio_adsp_ops *ops, void *
 	bind_unlock();
 
 	WujiAudioState *st = __atomic_load_n(&gAud, __ATOMIC_ACQUIRE);
-	if (st && st->lock) {
-		IOLockWakeup(st->lock, &st->rxCount, false);
+	if (st) {
+		wake_worker(st);
 	}
 }
 
@@ -1200,11 +1293,11 @@ wuji_audio_service_request(uint32_t selector)
 	switch (selector) {
 	case ShengAudioStartOutput:
 		__atomic_or_fetch(&st->wantBits, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-		IOLockWakeup(st->lock, &st->rxCount, false);
+		wake_worker(st);
 		return 0;
 	case ShengAudioStopOutput:
 		__atomic_and_fetch(&st->wantBits, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-		IOLockWakeup(st->lock, &st->rxCount, false);
+		wake_worker(st);
 		return 0;
 	case ShengAudioStartInput:
 	case ShengAudioStopInput:
@@ -1391,10 +1484,12 @@ wuji_audio_cmd_fmt(const char *arg, char *out, size_t cap)
 	if (str_ieq(s, "stop")) {
 		WujiAudioState *st = __atomic_load_n(&gAud, __ATOMIC_ACQUIRE);
 		if (st && st->lock) {
+			__atomic_and_fetch(&st->wantBits, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
 			IOLockLock(st->lock);
 			st->toneReqActive = false;
 			IOLockUnlock(st->lock);
-			IOLockWakeup(st->lock, &st->rxCount, false);
+			__atomic_store_n(&st->forceStop, 1U, __ATOMIC_RELEASE);
+			wake_worker(st);
 		}
 		int rc = wuji_aw88480_drv_stop_amps();
 		(void)snprintf(out, cap, "[wuji-audio] stopped rc=%d", rc);
@@ -1415,7 +1510,7 @@ wuji_audio_cmd_fmt(const char *arg, char *out, size_t cap)
 			IOLockLock(st->lock);
 			st->toneReqActive = false;
 			IOLockUnlock(st->lock);
-			IOLockWakeup(st->lock, &st->rxCount, false);
+			wake_worker(st);
 			(void)snprintf(out, cap, "[wuji-audio] test tone off");
 			return 0;
 		}
@@ -1432,7 +1527,7 @@ wuji_audio_cmd_fmt(const char *arg, char *out, size_t cap)
 		st->toneChMask    = mask;
 		st->toneReqActive = true;
 		IOLockUnlock(st->lock);
-		IOLockWakeup(st->lock, &st->rxCount, false);
+		wake_worker(st);
 		(void)snprintf(out, cap, "[wuji-audio] 750Hz test tone queued ch=0x%x dur=%ums",
 		               (unsigned)mask, (unsigned)kToneDurationMs);
 		return 0;

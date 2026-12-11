@@ -652,6 +652,46 @@ static void test_console_bt_cmd(void) {
 	printf("[PASS] test_console_bt_cmd\n");
 }
 
+/* ---- 7. Post-LUN4 Wi-Fi Stage 2 Coexistence Wait Policy Tests ---- */
+
+static void test_wifi_coex_wait_fsm(void) {
+	uint32_t slp = 999U;
+	/* Wi-Fi disabled or Stage 1 only -> immediate proceed */
+	assert(wuji_bt_wifi_coex_step(0U, 0U, false, 0U, 20000U, 250U, &slp) == WUJI_BT_COEX_PROCEED && slp == 0U);
+	assert(wuji_bt_wifi_coex_step(1U, 0U, false, 0U, 20000U, 250U, &slp) == WUJI_BT_COEX_PROCEED && slp == 0U);
+
+	/* Wi-Fi Stage 2/3 still booting -> wait in 250 ms steps */
+	assert(wuji_bt_wifi_coex_step(3U, 0U, false, 0U, 20000U, 250U, &slp) == WUJI_BT_COEX_WAIT && slp == 250U);
+	assert(wuji_bt_wifi_coex_step(2U, 3U, false, 1000U, 20000U, 250U, &slp) == WUJI_BT_COEX_WAIT && slp == 250U);
+
+	/* Final step clamped to remaining budget */
+	assert(wuji_bt_wifi_coex_step(3U, 2U, false, 19900U, 20000U, 250U, &slp) == WUJI_BT_COEX_WAIT && slp == 100U);
+
+	/* Wi-Fi reaches nw_stage >= 4 or terminal status -> proceed immediately */
+	assert(wuji_bt_wifi_coex_step(3U, 4U, false, 2000U, 20000U, 250U, &slp) == WUJI_BT_COEX_PROCEED && slp == 0U);
+	assert(wuji_bt_wifi_coex_step(3U, 0U, true,  500U,  20000U, 250U, &slp) == WUJI_BT_COEX_PROCEED && slp == 0U);
+
+	/* Budget exhausted -> timeout (never deadlock BT) */
+	assert(wuji_bt_wifi_coex_step(3U, 1U, false, 20000U, 20000U, 250U, &slp) == WUJI_BT_COEX_TIMEOUT && slp == 0U);
+	assert(wuji_bt_wifi_coex_step(3U, 1U, false, 25000U, 20000U, 250U, NULL) == WUJI_BT_COEX_TIMEOUT);
+
+	/* Status string parser */
+	assert(!wuji_bt_wifi_status_is_terminal(NULL));
+	assert(!wuji_bt_wifi_status_is_terminal(""));
+	assert(!wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=idle err=0 nw_stage=0(err=0)\r\n"));
+	assert(!wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-wait-lun4 err=0 nw_stage=0(err=0)\r\n"));
+	assert(!wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-ath12k err=-24 nw_stage=0(err=0)\r\n"));
+	assert(!wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-booting err=0 nw_stage=2(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=S2b-NET err=0 nw_stage=4(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=2 st=S2a-READY err=0 nw_stage=4(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=stopped err=0 nw_stage=0(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-fw-fail err=-5 nw_stage=0(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-start-fail err=-5 nw_stage=0(err=0)\r\n"));
+	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-imsi-arm err=-5 nw_stage=0(err=0)\r\n"));
+
+	printf("[PASS] test_wifi_coex_wait_fsm\n");
+}
+
 int main(void) {
 	test_gcc_52018_arbiter();
 	test_wcn_power_refcount();
@@ -661,6 +701,7 @@ int main(void) {
 	test_qup3_se5_clocks();
 	test_tlmm_mac_edl_and_scan();
 	test_console_bt_cmd();
+	test_wifi_coex_wait_fsm();
 	printf("test_wuji_bt: ALL PASSED\n");
 	return 0;
 }

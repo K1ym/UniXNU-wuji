@@ -498,8 +498,15 @@ main(void)
 		struct wuji_spi_clk_cand plan[WUJI_SPI_CAND_MAX];
 		size_t np = wuji_gcc_rcg2_build_spi_plan(dfs_tbl, 20000000U, plan, WUJI_SPI_CAND_MAX);
 		assert(np >= 3U);
-		/* Best candidate MUST select DFS slot 3 (60 MHz / 3 = 20 MHz, div >= 2) */
+		/* Best candidate MUST select DFS slot 3 (60 MHz / 3 = 20 MHz, div >= 2) when capped at 20 MHz */
 		assert(plan[0].clk_sel == 3U && plan[0].div == 3U && plan[0].actual_hz == 20000000U);
+		/* Stock TB324ZC DT max 30 MHz: picks 60M/2=30M when present, or 100M/4=25M on 100M-only slot */
+		size_t np30 = wuji_gcc_rcg2_build_spi_plan(dfs_tbl, 30000000U, plan, WUJI_SPI_CAND_MAX);
+		assert(np30 >= 3U && plan[0].clk_sel == 3U && plan[0].div == 2U && plan[0].actual_hz == 30000000U);
+		uint32_t dfs_100[WUJI_GCC_DFS_SLOTS] = { 19200000U, 100000000U, 0, 0, 0, 0, 0, 0 };
+		size_t np25 = wuji_gcc_rcg2_build_spi_plan(dfs_100, 30000000U, plan, WUJI_SPI_CAND_MAX);
+		assert(np25 >= 2U && plan[0].clk_sel == 1U && plan[0].div == 4U && plan[0].actual_hz == 25000000U);
+		assert(plan[1].clk_sel == 1U && plan[1].div == 5U && plan[1].actual_hz == 20000000U);
 
 		/* Fallback when only slot 0 = 19.2 MHz is populated: offers 9.6 MHz (div=2) AND 19.2 MHz (div=1) */
 		uint32_t dfs_19[WUJI_GCC_DFS_SLOTS] = { 19200000U, 0, 0, 0, 0, 0, 0, 0 };
@@ -550,12 +557,14 @@ main(void)
 		assert(rd_le16(rpt_up + 62U) == 1083U);
 		prev = cur;
 
-		/* 14c. Fast 6-frame swipe moving 3 rows/frame (continuous ContactID + monotonic Y + torn frame safe) */
+		/* 14c. Fast 6-frame 120 Hz fling: 2-row launch (14k px/s) -> sustained 3 rows/frame (21k px/s)
+		 * (verifies velocity-expanded directional tracking + continuous ContactID + torn frame safety) */
+		static const uint8_t kSwipeRows[6] = { 10U, 12U, 15U, 18U, 21U, 24U };
 		uint8_t swipe_id = 0xFFU;
 		uint16_t prev_y = 0;
 		for (uint8_t step = 0; step < 6U; step++) {
 			for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
-			uint8_t r = (uint8_t)(10U + step * 3U);
+			uint8_t r = kSwipeRows[step];
 			g[r * 28U + 14U] = 9970 - 280;
 			g[r * 28U + 13U] = 9970 - 110;
 			g[r * 28U + 15U] = 9970 - 110;
@@ -781,6 +790,165 @@ main(void)
 		g6[41U * 28U + 15U] = 9900 - 120;
 		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 1 && f6.count == 1U);
 		assert(f6.pts[0].y >= 2420U && f6.pts[0].y < 2528U);
+	}
+	/* 18. fix21: Keyboard anti-mistouch, velocity-aware slot matching, flat-thumb NMS & pedestal centroid */
+	{
+		static struct wuji_thp_tracker tk;
+		static int16_t gk[44U * 28U];
+		struct wuji_touch_frame fk, fk_prev;
+		memset(&fk_prev, 0, sizeof(fk_prev));
+		wuji_thp_tracker_init(&tk, 44U, 28U);
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0);
+		assert(tk.base_ready == 1U);
+
+		/* 18a. Rapid two-finger alternating keyboard taps ~180 px apart (col 8 -> col 11, 3.0 cells)
+		 * on consecutive frames with ZERO gap frame: MUST emit Lift-Up on key 1 slot + distinct new
+		 * slot Touch-Down on key 2 (NO same-slot swipe teleport!). */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 8U] = 10000 - 320;
+		gk[32U * 28U + 7U] = 10000 - 140;
+		gk[32U * 28U + 9U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		assert(tk.last_press_peak == WUJI_THP_PRESS_PEAK && tk.last_release_peak == WUJI_THP_RELEASE_PEAK);
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		uint8_t key1_id = fk.pts[0].id;
+		uint16_t key1_x = fk.pts[0].x, key1_y = fk.pts[0].y;
+		fk_prev = fk;
+
+		/* Next frame: Finger 1 lifts off Key A (col 8) and Finger 2 lands on Key B (col 11, ~178 px away) */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 11U] = 10000 - 320;
+		gk[32U * 28U + 10U] = 10000 - 140;
+		gk[32U * 28U + 12U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		uint8_t key2_id = fk.pts[0].id;
+		uint16_t key2_x = fk.pts[0].x, key2_y = fk.pts[0].y;
+		assert(key2_id != key1_id);
+		assert(key2_x >= key1_x + 165U && key2_x <= key1_x + 195U);
+
+		/* Verify HID report encodes BOTH clean Lift-Up (0x0C) on key1_id at (key1_x,key1_y)
+		 * AND clean Touch-Down (0x07) on key2_id at (key2_x,key2_y)! */
+		uint8_t rpt_alt[WUJI_HID_TOUCH_RPT_LEN];
+		wuji_hid_encode_touch_report_ex(&fk, &fk_prev, 2000U, rpt_alt);
+		const uint8_t *s1 = rpt_alt + 1U + (size_t)key1_id * 6U;
+		const uint8_t *s2 = rpt_alt + 1U + (size_t)key2_id * 6U;
+		assert(s1[0] == 0x0CU && rd_le16(s1 + 2U) == key1_x && rd_le16(s1 + 4U) == key1_y);
+		assert(s2[0] == 0x07U && rd_le16(s2 + 2U) == key2_x && rd_le16(s2 + 4U) == key2_y);
+		assert(rpt_alt[61] == 1U);
+
+		/* 18a-2. Dying-slot rising-peak anti-theft: Finger on col 11 drops sharply (320->165, drop_flag=1),
+		 * next frame disappears while fresh peak (310 > 165+100) lands 2.0 cells away (col 13, ~118 px):
+		 * MUST emit Lift-Up on key2_id + new distinct slot! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 11U] = 10000 - 165;
+		gk[32U * 28U + 10U] = 10000 - 70;
+		gk[32U * 28U + 12U] = 10000 - 70;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.pts[0].id == key2_id);
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 13U] = 10000 - 310;
+		gk[32U * 28U + 12U] = 10000 - 140;
+		gk[32U * 28U + 14U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		assert(fk.pts[0].id != key2_id);
+
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0);
+
+		/* 18b. Single broad flat-topped thumb with +10 noise ripple -> MUST merge into 1 rock-steady contact! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[30U * 28U + 9U]  = 10000 - 150;
+		gk[30U * 28U + 10U] = 10000 - 315;
+		gk[30U * 28U + 11U] = 10000 - 295; /* shallow dip on same flat thumb (96% of weaker peak) */
+		gk[30U * 28U + 12U] = 10000 - 305;
+		gk[30U * 28U + 13U] = 10000 - 150;
+		gk[29U * 28U + 10U] = 10000 - 180; gk[29U * 28U + 11U] = 10000 - 190; gk[29U * 28U + 12U] = 10000 - 180;
+		gk[31U * 28U + 10U] = 10000 - 180; gk[31U * 28U + 11U] = 10000 - 190; gk[31U * 28U + 12U] = 10000 - 180;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		uint8_t thumb_id = fk.pts[0].id;
+		uint16_t thumb_x1 = fk.pts[0].x;
+		/* Center around col 11/27 * 1600 = 652 px */
+		assert(thumb_x1 >= 640U && thumb_x1 <= 664U);
+		/* Flip +10 noise ripple to opposite side of flat pad -> MUST stay 1 contact with <=4 px stability! */
+		gk[30U * 28U + 10U] = 10000 - 305;
+		gk[30U * 28U + 12U] = 10000 - 315;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		assert(fk.pts[0].id == thumb_id);
+		int32_t thumb_dx = (int32_t)fk.pts[0].x - (int32_t)thumb_x1;
+		if (thumb_dx < 0) thumb_dx = -thumb_dx;
+		assert(thumb_dx <= 4);
+
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0);
+
+		/* 18c. Two genuinely distinct fingers 3 cells apart with valley between them -> MUST stay 2 contacts! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[30U * 28U + 9U]  = 10000 - 320;
+		gk[30U * 28U + 8U]  = 10000 - 130;
+		gk[30U * 28U + 10U] = 10000 - 120;
+		gk[30U * 28U + 11U] = 10000 - 120;
+		gk[30U * 28U + 12U] = 10000 - 310;
+		gk[30U * 28U + 13U] = 10000 - 130;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 2 && fk.count == 2U);
+		assert(fk.pts[0].id != fk.pts[1].id);
+		/* Even two narrow fingertips 2 cells apart with a deep valley (70 < 65% of 310) stay 2 separate contacts! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0);
+		gk[30U * 28U + 9U]  = 10000 - 320;
+		gk[30U * 28U + 8U]  = 10000 - 130;
+		gk[30U * 28U + 10U] = 10000 - 70; /* deep valley between 2 distinct fingertips */
+		gk[30U * 28U + 11U] = 10000 - 310;
+		gk[30U * 28U + 12U] = 10000 - 130;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 2 && fk.count == 2U);
+
+		/* 18d. Two-thumb closest-pair anti-steal: Left thumb (col 10) & Right thumb (col 12, 2.0 cells apart)
+		 * both active; Left thumb lifts -> Right thumb MUST keep its own ID (slot 0 must NOT steal slot 1)! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0);
+		gk[32U * 28U + 10U] = 10000 - 320; gk[32U * 28U + 9U]  = 10000 - 140;
+		gk[32U * 28U + 11U] = 10000 - 60;
+		gk[32U * 28U + 12U] = 10000 - 310; gk[32U * 28U + 13U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 2 && fk.count == 2U);
+		uint8_t right_id = (fk.pts[0].x > fk.pts[1].x) ? fk.pts[0].id : fk.pts[1].id;
+		/* Left thumb lifts cleanly while Right thumb remains */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 12U] = 10000 - 310; gk[32U * 28U + 11U] = 10000 - 140; gk[32U * 28U + 13U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		assert(fk.pts[0].id == right_id);
+
+		/* 18e. Hover release (peak=95 < release_peak=105) & sustained liftoff release */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[32U * 28U + 12U] = 10000 - 95; gk[32U * 28U + 11U] = 10000 - 45; gk[32U * 28U + 13U] = 10000 - 45;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0 && fk.count == 0U);
+		/* Press 340 -> drop 145 (frame 1: freezes coord, drop_flag=1) -> drop 125 (frame 2: releases cleanly!) */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[22U * 28U + 14U] = 10000 - 340; gk[22U * 28U + 13U] = 10000 - 140; gk[22U * 28U + 15U] = 10000 - 140;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1);
+		uint16_t hold_x = fk.pts[0].x;
+		gk[22U * 28U + 14U] = 10000 - 145; gk[22U * 28U + 13U] = 10000 - 40; gk[22U * 28U + 15U] = 10000 - 80;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1);
+		assert(fk.pts[0].x == hold_x); /* frozen during liftoff drop! */
+		gk[22U * 28U + 14U] = 10000 - 125; gk[22U * 28U + 13U] = 10000 - 30; gk[22U * 28U + 15U] = 10000 - 60;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0 && fk.count == 0U);
+
+		/* 18f. Pedestal-subtracted sub-cell centroid accuracy with asymmetric hover fringe:
+		 * True symmetric fingertip at (22, 14) = 360 (neighbors 120) + asymmetric hover fringe
+		 * (65 counts on right diagonals, below ped = 360/5 = 72) -> MUST stay centered within <=2 px of 830! */
+		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
+		gk[22U * 28U + 14U] = 10000 - 360;
+		gk[22U * 28U + 13U] = 10000 - 120;
+		gk[22U * 28U + 15U] = 10000 - 120;
+		gk[21U * 28U + 14U] = 10000 - 120;
+		gk[23U * 28U + 14U] = 10000 - 120;
+		/* Asymmetric right-side hover fringe (65 counts > old centroid_min 21, but < ped 72!) */
+		gk[21U * 28U + 15U] = 10000 - 65;
+		gk[23U * 28U + 15U] = 10000 - 65;
+		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
+		/* True exact center: col 14/27 * 1600 = 830 px, row 22/43 * 2560 = 1310 px */
+		assert(fk.pts[0].x >= 828U && fk.pts[0].x <= 832U);
+		assert(fk.pts[0].y >= 1308U && fk.pts[0].y <= 1312U);
 	}
 	printf("goodix gt9976n + buttons + apple hid tests: 100/100 PASS\n");
 	return 0;

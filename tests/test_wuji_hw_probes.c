@@ -128,6 +128,11 @@ int main(void) {
 	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1219ULL, 220ULL));
 	assert(wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1220ULL, 220ULL));
 	assert(wuji_bl_should_wake_on_frame(0U, 0U, 1000ULL, 1343ULL, 220ULL));
+	/* fix21: 650ms debounce suppresses trailing lock fade-out swaps (+226/+229ms) while waking at >=650ms */
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1226ULL, 650ULL));
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1229ULL, 650ULL));
+	assert(!wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1649ULL, 650ULL));
+	assert(wuji_bl_should_wake_on_frame(0U, 1U, 1000ULL, 1650ULL, 650ULL));
 	printf("test_wuji_hw_probes: ALL PASS (bl_mid=%u, vph=%u mV, gen4=%u/%u mV)\n", mid, mv, vph42, vph38);
 	return 0;
 }

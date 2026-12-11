@@ -473,7 +473,7 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	uint32_t p1_top = (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 	                  ? gCf.domains[1].opp_perf[gCf.domains[1].opp_count - 1U] : 0U;
 	int r = snprintf(buf, cap,
-	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) tcpu=%d/%ddC tgpu=%ddC ghz=%u set=%u/%u boost=%u\r\n"
+	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) tcpu=%d/%ddC tgpu=%ddC tier=%u ghz=%u set=%u/%u boost=%u\r\n"
 	    "  CPUF-HW meas=%u(c%u)->%u(c%u)MHz d0[at=%x li=%u/%u p=%u..%u fc=%llx/db=%llx(a=%x,m=%llx) lim=%u..%u(%d) get=%u fcw=%u] d1[p=%u..%u fc=%llx/db=%llx(a=%x) lim=%u..%u(%d) get=%u fcw=%u]\r\n",
 	    gCf.protoVer, gCf.gov.mode, live_mhz, live_core,
 	    gCf.domains[0].cur_mhz, d0_max, gCf.domains[0].boot_mhz, gCf.domains[0].cur_idx, gCf.domains[0].opp_count,
@@ -481,7 +481,7 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	    (gCf.numDomains > 1U) ? gCf.domains[1].boot_mhz : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].cur_idx : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].opp_count : 0U,
-	    (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (int)gCf.lastGpuTempDc, (unsigned)gCf.gov.gpu_rate_hz,
+	    (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (int)gCf.lastGpuTempDc, (unsigned)gCf.gov.therm_tier, (unsigned)gCf.gov.gpu_rate_hz,
 	    gCf.gov.set_ok, gCf.gov.set_err, gCf.gov.boost_count,
 	    gCf.initMeasMhz, gCf.initMeasCore, gCf.boostMeasMhz, gCf.boostMeasCore,
 	    gCf.domains[0].domain_attrs, gCf.domains[0].level_indexing, gCf.domains[0].use_lidx,

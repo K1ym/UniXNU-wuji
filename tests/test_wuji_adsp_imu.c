@@ -13,6 +13,7 @@
 
 #include "wuji_accel_service.h"
 #include "wuji_adsp_iface.h"
+#include "adreno840/platform/sm8750/Sm8750Scm.h"
 #include "wuji_adsp_pas_proto.h"
 #include "wuji_fastrpc.h"
 #include "wuji_qcom_glink.h"
@@ -975,6 +976,158 @@ test_console_commands(void)
 	printf("[PASS] USB CDC console commands (adsp, imu, sns axis, rot live/auto)\n");
 }
 
+/* ========================================================================= */
+/* 8. SM8850 Sm8750Scm ADSP PAS (INTERRUPTED x0=1, WAITQ, EBUSY, XPU align)  */
+/* ========================================================================= */
+struct mock_scm_env {
+	uint64_t now_us;
+	uint32_t locks;
+	uint32_t unlocks;
+	uint32_t sleeps;
+	uint32_t step;
+	uint32_t wq_pending;
+	uint32_t wq_ctx;
+	uint32_t call_ctx;
+	int      fail_x1_auth;
+	int      gpu_irq_drives_wake;
+	Sm8750Scm *gpu_scm;
+};
+
+static uint64_t mock_scm_now(void *c) { return ((struct mock_scm_env *)c)->now_us; }
+static void mock_scm_sleep(void *c, uint32_t us) {
+	struct mock_scm_env *e = (struct mock_scm_env *)c;
+	e->now_us += us;
+	e->sleeps++;
+	if (e->gpu_irq_drives_wake && e->gpu_scm && !e->wq_pending) {
+		/* TZ signals wake asynchronously while ADSP sleeps; GPU INTID 994 ISR consumes it into all_wakes[] */
+		e->wq_pending = 1U;
+		Sm8750ScmWaitqIrq(e->gpu_scm);
+	}
+}
+static void mock_scm_lock(void *c)   { ((struct mock_scm_env *)c)->locks++; }
+static void mock_scm_unlock(void *c) { ((struct mock_scm_env *)c)->unlocks++; }
+
+static int
+mock_scm_smc(void *c, uint64_t regs[8])
+{
+	struct mock_scm_env *e = (struct mock_scm_env *)c;
+	const uint64_t fid = regs[0];
+
+	if (fid == SM8750_SCM_WAITQ_GET_WQ_CTX) {
+		if (e->wq_pending) {
+			e->wq_pending = 0U;
+			regs[0] = 0ULL;
+			regs[1] = e->wq_ctx;
+			regs[2] = Sm8750ScmWakeOne;
+			regs[3] = 0ULL; /* more_pending = 0 */
+		} else {
+			regs[0] = (uint64_t)(int64_t)Sm8750ScmX0Error;
+		}
+		return 0;
+	}
+
+	if (fid == SM8750_SCM_PAS_INIT_IMAGE) {
+		/* First call returns EBUSY (-12), second returns INTERRUPTED (1) with session x6=0x55AA */
+		if (e->step == 0U) {
+			e->step = 1U;
+			regs[0] = (uint64_t)(int64_t)Sm8750ScmX0Busy;
+			return 0;
+		}
+		if (e->step == 1U) {
+			e->step = 2U;
+			regs[0] = (uint64_t)(int64_t)Sm8750ScmX0Interrupted;
+			regs[6] = 0x55AAULL;
+			return 0;
+		}
+		regs[0] = 0ULL;
+		regs[1] = 0ULL;
+		return 0;
+	}
+
+	if (fid == (uint64_t)Sm8750ScmX0Interrupted) {
+		/* CRITICAL invariant: INTERRUPTED continuation MUST pass x0=1 and returned x6 session! */
+		assert(regs[6] == 0x55AAULL);
+		e->step = 3U;
+		regs[0] = 0ULL;
+		regs[1] = 0ULL;
+		return 0;
+	}
+
+	if (fid == SM8750_SCM_PAS_MEM_SETUP) {
+		assert(regs[2] == WUJI_PAS_ID_ADSP_DTB || regs[2] == WUJI_PAS_ID_ADSP);
+		assert((regs[3] & 0xFFFULL) == 0ULL);
+		regs[0] = 0ULL;
+		regs[1] = 0ULL;
+		return 0;
+	}
+
+	if (fid == SM8750_SCM_PAS_AUTH_AND_RESET) {
+		/* Park on SM8850 TrustZone WAITQ_SLEEP (x0=2, x1=wq_ctx, x2=call_ctx) */
+		e->wq_pending = e->gpu_irq_drives_wake ? 0U : 1U;
+		e->wq_ctx     = 1U;
+		e->call_ctx   = 0x42U;
+		regs[0] = (uint64_t)(int64_t)Sm8750ScmX0WaitqSleep;
+		regs[1] = e->wq_ctx;
+		regs[2] = e->call_ctx;
+		return 0;
+	}
+
+	if (fid == SM8750_SCM_WAITQ_RESUME) {
+		assert(regs[2] == e->call_ctx);
+		regs[0] = 0ULL;
+		regs[1] = e->fail_x1_auth ? 0xDEAD0001ULL : 0ULL;
+		return 0;
+	}
+
+	regs[0] = (uint64_t)(int64_t)Sm8750ScmX0NotSupported;
+	return 0;
+}
+
+static void
+test_sm8750_scm_adsp_pas(void)
+{
+	struct mock_scm_env env;
+	memset(&env, 0, sizeof(env));
+
+	Sm8750ScmOps ops = {
+		&env, mock_scm_smc, mock_scm_now, mock_scm_sleep,
+		mock_scm_lock, mock_scm_unlock, NULL, NULL,
+	};
+	Sm8750Scm adsp_scm;
+	Sm8750ScmInit(&adsp_scm, &ops);
+	adsp_scm.budget_us = 10U * 1000000U;
+
+	/* 1. Unaligned metadata PA MUST be refused before touching SMC! */
+	Sm8750SmcResult res;
+	assert(Sm8750ScmPasInitImage(&adsp_scm, WUJI_PAS_ID_ADSP_DTB, 0x81234567ULL, &res) == Sm8750ScmArgument);
+	assert(env.locks == 0U);
+
+	/* 2. ADSP_DTB (PAS 36): EBUSY retry -> INTERRUPTED(x0=1, x6=0x55AA) -> MEM_SETUP -> WAITQ_SLEEP/RESUME */
+	assert(Sm8750ScmPasInitImage(&adsp_scm, WUJI_PAS_ID_ADSP_DTB, 0x90001000ULL, &res) == Sm8750ScmOk);
+	assert(res.busy == 1U && res.interrupted == 1U && res.x0 == 0 && res.x1 == 0ULL);
+	assert(Sm8750ScmPasMemSetup(&adsp_scm, WUJI_PAS_ID_ADSP_DTB, WUJI_PA_ADSP_DTB, 0x2C000ULL, &res) == Sm8750ScmOk);
+	assert(Sm8750ScmPasAuthAndReset(&adsp_scm, WUJI_PAS_ID_ADSP_DTB, &res) == Sm8750ScmOk);
+	assert(res.waitq == 1U && res.x0 == 0 && res.x1 == 0ULL);
+	assert(env.locks == env.unlocks && env.locks > 0U);
+
+	/* 3. ADSP (PAS 1): cross-instance shared all_wakes[] wake via GPU INTID 994 Sm8750ScmWaitqIrq */
+	Sm8750Scm gpu_scm;
+	Sm8750ScmInit(&gpu_scm, &ops);
+	env.gpu_irq_drives_wake = 1;
+	env.gpu_scm = &gpu_scm;
+	assert(Sm8750ScmPasInitImage(&adsp_scm, WUJI_PAS_ID_ADSP, 0x90010000ULL, &res) == Sm8750ScmOk);
+	assert(Sm8750ScmPasMemSetup(&adsp_scm, WUJI_PAS_ID_ADSP, WUJI_PA_ADSP, WUJI_SZ_ADSP, &res) == Sm8750ScmOk);
+	assert(Sm8750ScmPasAuthAndReset(&adsp_scm, WUJI_PAS_ID_ADSP, &res) == Sm8750ScmOk);
+	assert(res.waitq == 1U && gpu_scm.irqs == 1U);
+
+	/* 4. Non-zero PAS result in x1 MUST fail with Sm8750ScmResultError (metadata stays XPU-locked!) */
+	env.fail_x1_auth = 1;
+	assert(Sm8750ScmPasAuthAndReset(&adsp_scm, WUJI_PAS_ID_ADSP, &res) == Sm8750ScmResultError);
+	assert(res.x0 == 0 && res.x1 == 0xDEAD0001ULL);
+
+	printf("[PASS] Sm8750Scm ADSP PAS (36+1): EBUSY, INTERRUPTED(x0=1,x6), WAITQ+all_wakes[], 4K align\n");
+}
+
 int
 main(void)
 {
@@ -985,6 +1138,7 @@ main(void)
 	test_fastrpc_and_sscpack();
 	test_qmi_sns_and_imu_math();
 	test_console_commands();
-	printf("ALL WUJI FIX19 ADSP + FASTRPC + ST LSM6DSV IMU TESTS PASSED!\n");
+	test_sm8750_scm_adsp_pas();
+	printf("ALL WUJI FIX21 ADSP(Sm8750Scm) + FASTRPC + ST LSM6DSV IMU TESTS PASSED!\n");
 	return 0;
 }

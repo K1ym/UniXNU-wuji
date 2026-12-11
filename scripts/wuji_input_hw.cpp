@@ -30,6 +30,7 @@ extern "C" IOService *wuji_hid_buttons_allocate(void);
 extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
+extern "C" volatile uint32_t pagani_screen_state;
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" uint32_t wuji_hid_get_last_edge_px(void);
 extern "C" void wuji_hid_get_edge_install(uint32_t *outcome, uint32_t *copied, uint32_t *bad_slot);
@@ -190,6 +191,9 @@ struct WujiInputState {
 	volatile uint32_t thpDupDrops;
 	volatile uint32_t lastReadUs;
 	uint64_t lastHidSendNs;
+	uint64_t activeTailUntilNs;
+	uint64_t lastValidFrameNs;
+	uint16_t prevSlotMask;
 	/* r38 GENI SE_DMA physically contiguous buffers (16 KiB each) */
 	IOBufferMemoryDescriptor *dmaTxDesc;
 	IOBufferMemoryDescriptor *dmaRxDesc;
@@ -1209,27 +1213,41 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
+	bool screen_off = ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+	if (screen_off) {
+		gIn.activeTailUntilNs = 0ULL;
+	}
 	bool irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
-	if (irq_low && !gIn.prevIrqLow) {
+	bool irq_falling = (irq_low && !gIn.prevIrqLow);
+	if (irq_falling) {
 		__atomic_fetch_add(&gIn.irqEdgeCount, 1U, __ATOMIC_RELAXED);
 	}
 	gIn.prevIrqLow = irq_low;
 	gIn.pollTicks++;
 
-	/* Synchronize hardware DMA reads to GPIO 158 (Touch INT) active-low frame-ready transition so
-	 * every ~1.4 ms DMA read starts right after GT9976N finishes writing SRAM -> ~0% tearing!
-	 * Keep a 24 ms safety fallback (8 consecutive HIGH ticks) so we never stall if an IRQ clears. */
+	/* fix21: Synchronize DMA reads to GPIO 158 falling edges and use a ~30 us 16-byte header probe
+	 * on held-low / fallback polls so we capture every 8.33 ms (120 Hz) frame with zero wasted 1.1 ms
+	 * empty DMA bursts and zero premature 8.0 ms collisions! */
 	bool fast_bus = (gIn.busMode == kBusGeniDma || gIn.busMode == kBusGeniFifo);
+	bool active_tail = (!screen_off && poll_now_ns < gIn.activeTailUntilNs);
 	bool poll_now = false;
+	bool probe_hdr_first = false;
 	if (fast_bus) {
-		if (irq_low) {
+		uint64_t since_valid_ns = (gIn.lastValidFrameNs != 0ULL && poll_now_ns >= gIn.lastValidFrameNs)
+		    ? (poll_now_ns - gIn.lastValidFrameNs) : 100000000ULL;
+		if (irq_falling) {
 			gIn.irqHighStreak = 0U;
 			poll_now = true;
+		} else if (irq_low && since_valid_ns >= 7000000ULL) {
+			gIn.irqHighStreak = 0U;
+			poll_now = true;
+			probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
 		} else {
-			if (gIn.irqHighStreak < 255U) gIn.irqHighStreak++;
-			if (gIn.irqHighStreak >= 8U) {
+			uint64_t fb_ns = screen_off ? 48000000ULL : ((gIn.hadTouch || active_tail) ? 8000000ULL : 16000000ULL);
+			if (since_valid_ns >= fb_ns) {
 				gIn.irqHighStreak = 0U;
 				poll_now = true;
+				probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
 			}
 		}
 	} else {
@@ -1261,13 +1279,13 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				}
 			}
 		} else if (gIn.ic.frame_addr != 0U) {
-			/* Always issue ONE single-shot DMA transfer once knownThpLen (3,402 B -> 3,410 B wire)
-			 * is learned (matches stock gt9976n_thp_core.ko goodix_thp_get_frame 0xa5d4). */
+			/* Issue ONE single-shot DMA transfer on IRQ falling edge once knownThpLen (3,402 B) is learned;
+			 * on fallback/held-low polls, probe 16 B header (~30 us) first to skip unready SRAM cleanly. */
 			uint16_t flen = 0;
 			bool have_frame = false;
 			uint64_t t0 = mach_absolute_time();
 			size_t read_cap = 0;
-			if (gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
+			if (!probe_hdr_first && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U && gIn.knownThpLen <= sizeof(gIn.thpBuf)) {
 				if (gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, gIn.knownThpLen)) {
 					read_cap = gIn.knownThpLen;
 					if (wuji_goodix_check_thp_hdr(gIn.thpBuf, &flen)) {
@@ -1286,10 +1304,13 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 				if (gt_spi_read(gIn.ic.frame_addr, hdr, GT9976_THP_HDR_LEN) &&
 				    wuji_goodix_check_thp_hdr(hdr, &flen) &&
 				    flen <= sizeof(gIn.thpBuf)) {
-					gIn.knownThpLen = flen;
-					t0 = mach_absolute_time();
-					have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
-					read_cap = flen;
+					uint16_t hseq = (uint16_t)hdr[1] | ((uint16_t)hdr[2] << 8);
+					if (!gIn.hasThpSeq || hseq != gIn.lastThpSeq) {
+						if (flen > gIn.knownThpLen) gIn.knownThpLen = flen;
+						t0 = mach_absolute_time();
+						have_frame = gt_spi_read(gIn.ic.frame_addr, gIn.thpBuf, flen);
+						read_cap = flen;
+					}
 				}
 			}
 			if (have_frame) {
@@ -1324,6 +1345,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					} else {
 						gIn.lastThpSeq = meta.head_seq;
 						gIn.hasThpSeq = true;
+						gIn.lastValidFrameNs = poll_now_ns;
 						gIn.lastMeta = meta;
 						__atomic_fetch_add(&gIn.thpOkFrames, 1U, __ATOMIC_RELAXED);
 						wuji_goodix_transpose_thp_tx_major(raw_grid, gIn.thpGridBuf, tx_cnt, rx_cnt);
@@ -1336,18 +1358,37 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 								    &frame.pts[i].x, &frame.pts[i].y);
 							}
 						}
+						if (!screen_off) {
+							bool any_pending = false;
+							for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
+								if (gIn.thp.slots[s].state != 0U) { any_pending = true; break; }
+							}
+							if (rc > 0 || any_pending || gIn.hadTouch) {
+								gIn.activeTailUntilNs = poll_now_ns + 2500000000ULL;
+							}
+						}
 					}
 				}
 			}
 		}
 
 		if (rc >= 0) {
-			bool transition = (frame.count > 0U && !gIn.hadTouch) || (frame.count == 0U && gIn.hadTouch);
+			uint16_t cur_mask = 0U;
+			for (uint8_t i = 0; i < frame.count && i < WUJI_TOUCH_MAX_CONTACTS; i++) {
+				if (frame.pts[i].valid && frame.pts[i].id < WUJI_TOUCH_MAX_CONTACTS) {
+					cur_mask |= (uint16_t)(1U << frame.pts[i].id);
+				}
+			}
+			if (!screen_off && (frame.count > 0U || gIn.hadTouch)) {
+				gIn.activeTailUntilNs = poll_now_ns + 2500000000ULL;
+			}
+			/* Never throttle ANY contact Down/Up or simultaneous slot-swap transition! */
+			bool transition = (cur_mask != gIn.prevSlotMask) || (frame.count != gIn.prevTouchCnt);
 			if (frame.count > 0U || gIn.hadTouch) {
 				uint64_t now_ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-				/* fix6: Deliver full native 120 Hz THP stream (head_seq already deduplicates frames; 2 ms guard
-				 * prevents beat-frequency drops that previously halved 120 Hz into jagged 60 Hz!). */
+				/* fix6/fix21: Deliver full native 120 Hz THP stream (head_seq deduplicates frames;
+				 * 2 ms guard never throttles Down/Up/slot transitions). */
 				bool allow = transition || (now_ns - gIn.lastHidSendNs >= 2000000ULL);
 				if (allow) {
 					uint16_t st = (uint16_t)((now_ns / 100000ULL) & 0xFFFFU);
@@ -1418,6 +1459,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
 					__atomic_store_n(&gIn.tchActive, frame.count, __ATOMIC_RELAXED);
 					gIn.lastSentFrame = frame;
+					gIn.prevSlotMask = cur_mask;
 					gIn.hadTouch = (frame.count > 0U);
 					gIn.prevTouchCnt = frame.count;
 				}
@@ -1427,14 +1469,26 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
-		if (fast_bus && (gIn.hadTouch || irq_low)) {
-			/* fix20: 1 ms zero-leeway SYS_CRITICAL cadence during active touch eliminates XNU timer
-			 * coalescing jitter (previously caused 12.5 ms gaps on the 8.33 ms / 120 Hz panel). */
+		bool keep_fast = (!screen_off && (gIn.hadTouch || poll_now_ns < gIn.activeTailUntilNs ||
+		                  (gIn.thpMode && !gIn.thp.base_ready)));
+		if (screen_off) {
+			clock_interval_to_deadline(16U, NSEC_PER_MSEC, &dl);
+			thread_call_enter_delayed(gIn.pollCall, dl);
+		} else if (fast_bus && keep_fast) {
+			/* fix20/fix21: 1 ms zero-leeway SYS_CRITICAL cadence during active touch AND 2.5 s
+			 * post-lift interaction tail keeps rapid keyboard typing locked at crisp 120 Hz. */
 			clock_interval_to_deadline(1000U, NSEC_PER_USEC, &dl);
 			thread_call_enter_delayed_with_leeway(gIn.pollCall, nullptr, dl, 0ULL,
 			                                      THREAD_CALL_DELAY_SYS_CRITICAL);
+		} else if (fast_bus) {
+			/* Screen-ON idle: 3 ms with tight 2 ms leeway (wakes in 3..5 ms, never XNU-coalesced to 15 ms). */
+			uint64_t leeway = 0;
+			clock_interval_to_deadline(3000U, NSEC_PER_USEC, &dl);
+			nanoseconds_to_absolutetime(2000000ULL, &leeway);
+			thread_call_enter_delayed_with_leeway(gIn.pollCall, nullptr, dl, leeway,
+			                                      THREAD_CALL_DELAY_SYS_CRITICAL | THREAD_CALL_DELAY_LEEWAY);
 		} else {
-			uint32_t ms = fast_bus ? 3U : ((gIn.hadTouch || irq_low) ? 8U : 16U);
+			uint32_t ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
 			clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
 			thread_call_enter_delayed(gIn.pollCall, dl);
 		}
@@ -1957,7 +2011,9 @@ wuji_input_probe(void)
 							mmio_wr32(gIn.se19, 0x278U /* SE_SPI_PRE_POST_CMD_DLY */, 0U);
 							gIn.s5bRc = 3U; /* link_fail unless one speed passes */
 							struct wuji_spi_clk_cand cands[WUJI_SPI_CAND_MAX];
-							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 20000000U, cands, WUJI_SPI_CAND_MAX);
+							/* Verified from TB324ZC dtbo_35_wuji.dts: spi-max-frequency = <0x1c9c380> (30 MHz).
+							 * On se=100M selects 100M/4 = 25 MHz (50% duty cycle, ~1.14 ms/frame), falling back cleanly to 20 MHz. */
+							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 30000000U, cands, WUJI_SPI_CAND_MAX);
 							if (ncands == 0U) {
 								cands[0].clk_sel = 0U; cands[0].div = 1U;
 								cands[0].se_hz = gIn.seClkHz ? gIn.seClkHz : 19200000U;
@@ -1975,10 +2031,17 @@ wuji_input_probe(void)
 										uint8_t ic_chk[GT9976_IC_INFO_MAX_LEN];
 										struct wuji_goodix_ic_info tmp_ic;
 										uint64_t pt0 = mach_absolute_time();
-										bool ic_ok = gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk));
+										bool ic_ok = gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk)) &&
+										             wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic);
 										uint64_t pt_ns = 0;
 										absolutetime_to_nanoseconds(mach_absolute_time() - pt0, &pt_ns);
-										if (ic_ok && wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic)) {
+										if (ic_ok && cands[si].actual_hz > 20000000U) {
+											struct wuji_goodix_ic_info tmp_ic2;
+											ic_ok = gt_spi_read(GT9976_ADDR_IC_INFO, ic_chk, sizeof(ic_chk)) &&
+											        wuji_goodix_parse_ic_info(ic_chk, sizeof(ic_chk), &tmp_ic2) &&
+											        tmp_ic2.length == tmp_ic.length;
+										}
+										if (ic_ok) {
 											gIn.dfsSel      = cands[si].clk_sel;
 											gIn.geniDiv     = cands[si].div;
 											gIn.seClkHz     = cands[si].se_hz;

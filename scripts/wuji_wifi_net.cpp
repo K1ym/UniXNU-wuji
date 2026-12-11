@@ -179,9 +179,12 @@ uint32_t gRxPendingPkts = 0U;
 uint32_t gRxPendingBytes = 0U;
 uint32_t gRxFrames = 0U;
 uint32_t gRxErrors = 0U;
+int      gRxLastError = 0;
 uint32_t gRxNoBuffer = 0U;
 uint32_t gTxFrames = 0U;
 uint32_t gTxRefused = 0U;
+wuji_wifi_pkt_stats gPktsIn{};
+wuji_wifi_pkt_stats gPktsOut{};
 uint32_t gLoggedMask[8];
 
 /* Forward declaration for IO80211APIUserClient registry */
@@ -342,20 +345,20 @@ void onConnectDone(int result) {
 	case NW_RES_BAD_KEY: gAssocResult = kAssocBadKey;  break;
 	default:             gAssocResult = kAssocFailed;  break;
 	}
-	__atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+	bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
 	netLog(6, "join result=%d (a80211=%d) state=%u", result, gAssocResult, snap.state);
+	postLink(result == NW_RES_OK);
+	if (pending) postAssocResult();
 	if (result == NW_RES_OK) {
-		postLink(true);
+		postEvent(kEvSsidChanged, nullptr, 0U);
+		postEvent(kEvBssidChanged, nullptr, 0U);
 		wuji_wifi_link_event lev{};
 		lev.down  = 0U;
 		lev.rssi  = snap.signal_dbm;
 		lev.noise = static_cast<uint16_t>(-95);
 		lev.snr   = static_cast<uint16_t>(snap.signal_dbm > -95 ? snap.signal_dbm + 95 : 0);
 		postEvent(kEvLinkChanged, &lev, sizeof(lev));
-		postEvent(kEvSsidChanged, nullptr, 0U);
-		postEvent(kEvBssidChanged, nullptr, 0U);
 	}
-	postAssocResult();
 }
 
 void onLinkLost(int reason) {
@@ -365,6 +368,117 @@ void onLinkLost(int reason) {
 	gAssocResult = kAssocFailed;
 	postLinkDown(true, reason);
 	if (pending) postAssocResult();
+}
+
+void onLinkUpdate(const nw_wifi_status *status) {
+	if (!status || !gPower || gLinkSuppressed ||
+	    status->state != NW_STA_UP || status->signal_dbm >= 0) {
+		return;
+	}
+	wuji_wifi_link_event ev{};
+	ev.rssi  = status->signal_dbm;
+	ev.noise = static_cast<uint16_t>(-95);
+	ev.snr   = static_cast<uint16_t>(status->signal_dbm > -95 ? status->signal_dbm + 95 : 0);
+	postEvent(kEvLinkChanged, &ev, sizeof(ev));
+}
+
+/* ---- Lightweight Packet-Type Observability (ARP / DHCP / EAPOL / IPv4 / IPv6) ---- */
+
+void countPacketKind(wuji_wifi_pkt_stats &st, wuji_wifi_pkt_kind kind) {
+	switch (kind) {
+	case WUJI_PKT_ARP:   __atomic_fetch_add(&st.arp, 1U, __ATOMIC_RELAXED); break;
+	case WUJI_PKT_EAPOL: __atomic_fetch_add(&st.eapol, 1U, __ATOMIC_RELAXED); break;
+	case WUJI_PKT_IP4:   __atomic_fetch_add(&st.ip4, 1U, __ATOMIC_RELAXED); break;
+	case WUJI_PKT_DHCP:
+		__atomic_fetch_add(&st.ip4, 1U, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&st.dhcp, 1U, __ATOMIC_RELAXED);
+		break;
+	case WUJI_PKT_IP6:   __atomic_fetch_add(&st.ip6, 1U, __ATOMIC_RELAXED); break;
+	default:             __atomic_fetch_add(&st.other, 1U, __ATOMIC_RELAXED); break;
+	}
+}
+
+void noteFrame(const uint8_t *eth, size_t len, bool out) {
+	wuji_wifi_pkt_info info{};
+	wuji_wifi_pkt_kind kind = wuji_wifi_classify_eth(eth, len, &info);
+	countPacketKind(out ? gPktsOut : gPktsIn, kind);
+
+	const char *dir = out ? "out" : "in";
+	if (kind == WUJI_PKT_ARP && len >= 42U) {
+		static uint32_t arpShown[2];
+		if (__atomic_fetch_add(&arpShown[out ? 1 : 0], 1U, __ATOMIC_RELAXED) < 12U) {
+			netLog(6, "arp %s op=%u %u.%u.%u.%u -> %u.%u.%u.%u", dir, info.arp_op,
+			       info.ip_src[0], info.ip_src[1], info.ip_src[2], info.ip_src[3],
+			       info.ip_dst[0], info.ip_dst[1], info.ip_dst[2], info.ip_dst[3]);
+		}
+		return;
+	}
+	if (kind != WUJI_PKT_DHCP) return;
+
+	static uint32_t dhcpShown[2];
+	uint32_t idx = __atomic_fetch_add(&dhcpShown[out ? 1 : 0], 1U, __ATOMIC_RELAXED);
+	if (idx < 24U && len >= 14U + 20U + 8U + 240U) {
+		netLog(6, "dhcp %s type=%u xid=%02x%02x%02x%02x fl=%02x%02x dst=%02x:%02x:%02x:%02x:%02x:%02x yi=%u.%u.%u.%u",
+		       dir, info.dhcp_msg_type,
+		       info.dhcp_xid[0], info.dhcp_xid[1], info.dhcp_xid[2], info.dhcp_xid[3],
+		       info.dhcp_flags[0], info.dhcp_flags[1],
+		       eth[0], eth[1], eth[2], eth[3], eth[4], eth[5],
+		       info.ip_src[0], info.ip_src[1], info.ip_src[2], info.ip_src[3]);
+	}
+	if (out || (info.dhcp_msg_type != 2U && info.dhcp_msg_type != 5U) || idx >= 24U) return;
+
+	size_t ihl = static_cast<size_t>(eth[14] & 0x0FU) * 4U;
+	size_t hdr = 14U + ihl + 8U;
+	if (len < hdr + 240U) return;
+	const uint8_t *b = eth + hdr;
+	size_t bl = len - hdr;
+	if (b[236] != 99U || b[237] != 130U || b[238] != 83U || b[239] != 99U) return;
+	char opts[128];
+	opts[0] = '\0';
+	int at = 0;
+	for (size_t o = 240U; o < bl && at >= 0 && at < static_cast<int>(sizeof(opts)) - 24; ) {
+		uint8_t code = b[o];
+		if (code == 255U) break;
+		if (code == 0U) { o++; continue; }
+		if (o + 2U > bl) break;
+		uint8_t olen = b[o + 1U];
+		if (o + 2U + olen > bl) break;
+		const uint8_t *v = b + o + 2U;
+		if ((code == 1U || code == 3U || code == 6U || code == 54U) && olen >= 4U) {
+			for (unsigned i = 0U; i + 4U <= olen && at < static_cast<int>(sizeof(opts)) - 24; i += 4U) {
+				at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at),
+				               " %u=%u.%u.%u.%u", code, v[i], v[i + 1U], v[i + 2U], v[i + 3U]);
+			}
+		} else if (code == 51U && olen == 4U) {
+			uint32_t lease = (static_cast<uint32_t>(v[0]) << 24) |
+			                 (static_cast<uint32_t>(v[1]) << 16) |
+			                 (static_cast<uint32_t>(v[2]) << 8) | v[3];
+			at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at), " 51=%u", lease);
+		}
+		o += 2U + static_cast<size_t>(olen);
+	}
+	if (opts[0] != '\0') {
+		netLog(6, "dhcp %s type=%u opts%s", dir, info.dhcp_msg_type, opts);
+	}
+}
+
+void noteMbuf(mbuf_t m, size_t len, bool out) {
+	if (!m || len < 14U) return;
+	if (mbuf_len(m) >= len) {
+		noteFrame(static_cast<const uint8_t *>(mbuf_data(m)), len, out);
+		return;
+	}
+	uint8_t hdr[64];
+	size_t peek = len < sizeof(hdr) ? len : sizeof(hdr);
+	if (mbuf_copydata(m, 0, peek, hdr) != 0) return;
+	if (wuji_wifi_classify_eth(hdr, peek, nullptr) == WUJI_PKT_DHCP && len <= 600U) {
+		uint8_t frame[600];
+		if (mbuf_copydata(m, 0, len, frame) == 0) {
+			noteFrame(frame, len, out);
+			return;
+		}
+	}
+	noteFrame(hdr, peek, out);
 }
 
 /* ---- Batched RX & Zero-Copy TX ---- */
@@ -392,9 +506,10 @@ void flushRx() {
 	inc.bytes_in   = bytes;
 	errno_t err = ifnet_input(gIf, pkts, &inc);
 	if (err != 0) {
-		gRxErrors += count;
+		__atomic_fetch_add(&gRxErrors, count, __ATOMIC_RELAXED);
+		gRxLastError = err;
 	} else {
-		gRxFrames += count;
+		__atomic_fetch_add(&gRxFrames, count, __ATOMIC_RELAXED);
 	}
 }
 
@@ -425,32 +540,46 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 		m = allocRxMbuf(length + kAlign);
 	}
 	if (!m) {
-		gRxNoBuffer++;
+		__atomic_fetch_add(&gRxNoBuffer, 1U, __ATOMIC_RELAXED);
 		return;
 	}
 
-	/* Shift first segment by 2 bytes so IP header after 14-byte Ethernet header is 4-byte aligned */
-	(void)mbuf_adj(m, static_cast<int>(kAlign));
-	size_t off = 0U;
-	mbuf_t seg = m;
-	while (seg && off < length) {
-		size_t avail = mbuf_maxlen(seg) - (seg == m ? kAlign : 0U);
-		size_t take  = (length - off) < avail ? (length - off) : avail;
-		if (reader(ctx, off, mbuf_data(seg), take) != 0) {
-			mbuf_freem(m);
-			return;
+	/* Shift first segment by 2 bytes so IP header after 14-byte Ethernet header is 4-byte aligned.
+	 * Use mbuf_setdata (not mbuf_adj on a 0-len mbuf) and subtract leadingspace so chained
+	 * segments never overflow their cluster tail. */
+	size_t done = 0U;
+	bool first = true;
+	for (mbuf_t seg = m; seg; seg = mbuf_next(seg)) {
+		size_t lead = mbuf_leadingspace(seg);
+		size_t room = mbuf_maxlen(seg) - lead;
+		if (first) {
+			if (room < kAlign + 14U) break;
+			mbuf_setdata(seg, static_cast<uint8_t *>(mbuf_datastart(seg)) + lead + kAlign, 0);
+			room -= kAlign;
+		}
+		size_t take = (length - done) < room ? (length - done) : room;
+		if (take > 0U && reader(ctx, done, mbuf_data(seg), take) != 0) {
+			done = 0U;
+			break;
 		}
 		mbuf_setlen(seg, take);
-		off += take;
-		seg = mbuf_next(seg);
+		done += take;
+		first = false;
 	}
-	if (off < length) {
+	if (done != length) {
 		mbuf_freem(m);
-		gRxErrors++;
+		__atomic_fetch_add(&gRxErrors, 1U, __ATOMIC_RELAXED);
 		return;
 	}
+
 	mbuf_pkthdr_setlen(m, length);
 	mbuf_pkthdr_setrcvif(m, gIf);
+	noteMbuf(m, length, false);
+	/* Tap BPF with full Ethernet header intact (configd DHCP client + ARP monitor read /dev/bpf0). */
+	bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0U);
+	/* XNU dlil_input / ether_demux expect pkt_hdr -> 14-byte Ethernet header and m_data -> payload. */
+	mbuf_pkthdr_setheader(m, mbuf_data(m));
+	mbuf_adj(m, 14);
 	mbuf_setnextpkt(m, nullptr);
 
 	if (gRxTail) {
@@ -486,13 +615,20 @@ void mbufReleaseCb(void *ctx) {
 errno_t ifOutput(ifnet_t, mbuf_t m) {
 	size_t len = mbuf_pkthdr_len(m);
 	if (len >= 14U && len <= 2000U) {
-		if (nw_wifi_tx_packet(m, len, mbufReadCb, mbufReleaseCb) == 0) {
-			gTxFrames++;
+		noteMbuf(m, len, true);
+		/* Tap outbound BPF before transferring mbuf ownership to async TX worker. */
+		if (gIf) bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0U);
+		int txRc = nw_wifi_tx_packet(m, len, mbufReadCb, mbufReleaseCb);
+		if (txRc == 0) {
+			__atomic_fetch_add(&gTxFrames, 1U, __ATOMIC_RELAXED);
 			if (gIf) ifnet_stat_increment_out(gIf, 1U, static_cast<uint32_t>(len), 0U);
 			wuji_wifi_stage2_wake();
 			return 0;
 		}
-		gTxRefused++;
+		uint32_t refused = __atomic_fetch_add(&gTxRefused, 1U, __ATOMIC_RELAXED);
+		if (refused < 8U) {
+			netLog(6, "tx refused (%d) len=%zu", txRc, len);
+		}
 	}
 	mbuf_freem(m);
 	return 0;
@@ -996,7 +1132,7 @@ const struct nw_wifi_events kNetEvents = {
 	onRxLinear,
 	flushRx,
 	onRxPacket,
-	nullptr,
+	onLinkUpdate,
 };
 
 }  // namespace
@@ -1514,7 +1650,10 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 		return;
 	}
 	ifnet_set_lladdr(ifp, gMac, 6U);
-	(void)bpf_attach(ifp, DLT_EN10MB, 14U, nullptr, nullptr);
+	e = bpf_attach(ifp, DLT_EN10MB, 14U, nullptr, nullptr);
+	if (e != 0) {
+		netLog(3, "bpf_attach failed: %d", e);
+	}
 	gIf = ifp;
 	ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 
@@ -1542,10 +1681,40 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 	if (!buf || len == 0U) return 0U;
 	nw_wifi_status st{};
 	visibleStatus(st);
+	char ipStr[24] = "none";
+	if (gIf) {
+		ifaddr_t *list = nullptr;
+		if (ifnet_get_address_list_family(gIf, &list, AF_INET) == 0 && list) {
+			if (list[0]) {
+				struct sockaddr_in sin;
+				memset(&sin, 0, sizeof(sin));
+				if (ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) == 0) {
+					const uint8_t *b = reinterpret_cast<const uint8_t *>(&sin.sin_addr);
+					snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+				}
+			}
+			ifnet_free_address_list(list);
+		}
+	}
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-net] up=%d state=%u rssi=%d freq=%u rx=%u(err=%u,nobuf=%u) tx=%u(drop=%u)\r\n",
-	    gStarted ? 1 : 0, st.state, st.signal_dbm, st.freq_mhz,
-	    gRxFrames, gRxErrors, gRxNoBuffer, gTxFrames, gTxRefused);
+	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u)\r\n"
+	    "  rx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u] tx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u]\r\n",
+	    gStarted ? 1 : 0, st.state, ipStr, st.signal_dbm, st.freq_mhz,
+	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED), gRxLastError,
+	    __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gTxRefused, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsIn.arp, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsIn.dhcp, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsIn.eapol, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsIn.ip4, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsIn.ip6, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsOut.arp, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsOut.dhcp, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsOut.eapol, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsOut.ip4, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPktsOut.ip6, __ATOMIC_RELAXED));
 	return (r > 0) ? (static_cast<size_t>(r) < len ? static_cast<size_t>(r) : len - 1U) : 0U;
 }
 

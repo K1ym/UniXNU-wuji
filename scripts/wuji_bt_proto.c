@@ -672,3 +672,70 @@ wuji_bt_scan_ring_feed_h4(struct wuji_bt_scan_ring *ring, const uint8_t *h4, siz
 	}
 	return false;
 }
+
+/* ---- Post-LUN4 Wi-Fi Stage 2 Coexistence Wait Policy ---- */
+
+enum wuji_bt_coex_action
+wuji_bt_wifi_coex_step(unsigned wifi_mode,
+                       uint32_t nw_stage,
+                       bool wifi_terminal,
+                       uint32_t waited_ms,
+                       uint32_t max_ms,
+                       uint32_t step_ms,
+                       uint32_t *sleep_ms_out)
+{
+	if (sleep_ms_out) {
+		*sleep_ms_out = 0U;
+	}
+	if (wifi_mode < 2U || nw_stage >= 4U || wifi_terminal) {
+		return WUJI_BT_COEX_PROCEED;
+	}
+	if (waited_ms >= max_ms) {
+		return WUJI_BT_COEX_TIMEOUT;
+	}
+	uint32_t rem = max_ms - waited_ms;
+	uint32_t s   = (step_ms == 0U || step_ms > rem) ? rem : step_ms;
+	if (sleep_ms_out) {
+		*sleep_ms_out = s;
+	}
+	return WUJI_BT_COEX_WAIT;
+}
+
+static bool
+tok_eq(const char *tok, size_t len, const char *lit)
+{
+	size_t n = strlen(lit);
+	return len == n && memcmp(tok, lit, n) == 0;
+}
+
+bool
+wuji_bt_wifi_status_is_terminal(const char *status_line)
+{
+	if (!status_line) {
+		return false;
+	}
+	const char *p = status_line;
+	while (*p != '\0') {
+		if (p[0] == 's' && p[1] == 't' && p[2] == '=' &&
+		    (p == status_line || p[-1] == ' ' || p[-1] == '\t')) {
+			const char *tok = p + 3;
+			size_t len = 0U;
+			while (tok[len] != '\0' && tok[len] != ' ' &&
+			       tok[len] != '\r' && tok[len] != '\n') {
+				len++;
+			}
+			if (tok_eq(tok, len, "S2b-NET") ||
+			    tok_eq(tok, len, "S2a-READY") ||
+			    tok_eq(tok, len, "stopped") ||
+			    tok_eq(tok, len, "s2-imsi-arm")) {
+				return true;
+			}
+			if (len >= 5U && memcmp(tok + len - 5U, "-fail", 5U) == 0) {
+				return true;
+			}
+			return false;
+		}
+		p++;
+	}
+	return false;
+}

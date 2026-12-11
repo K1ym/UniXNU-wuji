@@ -141,6 +141,7 @@ volatile uint64_t native_legacy_copy_n, native_legacy_copy_last, native_legacy_c
 volatile uint64_t native_legacy_copy_bytes_last, native_legacy_copy_bytes_sum;
 static volatile uint64_t wuji_vsync_events[6];
 static volatile unsigned wuji_vsync_hz;
+volatile uint32_t wuji_display_hw_vsync_diag[4]; /* [0]=hwLatchHits [1]=hwLatchPend [2]=notifyQMask [3]=hwVsyncWant */
 
 __attribute__((noinline)) void
 native_legacy_display_checkpoint(void)
@@ -541,7 +542,7 @@ wuji_disp_format_diag(char *buf, size_t cap)
 	uint32_t hz = 0U, pus = 0U, lck = 0U;
 	wuji_te_get_diag(&hz, &pus, &lck);
 	int r = snprintf(buf, cap,
-	    "\r\n[wuji-disp] VSYNC hz=%u start=%llu arm=%llu sent=%llu late=%llu attr=%llu\r\n"
+	    "\r\n[wuji-disp] VSYNC hz=%u start=%llu arm=%llu sent=%llu late=%llu attr=%llu hw_latch=%u(pend=%u) qmask=0x%x vwant=%u\r\n"
 	    "  TE hz=%u period=%uus locks=%u phase=%uus imm=%u def=%u\r\n"
 	    "  PERF fps=%u/%u handoff=%u/%u/%uus(n=%u) fmt=0x%x/s%u\r\n"
 	    "  FORMATS direct=%u gpu_8b=%u gpu_half=%u cpu_8b=%u cpu_half=%u | early=%llu/%llu tout=%llu fb=%u copy=%llu\r\n",
@@ -551,6 +552,10 @@ wuji_disp_format_diag(char *buf, size_t cap)
 	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[1], __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[3], __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&wuji_vsync_events[5], __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&wuji_display_hw_vsync_diag[0], __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&wuji_display_hw_vsync_diag[1], __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&wuji_display_hw_vsync_diag[2], __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&wuji_display_hw_vsync_diag[3], __ATOMIC_RELAXED),
 	    (unsigned)hz, (unsigned)pus, (unsigned)lck,
 	    (unsigned)__atomic_load_n(&gTePhaseUs, __ATOMIC_RELAXED),
 	    (unsigned)__atomic_load_n(&gTeImmCount, __ATOMIC_RELAXED),

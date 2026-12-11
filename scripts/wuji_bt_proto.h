@@ -38,6 +38,8 @@ extern "C" {
 /* GIC SPIs (INTID = SPI + 32) */
 #define WUJI_BT_HSUART0_SPI           587U
 #define WUJI_BT_HSUART0_INTID         (WUJI_BT_HSUART0_SPI + 32U) /* 619 */
+/* WARNING: NEVER unmask TLMM summary INTID 240 on Wuji SM8850 (shared level-high IRQ
+ * across 200+ GPIOs including unserviced polled touch/PMIC/UEFI pins -> instant CPU0 storm). */
 #define WUJI_BT_TLMM_SUMMARY_SPI      208U
 #define WUJI_BT_TLMM_SUMMARY_INTID    (WUJI_BT_TLMM_SUMMARY_SPI + 32U) /* 240 */
 
@@ -90,6 +92,11 @@ extern "C" {
 #define WUJI_BT_BOOT_BAUD             115200U
 #define WUJI_BT_OPER_BAUD             3200000U
 #define WUJI_BT_OVERSAMPLING          16U
+
+/* Post-LUN4 Wi-Fi coexistence settle budget (serialize BT after WCN7860 Wi-Fi S2b-NET) */
+#define WUJI_BT_WIFI_COEX_WAIT_MAX_MS 20000U
+#define WUJI_BT_WIFI_COEX_STEP_MS     250U
+#define WUJI_BT_WIFI_COEX_SETTLE_MS   500U
 
 /* Boot-arg modes (wuji-bt=0|1|2|3) */
 #define WUJI_BT_MODE_OFF              0U
@@ -193,6 +200,27 @@ size_t wuji_bt_build_hci_le_ext_scan_enable(bool enable, uint8_t out[12]);      
  * Reports (0x3E subevent 0x02 / 0x0D), extracting BD_ADDR, RSSI, and Complete/Shortened Name. */
 void wuji_bt_scan_ring_reset(struct wuji_bt_scan_ring *ring);
 bool wuji_bt_scan_ring_feed_h4(struct wuji_bt_scan_ring *ring, const uint8_t *h4, size_t len);
+
+/* ---- Post-LUN4 Wi-Fi Stage 2 Coexistence Wait Policy ---- */
+
+enum wuji_bt_coex_action {
+	WUJI_BT_COEX_PROCEED = 0,
+	WUJI_BT_COEX_WAIT    = 1,
+	WUJI_BT_COEX_TIMEOUT = 2,
+};
+
+/* Decide whether BT post-LUN4 bring-up should wait for WCN7860 Wi-Fi Stage 2 to finish
+ * initial amss20.bin download & PCIe0 cold boot (nw_stage >= 4 or terminal status). */
+enum wuji_bt_coex_action wuji_bt_wifi_coex_step(unsigned wifi_mode,
+                                                uint32_t nw_stage,
+                                                bool wifi_terminal,
+                                                uint32_t waited_ms,
+                                                uint32_t max_ms,
+                                                uint32_t step_ms,
+                                                uint32_t *sleep_ms_out);
+
+/* Inspect wuji_wifi_stage2_format_status() text (`st=<stage>`) for terminal readiness or error. */
+bool wuji_bt_wifi_status_is_terminal(const char *status_line);
 
 #ifdef __cplusplus
 }

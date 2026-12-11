@@ -17,11 +17,13 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+#include <vm/memory_types.h>
 
 extern "C" {
 #include "wuji_accel_service.h"
@@ -36,6 +38,7 @@ extern "C" {
 #include "wuji_sscpack_fs.h"
 }
 
+extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
 namespace {
@@ -164,9 +167,13 @@ SnsRuntime       *gSns          = nullptr;
 void
 cleanInvalRange(const void *va, size_t bytes)
 {
-	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~(uintptr_t)63U;
+	uint64_t ctr = 0ULL;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	uintptr_t line = static_cast<uintptr_t>(4U) << ((ctr >> 16) & 15U);
+	if (line == 0U || line > 4096U) line = 64U;
+	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~(line - 1U);
 	const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
-	for (; p < end; p += 64U) {
+	for (; p < end; p += line) {
 		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -208,8 +215,8 @@ loadSscPackFromVfs(SnsRuntime *rt)
 	vnode_t vp = NULLVP;
 	size_t fileSize = 0U;
 
-	/* Retry up to 30 s while /private/var & ngpu addon finish unpacking */
-	for (unsigned attempt = 0U; attempt < 30U && vp == NULLVP; ++attempt) {
+	/* Retry up to 20 s while /private/var & ngpu addon finish unpacking */
+	for (unsigned attempt = 0U; attempt < 20U && vp == NULLVP; ++attempt) {
 		for (unsigned p = 0U; p < 2U; ++p) {
 			vnode_t cand = NULLVP;
 			if (vnode_open(kPaths[p], FREAD, 0, 0, &cand, vctx) == 0) {
@@ -276,10 +283,13 @@ setupSensorsSmmu(SnsRuntime *rt)
 	if (!rt->smmuMap) return -ENOMEM;
 	rt->smmuVa = reinterpret_cast<volatile uint8_t *>(rt->smmuMap->getVirtualAddress());
 
-	/* Allocate 3 x 4 KiB page tables (L1, L2, L3) and 2 MiB contiguous DMA arena below 36-bit PA */
-	const IOOptionBits dmaOpts = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous;
-	rt->ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, dmaOpts, 3U * 4096U, 0xFFFFFFFFF000ULL);
-	rt->arenaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, dmaOpts, WUJI_SNS_IOVA_SIZE, 0xFFFFFFFFF000ULL);
+	/* Allocate 3 x 4 KiB page tables (L1, L2, L3) and 2 MiB contiguous DMA arena strictly below 36-bit PA */
+	constexpr uint64_t kSmmu36Mask = ((UINT64_C(1) << 36) - 1ULL) & ~0xFFFULL; /* 0x0000000FFFFFF000 */
+	const IOOptionBits dmaOpts = (IOOptionBits)kIODirectionInOut |
+	                             (IOOptionBits)kIOMemoryMapperNone |
+	                             (IOOptionBits)kIOMemoryPhysicallyContiguous;
+	rt->ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, dmaOpts, 3U * 4096U, kSmmu36Mask);
+	rt->arenaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, dmaOpts, WUJI_SNS_IOVA_SIZE, kSmmu36Mask);
 	if (!rt->ptBuf || !rt->arenaBuf ||
 	    rt->ptBuf->prepare() != kIOReturnSuccess ||
 	    rt->arenaBuf->prepare() != kIOReturnSuccess) {
@@ -288,14 +298,23 @@ setupSensorsSmmu(SnsRuntime *rt)
 
 	uint8_t *ptVa    = static_cast<uint8_t *>(rt->ptBuf->getBytesNoCopy());
 	uint8_t *arenaWb = static_cast<uint8_t *>(rt->arenaBuf->getBytesNoCopy());
-	const uint64_t l1Pa    = rt->ptBuf->getPhysicalSegment(0U, nullptr, kIOMemoryMapperNone);
+	IOByteCount ptLen = 0, arenaLen = 0;
+	const uint64_t l1Pa    = rt->ptBuf->getPhysicalSegment(0U, &ptLen, kIOMemoryMapperNone);
 	const uint64_t l2Pa    = l1Pa + 4096ULL;
 	const uint64_t l3Pa    = l1Pa + 8192ULL;
-	const uint64_t arenaPa = rt->arenaBuf->getPhysicalSegment(0U, nullptr, kIOMemoryMapperNone);
+	const uint64_t arenaPa = rt->arenaBuf->getPhysicalSegment(0U, &arenaLen, kIOMemoryMapperNone);
+	if (!l1Pa || (l1Pa & 0xFFFULL) || ptLen < 3U * 4096U ||
+	    !arenaPa || (arenaPa & 0xFFFULL) || arenaLen < WUJI_SNS_IOVA_SIZE) {
+		return -ENOMEM;
+	}
 
-	/* Zero and clean+invalidate 2 MiB arena via WB mapping before creating WC CPU mapping */
+	/* Zero, clean+invalidate WB alias, and switch arena pages to Normal-NC (VM_WIMG_WCOMB)
+	 * to match the SMMU Stage-1 MAIR0=0x44 Normal-NC leaf PTEs. */
 	bzero(arenaWb, WUJI_SNS_IOVA_SIZE);
 	cleanInvalRange(arenaWb, WUJI_SNS_IOVA_SIZE);
+	for (uint64_t off = 0ULL; off < WUJI_SNS_IOVA_SIZE; off += 4096ULL) {
+		pmap_set_cache_attributes((ppnum_t)((arenaPa + off) >> 12), VM_WIMG_WCOMB);
+	}
 
 	rt->arenaWcMap = rt->arenaBuf->createMappingInTask(kernel_task, 0,
 	                                                   kIOMapAnywhere | kIOMapWriteCombineCache);
@@ -741,12 +760,13 @@ qmiSnsThread(void *arg, wait_result_t)
 		return;
 	}
 
-	/* Wait for QRTR NEW_SERVER advertising SNS_CLIENT_SVC_ID = 400 (0x190) */
-	for (unsigned w = 0U; w < 300U && !__atomic_load_n(&rt->sscReady, __ATOMIC_ACQUIRE); ++w) {
+	/* Wait up to 90 s for QRTR NEW_SERVER advertising SNS_CLIENT_SVC_ID = 400 (0x190)
+	 * so fastrpcThread has ample headroom to load pack.bin and attach sensor_pd. */
+	for (unsigned w = 0U; w < 900U && !__atomic_load_n(&rt->sscReady, __ATOMIC_ACQUIRE); ++w) {
 		IOSleep(100);
 	}
 	if (!__atomic_load_n(&rt->sscReady, __ATOMIC_ACQUIRE)) {
-		wuji_boot_log("wuji: sns: QRTR SVC 400 (0x190) not advertised within 30s\r\n");
+		wuji_boot_log("wuji: sns: QRTR SVC 400 (0x190) not advertised within 90s\r\n");
 		return;
 	}
 	if (__atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) < kSnsSvc400Up) {
@@ -767,6 +787,8 @@ qmiSnsThread(void *arg, wait_result_t)
 	wuji_gyro_set_rate_cb(gyroRateChangedCb, rt);
 
 	static const struct wuji_ssc_ind_cbs kCbs = { onSuidFound, onSensorSample };
+	uint32_t suidRetryTicks = 0U;
+	uint32_t suidRetries = 0U;
 
 	for (;;) {
 		/* Drain queued QMI packets */
@@ -790,6 +812,22 @@ qmiSnsThread(void *arg, wait_result_t)
 		    (wuji_ssc_suid_valid(rt->suidAccel) || wuji_ssc_suid_valid(rt->suidGyro))) {
 			__atomic_store_n(&rt->rateDirty, 0U, __ATOMIC_RELEASE);
 			applySensorRates(rt);
+		}
+
+		/* Re-query missing accel/gyro SUIDs every ~2 s (up to 10x) in case LSM6DSV finishes probing late */
+		if ((!wuji_ssc_suid_valid(rt->suidAccel) || !wuji_ssc_suid_valid(rt->suidGyro)) &&
+		    suidRetries < 10U && ++suidRetryTicks >= 4U) {
+			suidRetryTicks = 0U;
+			suidRetries++;
+			uint8_t req[160];
+			if (!wuji_ssc_suid_valid(rt->suidAccel)) {
+				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "accel", true, true, req, sizeof(req));
+				if (n > 0U) sendQmiReq(rt, req, n);
+			}
+			if (!wuji_ssc_suid_valid(rt->suidGyro)) {
+				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "gyro", true, true, req, sizeof(req));
+				if (n > 0U) sendQmiReq(rt, req, n);
+			}
 		}
 
 		/* Sleep until next QMI packet or rate update */
