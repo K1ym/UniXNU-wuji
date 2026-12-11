@@ -50,6 +50,28 @@ uint16_t wuji_bl_millinits_to_dbv(int32_t milli_nits, uint32_t max_nits) {
 	return (uint16_t)lvl;
 }
 
+uint16_t wuji_bl_slider_to_dbv(int32_t fixed_frac_16_16, uint32_t max_nits) {
+	if (fixed_frac_16_16 <= 0) {
+		return 0U;
+	}
+	if (max_nits == 0U) {
+		max_nits = WUJI_BL_NITS_MAX;
+	}
+	uint32_t f = (uint32_t)fixed_frac_16_16;
+	if (f > 0x10000U) {
+		f = 0x10000U;
+	}
+	/* Piecewise-linear interpolation matching backlight-marketing-table:
+	 *   0.00 -> 2, 0.25 -> 35, 0.50 -> 140, 0.75 -> 320, 1.00 -> max_nits (500). */
+	const uint32_t knots[5] = { WUJI_BL_NITS_MIN, 35U, WUJI_BL_NITS_MID, 320U, max_nits };
+	uint32_t seg = (f == 0x10000U) ? 3U : (f >> 14); /* 0..3 (quarter steps of 0x4000) */
+	uint32_t rem = (f == 0x10000U) ? 0x4000U : (f & 0x3FFFU);
+	uint64_t n0 = (uint64_t)knots[seg] << 16;
+	uint64_t n1 = (uint64_t)knots[seg + 1U] << 16;
+	uint64_t nits_16_16 = n0 + ((n1 - n0) * (uint64_t)rem) / 0x4000ULL;
+	return wuji_bl_nits_to_dbv((int32_t)nits_16_16, max_nits);
+}
+
 size_t wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]) {
 	if (!out_pkt) {
 		return 0U;

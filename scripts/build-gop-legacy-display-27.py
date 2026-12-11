@@ -445,14 +445,10 @@ disp_patches = [
         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'
         '    }\n'
         '    IOReturn requestPowerChange(uint32_t state,void *arg) override {\n'
-        '        (void)arg;\n'
-        '        wuji_display_power_changed(state,0);\n'
-        '        return kIOReturnSuccess;\n'
+        '        IOReturn st=IOMobileFramebufferLegacy::requestPowerChange(state,arg);\n'
+        '        wuji_display_power_changed(state,st);\n'
+        '        return st;\n'
         '    }'
-    ),
-    (
-        '        startVsync();startDirect();return true;',
-        '        *(reinterpret_cast<uint8_t *>(this) + 0x8c) = 1U;\n        startVsync();startDirect();return true;'
     ),
     (
         '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;',

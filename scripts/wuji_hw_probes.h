@@ -80,6 +80,7 @@ extern "C" {
 
 uint16_t wuji_bl_nits_to_dbv(int32_t fixed_nits_16_16, uint32_t max_nits);
 uint16_t wuji_bl_millinits_to_dbv(int32_t milli_nits, uint32_t max_nits);
+uint16_t wuji_bl_slider_to_dbv(int32_t fixed_frac_16_16, uint32_t max_nits);
 size_t   wuji_dsi_build_dcs_bl_cmd(uint16_t level_12bit, uint8_t out_pkt[8]);
 
 /* --- Qualcomm SMEM TOC (v11/v12) Parser --- */

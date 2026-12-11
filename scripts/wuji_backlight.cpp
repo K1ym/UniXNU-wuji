@@ -63,7 +63,8 @@ volatile uint64_t gLastWakeMs = 0;
 volatile uint64_t gZeroAtMs = 0;
 volatile uint32_t gFrameWakeCount = 0;
 volatile uint32_t gExtraCalls = 0;
-volatile uint32_t gExtraLogBudget = 6;
+volatile uint32_t gExtraLogBudget = 16;
+volatile uint64_t gLastDirectNitsMs = 0;
 
 static uint64_t
 bl_now_ms(void)
@@ -239,7 +240,7 @@ public:
 			__atomic_fetch_add(&gPwrOnCount, 1U, __ATOMIC_RELAXED);
 			__atomic_store_n(&gZeroAtMs, 0ULL, __ATOMIC_RELEASE);
 			__atomic_store_n(&gLastWakeMs, bl_now_ms(), __ATOMIC_RELEASE);
-			__atomic_store_n(&gExtraLogBudget, 8U, __ATOMIC_RELEASE);
+			__atomic_store_n(&gExtraLogBudget, 16U, __ATOMIC_RELEASE);
 			__atomic_store_n(&gWakeGuardSeq, __atomic_load_n(&gNonZeroReqSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 			__atomic_store_n(&gWakeGuardStage, 0U, __ATOMIC_RELEASE);
 			uint32_t restore = __atomic_load_n(&gSavedDbv, __ATOMIC_ACQUIRE);
@@ -304,39 +305,108 @@ public:
 		uint32_t goal = curLevel;
 		uint32_t kind = 0U;
 		int32_t raw_val = 0;
+		const uint64_t nowMs0 = bl_now_ms();
 		if (OSNumber *mn = OSDynamicCast(OSNumber, dict->getObject("BrightnessMilliNits"))) {
 			kind = 3U;
 			raw_val = (int32_t)mn->unsigned32BitValue();
 			goal = (uint32_t)wuji_bl_millinits_to_dbv(raw_val, kMaxNits);
 			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
+			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
 			kind = 1U;
 			raw_val = (int32_t)nits->unsigned32BitValue();
 			goal = (uint32_t)wuji_bl_nits_to_dbv(raw_val, kMaxNits);
 			if (raw_val > 0 && goal < kMinLitLevel) goal = kMinLitLevel;
+			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
 			kind = 2U;
 			raw_val = (int32_t)brt->unsigned32BitValue();
 			goal = (raw_val <= 0) ? 0U : ((uint32_t)raw_val > kMaxLevel ? kMaxLevel : (uint32_t)raw_val);
+			__atomic_store_n(&gLastDirectNitsMs, nowMs0, __ATOMIC_RELEASE);
 		} else {
-			const uint32_t ex = __atomic_fetch_add(&gExtraCalls, 1U, __ATOMIC_RELAXED) + 1U;
-			uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
-			while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-			if (b > 0U) {
-				const OSSymbol *k0 = nullptr;
-				if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
-					k0 = OSDynamicCast(OSSymbol, it->getNextObject());
-					it->release();
+			/* fix17: Post-wake CoreBrightness continues sending DisplayBrightness (OSDictionary)
+			 * and DisplayBrightnessSliderPosition (OSNumber) even when SyncDBV stalls bare brightness-nits.
+			 * Log sub-keys under budget and drive OLED DBV directly whenever direct nits is quiet (>=250 ms). */
+			const uint64_t lastDirect = __atomic_load_n(&gLastDirectNitsMs, __ATOMIC_ACQUIRE);
+			const bool allowFallback = (lastDirect == 0ULL) || (nowMs0 >= lastDirect && (nowMs0 - lastDirect) >= 250ULL);
+			bool handled = false;
+			if (OSDictionary *dbDict = OSDynamicCast(OSDictionary, dict->getObject("DisplayBrightness"))) {
+				OSNumber *dn = OSDynamicCast(OSNumber, dbDict->getObject("Nits"));
+				if (!dn) dn = OSDynamicCast(OSNumber, dbDict->getObject("NitsPhysical"));
+				OSNumber *db = OSDynamicCast(OSNumber, dbDict->getObject("Brightness"));
+				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
+				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+				if (b > 0U) {
+					const OSSymbol *sk0 = nullptr;
+					if (OSCollectionIterator *sit = OSCollectionIterator::withCollection(dbDict)) {
+						sk0 = OSDynamicCast(OSSymbol, sit->getNextObject());
+						sit->release();
+					}
+					wuji_boot_log("wuji: backlight: DB sub=%u sk0=%s nits=0x%llx brt=0x%llx fb=%d\r\n",
+					    (unsigned)dbDict->getCount(), sk0 ? sk0->getCStringNoCopy() : "?",
+					    dn ? (unsigned long long)dn->unsigned64BitValue() : 0ULL,
+					    db ? (unsigned long long)db->unsigned64BitValue() : 0ULL,
+					    allowFallback ? 1 : 0);
 				}
-				OSObject *v0 = k0 ? dict->getObject(k0) : nullptr;
-				const char *vt = v0 ? v0->getMetaClass()->getClassName() : "null";
-				uint64_t numv = 0ULL;
-				if (OSNumber *nv = OSDynamicCast(OSNumber, v0)) numv = nv->unsigned64BitValue();
-				wuji_boot_log("wuji: backlight: extra #%u n=%u k0=%s (%s) v=0x%llx\r\n",
-				    (unsigned)ex, (unsigned)dict->getCount(),
-				    k0 ? k0->getCStringNoCopy() : "?", vt, (unsigned long long)numv);
+				if (allowFallback) {
+					if (dn) {
+						int32_t nv = (int32_t)dn->unsigned32BitValue();
+						if (nv > 0) {
+							kind = 4U;
+							raw_val = nv;
+							goal = (uint32_t)wuji_bl_nits_to_dbv(nv, kMaxNits);
+							if (goal < kMinLitLevel) goal = kMinLitLevel;
+							handled = true;
+						}
+					}
+					if (!handled && db) {
+						int32_t bv = (int32_t)db->unsigned32BitValue();
+						if (bv > 0 && bv <= 0x10000) {
+							kind = 4U;
+							raw_val = bv;
+							goal = (uint32_t)wuji_bl_slider_to_dbv(bv, kMaxNits);
+							if (goal < kMinLitLevel) goal = kMinLitLevel;
+							handled = true;
+						}
+					}
+				}
+			} else if (OSNumber *sp = OSDynamicCast(OSNumber, dict->getObject("DisplayBrightnessSliderPosition"))) {
+				int32_t sv = (int32_t)sp->unsigned32BitValue();
+				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
+				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+				if (b > 0U) {
+					wuji_boot_log("wuji: backlight: SLIDER v=0x%x fb=%d\r\n", (unsigned)sv, allowFallback ? 1 : 0);
+				}
+				/* Never turn off panel on slider=0 (CoreBrightness emits 0 during sleep transitions). */
+				if (allowFallback && sv > 0 && sv <= 0x10000) {
+					kind = 5U;
+					raw_val = sv;
+					goal = (uint32_t)wuji_bl_slider_to_dbv(sv, kMaxNits);
+					if (goal < kMinLitLevel) goal = kMinLitLevel;
+					handled = true;
+				}
+			} else {
+				const uint32_t ex = __atomic_fetch_add(&gExtraCalls, 1U, __ATOMIC_RELAXED) + 1U;
+				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
+				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+				if (b > 0U) {
+					const OSSymbol *k0 = nullptr;
+					if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
+						k0 = OSDynamicCast(OSSymbol, it->getNextObject());
+						it->release();
+					}
+					OSObject *v0 = k0 ? dict->getObject(k0) : nullptr;
+					const char *vt = v0 ? v0->getMetaClass()->getClassName() : "null";
+					uint64_t numv = 0ULL;
+					if (OSNumber *nv = OSDynamicCast(OSNumber, v0)) numv = nv->unsigned64BitValue();
+					wuji_boot_log("wuji: backlight: extra #%u n=%u k0=%s (%s) v=0x%llx\r\n",
+					    (unsigned)ex, (unsigned)dict->getCount(),
+					    k0 ? k0->getCStringNoCopy() : "?", vt, (unsigned long long)numv);
+				}
 			}
-			return kIOReturnSuccess;
+			if (!handled) {
+				return kIOReturnSuccess;
+			}
 		}
 
 		/* Stale-zero guard: CoreBrightness can flush a trailing 0-nit update right after display wake.

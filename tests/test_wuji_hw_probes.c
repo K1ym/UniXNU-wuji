@@ -23,6 +23,13 @@ int main(void) {
 	assert(wuji_bl_millinits_to_dbv(1, 500) == 1);
 	assert(wuji_bl_millinits_to_dbv(250000, 500) == 2048U);
 	assert(wuji_bl_millinits_to_dbv(500000, 500) == 0x0FFFU);
+	assert(wuji_bl_slider_to_dbv(0, 500U) == 0U);
+	assert(wuji_bl_slider_to_dbv(-1, 500U) == 0U);
+	assert(wuji_bl_slider_to_dbv(0x4000, 500U) == wuji_bl_nits_to_dbv(35 << 16, 500U));
+	assert(wuji_bl_slider_to_dbv(0x8000, 500U) == wuji_bl_nits_to_dbv(140 << 16, 500U));
+	assert(wuji_bl_slider_to_dbv(0xC000, 500U) == wuji_bl_nits_to_dbv(320 << 16, 500U));
+	assert(wuji_bl_slider_to_dbv(0x10000, 500U) == 0x0FFFU);
+	assert(wuji_bl_slider_to_dbv(0x20000, 500U) == 0x0FFFU);
 	assert(wuji_bl_nits_to_dbv(-65536, 500) == 0);
 	assert(wuji_bl_nits_to_dbv(1, 500) == 1); /* never rounds lit panel down to 0 */
 	assert(wuji_bl_nits_to_dbv(500 << 16, 500) == 0x0FFFU);
