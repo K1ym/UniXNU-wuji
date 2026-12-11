@@ -112,7 +112,18 @@ struct wuji_scmi_transport {
 #define WUJI_TSENS_INVALID_DC         (-1000)
 
 /* Thermal / power hint bits passed in thermal_flags to wuji_cpufreq_gov_step() */
+#define WUJI_THERM_VALID              0x1U
+#define WUJI_THERM_LIMITED            0x2U
+#define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
+
+/* Track A: SM8850 thermal wall tiers (decidegrees C) with hysteresis */
+#define WUJI_THERM_TIER1_ENTER_DC     780  /* >= 78.0 C or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
+#define WUJI_THERM_TIER1_CLEAR_DC     750  /* <= 75.0 C clears tier 1 -> tier 0 */
+#define WUJI_THERM_TIER2_ENTER_DC     840  /* >= 84.0 C -> cap 55% d0 / 42% d1 */
+#define WUJI_THERM_TIER2_CLEAR_DC     810  /* <= 81.0 C clears tier 2 -> tier 1 */
+#define WUJI_THERM_TIER3_ENTER_DC     900  /* >= 90.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
+#define WUJI_THERM_TIER3_CLEAR_DC     860  /* <= 86.0 C clears tier 3 -> tier 2 */
 
 struct wuji_cpufreq_gov {
 	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto (default) */
@@ -130,6 +141,8 @@ struct wuji_cpufreq_gov {
 	uint32_t cur_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t min_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t max_idx[WUJI_SCMI_MAX_DOMAINS];
+	uint8_t  therm_tier;      /* 0=cool, 1=>=78C(<=75C), 2=>=84C(<=81C), 3=>=90C(<=86C) */
+	uint8_t  therm_pad[3];
 };
 
 static inline uint32_t

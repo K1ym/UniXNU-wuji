@@ -5,6 +5,14 @@
     model = "Lenovo Legion Y700 Wuji (TB324ZC)";
     compatible = "lenovo,wuji", "qcom,canoe", "qcom,sm8850";
 
+    // Export /arm-io/wlan in ADT before launchd evaluates wifid's condition.
+    // wuji_wifi_stage2.cpp populates local-mac-address synchronously at boot.
+    wlan {
+        compatible = "qcom,wcn7860";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
     // 12 GiB DDR (androidboot.hwboardid SM8850P_12+256_01), two banks measured on the live device:
     //   low  0x0_8000_0000 .. 0x1_0000_0000   2 GiB  (hypervisor, PIL, TZ and display carve-outs)
     //   high 0x8_8000_0000 .. 0xB_0000_0000  10 GiB

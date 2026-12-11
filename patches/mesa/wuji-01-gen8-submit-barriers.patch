@@ -1,0 +1,33 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 5527b29..c0afd02 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6177,6 +6177,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++   /* Finish write-combined command stream stores on the recording core. */
++   if (CHIP >= A8XX)
++      __asm__ volatile("dsb sy" ::: "memory");
++#endif
++
+    return vk_command_buffer_end(&cmd_buffer->vk);
+ }
+ TU_GENX(tu_EndCommandBuffer);
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 0ad2313..4bba6db 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -2238,6 +2238,11 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+    for (;;) {
+       NativeAdrenoAbiSubmitReply reply = {};
+       const uint64_t began = tu_trace_clock_ns();
++#if defined(__aarch64__)
++      /* Complete stores made on the submitting core before the GPU can fetch. */
++      if (dev->physical_device->info->chip >= A8XX)
++         __asm__ volatile("dsb sy" ::: "memory");
++#endif
+       kern_return_t kr = use_manifest
+          ? dw_call(NativeAdrenoMethodSubmitManifest, &mreq, sizeof(mreq), &reply, sizeof(reply))
+          : dw_call(NativeAdrenoMethodSubmit, &mreq.base, sizeof(mreq.base), &reply, sizeof(reply));

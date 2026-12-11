@@ -31,12 +31,18 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 
 #include "wuji_goodix_proto.h"
 #include "wuji_wifi_proto.h"
 #include "wuji_pcie0_phy_table.h"
+#include "wuji_gcc_arbiter.h"
+#include "wuji_wifi_stage2.h"
+#include "wuji_wifi_net.h"
 
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+extern "C" int wuji_wifi_stage1_probe(void);
+extern "C" int wuji_wifi_stage2_bringup(unsigned mode);
 
 namespace {
 
@@ -203,6 +209,9 @@ struct WifiState {
 	uint32_t      bar0Addr;
 	uint32_t      bar0Size;
 	uint32_t      bar0Word0;
+	uint16_t      epPcieCap;
+	uint16_t      epMsiCap;
+	unsigned      bootMode;
 	int32_t       lastErr;
 	char          lastStage[40];
 };
@@ -596,7 +605,24 @@ bool smmuProgramBypass() {
 	return ufsCensus("after-map", true);
 }
 
+int pcieEnableBusMaster(bool enable) {
+	if (!gWifi.dmCore.va || !gWifi.epCfg.va) return -ENODEV;
+	uint32_t rp = rd32(gWifi.dmCore.va, 0x0004U);
+	uint32_t ep = rd32(gWifi.epCfg.va,  0x0004U);
+	if (enable) {
+		rp |= 0x0006U; /* MEM + Bus Master */
+		ep |= 0x0006U;
+	} else {
+		rp &= ~0x0004U;
+		ep &= ~0x0004U;
+	}
+	wr32(gWifi.dmCore.va, 0x0004U, rp);
+	wr32(gWifi.epCfg.va,  0x0004U, ep);
+	return 0;
+}
+
 void quiesceLocked(const char *reason) {
+	wuji_wifi_stage2_stop(reason);
 	uint32_t d = gWifi.done;
 	if (d == 0U) return;
 	wlog("wuji: wifi: quiesce(%s) done=0x%x\r\n", reason ? reason : "?", d);
@@ -636,8 +662,10 @@ void quiesceLocked(const char *reason) {
 		     rd32(gWifi.gccVote.va, kVotePhyAuxOff & 0xFFFU) & ~(kVotePhyAuxBit & ~gWifi.saved.v18));
 		wr32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU,
 		     rd32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU) & ~(kVoteAggreBits & ~gWifi.saved.v0));
-		wr32(gWifi.gccVote.va, kVotePcie0Off & 0xFFFU,
-		     rd32(gWifi.gccVote.va, kVotePcie0Off & 0xFFFU) & ~((kVotePcie0Bits | kVotePcie0PipeBit) & ~gWifi.saved.v8));
+		uint32_t clearBits = (kVotePcie0Bits | kVotePcie0PipeBit) & ~gWifi.saved.v8;
+		(void)wuji_gcc_52008_mmio_rmw(
+		    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePcie0Off & 0xFFFU)),
+		    WUJI_GCC_OWNER_WIFI, 0U, clearBits, nullptr, nullptr);
 		wr32(gWifi.tcsr.va, 0x44U, gWifi.saved.t0);
 	}
 	if ((d & kDoneGdsc) && gWifi.gccPcie.va) {
@@ -720,7 +748,9 @@ int bringUpLocked() {
 	}
 	gWifi.done |= kDoneClk;
 	wr32(gWifi.tcsr.va, 0x44U, gWifi.saved.t0 | 1U);
-	wr32(gWifi.gccVote.va, kVotePcie0Off & 0xFFFU, gWifi.saved.v8 | kVotePcie0Bits);
+	(void)wuji_gcc_52008_mmio_rmw(
+	    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePcie0Off & 0xFFFU)),
+	    WUJI_GCC_OWNER_WIFI, kVotePcie0Bits, 0U, &gWifi.saved.v8, nullptr);
 	wr32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU, gWifi.saved.v0 | kVoteAggreBits);
 	wr32(gWifi.gccVote.va, kVotePhyAuxOff & 0xFFFU, gWifi.saved.v18 | kVotePhyAuxBit);
 	IODelay(1000);
@@ -802,7 +832,9 @@ int bringUpLocked() {
 		if (kWujiPcie0PhySeq[i].delay_us) IODelay(kWujiPcie0PhySeq[i].delay_us);
 	}
 	wr32(gWifi.gccPcie.va, kPcie0PipeMux - kGccPcieWinBase, 0U);
-	wr32(gWifi.gccVote.va, kVotePcie0Off & 0xFFFU, rd32(gWifi.gccVote.va, kVotePcie0Off & 0xFFFU) | kVotePcie0PipeBit);
+	(void)wuji_gcc_52008_mmio_rmw(
+	    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePcie0Off & 0xFFFU)),
+	    WUJI_GCC_OWNER_WIFI, kVotePcie0PipeBit, 0U, nullptr, nullptr);
 	wr32(gWifi.gccPcie.va, kPcie0PhyNocsrBcrOff - kGccPcieWinBase, 0U);
 	wr32(gWifi.phy.va, WUJI_PCIE0_PHY_SW_RESET_OFF, rd32(gWifi.phy.va, WUJI_PCIE0_PHY_SW_RESET_OFF) & ~1U);
 	wr32(gWifi.phy.va, WUJI_PCIE0_PHY_START_OFF, rd32(gWifi.phy.va, WUJI_PCIE0_PHY_START_OFF) | 3U);
@@ -883,6 +915,18 @@ int bringUpLocked() {
 		quiesceLocked("ep-id-mismatch");
 		return -10;
 	}
+	gWifi.epPcieCap = 0U;
+	gWifi.epMsiCap  = 0U;
+	{
+		uint8_t capPtr = static_cast<uint8_t>(rd32(gWifi.epCfg.va, 0x34U) & 0xFCU);
+		for (unsigned hop = 0U; capPtr >= 0x40U && hop < 48U; ++hop) {
+			uint32_t hdr = rd32(gWifi.epCfg.va, capPtr);
+			uint8_t id = static_cast<uint8_t>(hdr & 0xFFU);
+			if (id == 0x10U && gWifi.epPcieCap == 0U) gWifi.epPcieCap = capPtr;
+			if (id == 0x05U && gWifi.epMsiCap  == 0U) gWifi.epMsiCap  = capPtr;
+			capPtr = static_cast<uint8_t>((hdr >> 8) & 0xFCU);
+		}
+	}
 
 	gWifi.saved.bar0  = rd32(gWifi.epCfg.va, 0x0010U);
 	gWifi.saved.bar1  = rd32(gWifi.epCfg.va, 0x0014U);
@@ -943,10 +987,11 @@ int bringUpLocked() {
 }
 
 void wifiBootWork(thread_call_param_t, thread_call_param_t) {
-	IOLock *l = getLock();
-	if (l) IOLockLock(l);
-	(void)bringUpLocked();
-	if (l) IOLockUnlock(l);
+	if (gWifi.bootMode == 1U) {
+		(void)wuji_wifi_stage1_probe();
+	} else if (gWifi.bootMode >= 2U) {
+		(void)wuji_wifi_stage2_bringup(gWifi.bootMode);
+	}
 }
 
 }  // namespace
@@ -957,6 +1002,30 @@ extern "C" int wuji_wifi_stage1_probe(void) {
 	int rc = bringUpLocked();
 	if (l) IOLockUnlock(l);
 	return rc;
+}
+
+extern "C" int wuji_wifi_stage2_bringup(unsigned mode) {
+	if (mode < WUJI_WIFI_MODE_STAGE2) return -EINVAL;
+	IOLock *l = getLock();
+	if (l) IOLockLock(l);
+	int rc = (gWifi.epId == WUJI_WCN7860_EP_ID && gWifi.bar0.va && gWifi.dmCore.va)
+	             ? 0 : bringUpLocked();
+	struct wuji_wifi_pcie_handoff ho{};
+	if (rc == 0) {
+		ho.dm_core_va        = gWifi.dmCore.va;
+		ho.ep_cfg_va         = gWifi.epCfg.va;
+		ho.bar0_va           = gWifi.bar0.va;
+		ho.bar0_size         = gWifi.bar0Size;
+		ho.device_id         = static_cast<uint16_t>(gWifi.epId >> 16);
+		ho.ep_pcie_cap       = gWifi.epPcieCap;
+		ho.ep_msi_cap        = gWifi.epMsiCap;
+		ho.smmu_slot         = gWifi.smmuPlan.slot;
+		ho.smmu_bank         = gWifi.smmuPlan.bank;
+		ho.enable_bus_master = pcieEnableBusMaster;
+	}
+	if (l) IOLockUnlock(l);
+	if (rc != 0) return rc;
+	return wuji_wifi_stage2_start(mode, &ho);
 }
 
 extern "C" void wuji_wifi_stage1_quiesce(const char *reason) {
@@ -977,14 +1046,25 @@ extern "C" size_t wuji_wifi_format_status(char *buf, size_t len) {
 	    gWifi.lnkSta & 0xFU, (gWifi.lnkSta >> 4) & 0x3FU, gWifi.linkMs,
 	    gWifi.epId, gWifi.bar0Addr, gWifi.bar0Size, gWifi.bar0Word0,
 	    gWifi.smmuPlan.slot, gWifi.smmuPlan.bank);
-	return (r > 0) ? ((size_t)r < len ? (size_t)r : len - 1U) : 0U;
+	size_t used = (r > 0) ? ((size_t)r < len ? (size_t)r : len - 1U) : 0U;
+	if (used + 16U < len) {
+		used += wuji_wifi_stage2_format_status(buf + used, len - used);
+	}
+	if (used + 16U < len) {
+		used += wuji_wifi_net_format_status(buf + used, len - used);
+	}
+	return used;
 }
 
 extern "C" void wuji_wifi_init(void) {
 	unsigned mode = 0U;
 	PE_parse_boot_argn("wuji-wifi", &mode, sizeof(mode));
 	if (mode == 0U) return;
+	if (mode >= WUJI_WIFI_MODE_STAGE3) {
+		wuji_wifi_stage2_publish_mac_early();
+	}
 	if (__atomic_exchange_n(&gWifi.bootSched, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+	gWifi.bootMode = mode;
 	gWifi.bootCall = thread_call_allocate(wifiBootWork, nullptr);
 	if (gWifi.bootCall) {
 		uint64_t dl = 0;

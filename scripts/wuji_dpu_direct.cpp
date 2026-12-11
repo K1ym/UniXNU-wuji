@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8850 (Lenovo Legion Y700 Wuji / TB324ZC) DPU 13.0 Zero-Copy Direct Scanout + 120 Hz Autoref.
+// SM8850 (Lenovo Legion Y700 Wuji / TB324ZC) DPU 13.0 Zero-Copy Direct Scanout, 120 Hz Autoref,
+// and Command-Mode Hardware VBlank IRQ (INTF_1_TEAR_INTR on GICv3 SPI 83 / INTID 115).
 // fix15:
 //   - Decouple 120 Hz INTF1 TEAR_AUTOREF unlock (0x80000002 -> 0x80000001) so it works whenever
 //     dpu-scanout>=1 and dpu-autoref=1, even without SMMU direct scanout.
@@ -8,9 +9,14 @@
 //     T0SZ=28 / ASID=0 / L1[3] 1 GiB identity block + L1[2] 4x32 MiB L2/L3 slots, use
 //     CB_TLBIASID (0x610) + CB_TLBSYNC (0x7F0)=1 (NEVER CB_TLBIALL 0x618!), verify SCTLR
 //     readback, then atomically switch S2CR[smrIdx] -> newBank (1-write atomic rollback to CB2).
+// Track A:
+//   - SM8850 DPU 13.0 command-mode VBlank IRQ (INTF_1_TEAR_INTR at MDSS+0x18F800/804/808,
+//     GICv3 SPI 83 / INTID 115 level-high) with full unused-source sanitization, TEAR_RD_PTR_IRQ_CFG
+//     validation, lock-free seqlock snapshot, sleep/wake masking, and 64-spurious storm guard.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -20,6 +26,13 @@
 extern "C" {
 __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 void adreno830_dcvs_vsync(void);
+uint64_t mach_continuous_time(void);
+
+/* Exact C prototypes exported by UniXNU-27/drivers/ArmCpu/ArmCpu.cpp */
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+uint64_t armcpu_spi_count(uint32_t intid);
 
 volatile uint32_t native_ufs_dpu_state = 0U;
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -31,6 +44,11 @@ bool     wuji_dpu_faulted(void);
 uint32_t wuji_dpu_vig0_addr(void);
 uint32_t wuji_dpu_panel_iova(void);
 uint32_t wuji_dpu_panel_stride(void);
+int      wuji_dpu_vsync_irq_start(void (*cb)(void *), void *ctx, uint32_t mode);
+void     wuji_dpu_vsync_irq_stop(void);
+void     wuji_dpu_vsync_irq_set_sleep(bool sleeping);
+bool     wuji_dpu_vsync_irq_active(void);
+bool     wuji_dpu_vsync_irq_snapshot(struct wuji_dpu_vsync_snap *out);
 size_t   wuji_dpu_format_diag(char *buf, size_t cap);
 }
 
@@ -47,6 +65,14 @@ bool mapMmio(MapWin &w, uint64_t pa, uint64_t sz) {
 	if (m) m->release();
 	w.va = w.map ? static_cast<uintptr_t>(w.map->getVirtualAddress()) : 0;
 	return w.va != 0;
+}
+
+void unmapMmio(MapWin &w) {
+	if (w.map) {
+		w.map->release();
+		w.map = nullptr;
+	}
+	w.va = 0;
 }
 
 inline uint32_t rd(uintptr_t b, uint32_t o) {
@@ -97,6 +123,22 @@ struct WujiDpuState {
 	char      status[256] = "not-started";
 	char      census[384] = "";
 } gDpu;
+
+struct WujiVsyncIrqState {
+	void (*cb)(void *) = nullptr;
+	void *ctx = nullptr;
+	uint64_t ticksPerSec = 19200000ULL;
+	uint32_t mode = WUJI_DPU_VSYNC_MODE_OFF;
+	uint32_t targetMask = 0U;
+	uint32_t attachRb = 0U;
+	uint64_t attachRouter = 0ULL;
+	uint32_t spiAttached = 0U;
+	uint32_t enabled = 0U;
+	uint32_t sleeping = 0U;
+	uint32_t isrActive = 0U;
+	uint32_t seq = 0U;
+	struct wuji_dpu_vsync_stats stats = {};
+} gVsyncIrq;
 
 static const uint32_t kVigRec0[2] = { WUJI_DPU_VIG0_REC0, WUJI_DPU_VIG1_REC0 };
 
@@ -204,6 +246,134 @@ void maybeUnlockAutoref120(void) {
 	}
 }
 
+void sanitizeStrayDsi(uint64_t pa, unsigned idx) {
+	MapWin dsi;
+	if (!mapMmio(dsi, pa, WUJI_DPU_DSI_SIZE)) {
+		wuji_boot_log("wuji-vsync-irq: stray DSI%u map failed (pa=0x%llx)\r\n",
+		    idx, (unsigned long long)pa);
+		return;
+	}
+	const uint32_t before = rd(dsi.va, WUJI_DPU_DSI_INT_CTRL_OFF);
+	wr(dsi.va, WUJI_DPU_DSI_ERR_INT_MASK0_OFF, 0xFFFFFFFFU);
+	wr(dsi.va, WUJI_DPU_DSI_INT_CTRL_OFF, WUJI_DPU_DSI_INT_CTRL_W1C_MASK);
+	wr(dsi.va, WUJI_DPU_DSI_INT_CTRL_OFF, 0U);
+	const uint32_t after = rd(dsi.va, WUJI_DPU_DSI_INT_CTRL_OFF);
+	unmapMmio(dsi);
+	wuji_boot_log("wuji-vsync-irq: sanitized stray DSI%u INT_CTRL 0x%x->0x%x\r\n",
+	    idx, before, after);
+}
+
+void sanitizeMdssIrqs(uintptr_t mdssVa, uint32_t initMdssSt) {
+	/* Mask every unused MDP / MDP2 / HIST / INTF0..3 / INTF_TEAR source first. */
+	wr(mdssVa, WUJI_DPU_MDP_INTR_EN, 0U);
+	wr(mdssVa, WUJI_DPU_MDP_INTR2_EN, 0U);
+	wr(mdssVa, WUJI_DPU_MDP_HIST_INTR_EN, 0U);
+	for (uint32_t i = 0U; i < WUJI_DPU_INTF_COUNT; ++i) {
+		const uint32_t io = WUJI_DPU_INTF_BASE + i * WUJI_DPU_INTF_STEP;
+		wr(mdssVa, io + WUJI_DPU_INTF_INTR_EN_OFF, 0U);
+	}
+	wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+	wr(mdssVa, WUJI_DPU_INTF2_TEAR_INTR_EN, 0U);
+
+	/* W1C clear all pending status bits across MDP / MDP2 / HIST / INTF0..3 / INTF_TEAR. */
+	wr(mdssVa, WUJI_DPU_MDP_INTR_CLEAR, 0xFFFFFFFFU);
+	wr(mdssVa, WUJI_DPU_MDP_INTR2_CLEAR, 0xFFFFFFFFU);
+	wr(mdssVa, WUJI_DPU_MDP_HIST_INTR_CLEAR, 0xFFFFFFFFU);
+	for (uint32_t i = 0U; i < WUJI_DPU_INTF_COUNT; ++i) {
+		const uint32_t io = WUJI_DPU_INTF_BASE + i * WUJI_DPU_INTF_STEP;
+		wr(mdssVa, io + WUJI_DPU_INTF_INTR_CLR_OFF, 0xFFFFFFFFU);
+	}
+	wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_CLR, 0xFFFFFFFFU);
+	wr(mdssVa, WUJI_DPU_INTF2_TEAR_INTR_CLR, 0xFFFFFFFFU);
+
+	/* Only map DSI0/DSI1 controllers if UEFI left stray DSI summary bits asserted. */
+	if ((initMdssSt & WUJI_DPU_MDSS_HW_INTR_DSI0) != 0U) {
+		sanitizeStrayDsi(WUJI_DPU_DSI0_PA, 0U);
+	}
+	if ((initMdssSt & WUJI_DPU_MDSS_HW_INTR_DSI1) != 0U) {
+		sanitizeStrayDsi(WUJI_DPU_DSI1_PA, 1U);
+	}
+}
+
+/* Primary GICv3 SPI 83 (INTID 115) ISR: O(1), zero locks, zero allocations, zero IOLog. */
+void wujiMdssVsyncIsr(void *) {
+	__atomic_fetch_add(&gVsyncIrq.isrActive, 1U, __ATOMIC_ACQ_REL);
+
+	const uintptr_t mdssVa = gDpu.mdss.va;
+	if (!mdssVa ||
+	    __atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) == 0U ||
+	    __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) != 0U ||
+	    __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) != 0U) {
+		if (mdssVa) {
+			wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+		}
+		(void)armcpu_spi_mask(WUJI_DPU_MDSS_INTID, true);
+		__atomic_fetch_sub(&gVsyncIrq.isrActive, 1U, __ATOMIC_RELEASE);
+		return;
+	}
+
+	const uint32_t tearSt = rd(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_ST);
+	if (tearSt != 0U) {
+		wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_CLR, tearSt);
+	}
+
+	uint64_t absNow = 0ULL;
+	uint64_t contNow = 0ULL;
+	uint32_t frame = 0U;
+	uint32_t rdptr = 0U;
+	if ((tearSt & gVsyncIrq.targetMask) != 0U) {
+		absNow  = mach_absolute_time();
+		contNow = mach_continuous_time();
+		frame   = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_INTF_FRAMES);
+		rdptr   = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RDPTR) & 0xFFFFU;
+	}
+
+	/* Even/odd seqlock write around stats update for lock-free workloop snapshot reads. */
+	__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_ACQ_REL);
+	const enum wuji_dpu_vsync_isr_action act = wuji_dpu_vsync_stats_step(
+	    &gVsyncIrq.stats, tearSt, absNow, contNow, gVsyncIrq.ticksPerSec, frame, rdptr);
+	__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_RELEASE);
+
+	if (act == WUJI_DPU_VSYNC_ACT_VBLANK) {
+		void (*cb)(void *) = __atomic_load_n(&gVsyncIrq.cb, __ATOMIC_ACQUIRE);
+		if (cb) {
+			cb(gVsyncIrq.ctx);
+		}
+	} else if (act == WUJI_DPU_VSYNC_ACT_SPURIOUS) {
+		/* Acknowledge any unexpected sibling MDP/INTF status bits on shared level-high SPI 83. */
+		const uint32_t st1 = rd(mdssVa, WUJI_DPU_MDP_INTR_STATUS);
+		if (st1 != 0U) wr(mdssVa, WUJI_DPU_MDP_INTR_CLEAR, st1);
+		const uint32_t st2 = rd(mdssVa, WUJI_DPU_MDP_INTR2_STATUS);
+		if (st2 != 0U) wr(mdssVa, WUJI_DPU_MDP_INTR2_CLEAR, st2);
+		const uint32_t sth = rd(mdssVa, WUJI_DPU_MDP_HIST_INTR_STATUS);
+		if (sth != 0U) wr(mdssVa, WUJI_DPU_MDP_HIST_INTR_CLEAR, sth);
+		const uint32_t sti1 = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_INTF_INTR_ST_OFF);
+		if (sti1 != 0U) wr(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_INTF_INTR_CLR_OFF, sti1);
+		const uint32_t stt2 = rd(mdssVa, WUJI_DPU_INTF2_TEAR_INTR_ST);
+		if (stt2 != 0U) wr(mdssVa, WUJI_DPU_INTF2_TEAR_INTR_CLR, stt2);
+	} else if (act == WUJI_DPU_VSYNC_ACT_STORM) {
+		wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+		wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_CLR, 0xFFFFFFFFU);
+		(void)armcpu_spi_mask(WUJI_DPU_MDSS_INTID, true);
+		__atomic_store_n(&gVsyncIrq.enabled, 0U, __ATOMIC_RELEASE);
+		void (*cb)(void *) = __atomic_load_n(&gVsyncIrq.cb, __ATOMIC_ACQUIRE);
+		if (cb) {
+			cb(gVsyncIrq.ctx);
+		}
+	}
+
+	__atomic_fetch_sub(&gVsyncIrq.isrActive, 1U, __ATOMIC_RELEASE);
+}
+
+void drainVsyncIsr(void) {
+	for (int i = 0; i < 200; ++i) {
+		if (__atomic_load_n(&gVsyncIrq.isrActive, __ATOMIC_ACQUIRE) == 0U) {
+			break;
+		}
+		IODelay(10);
+	}
+}
+
 } /* namespace */
 
 extern "C" bool
@@ -218,8 +388,8 @@ wuji_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32
 	gDpu.height = height;
 	gDpu.stride = stride;
 
-	if (!mapMmio(gDpu.mdss, WUJI_DPU_MDSS_PA, WUJI_DPU_MDSS_SIZE) ||
-	    !mapMmio(gDpu.smmu, WUJI_DPU_SMMU_PA, WUJI_DPU_SMMU_SIZE)) {
+	if ((!gDpu.mdss.va && !mapMmio(gDpu.mdss, WUJI_DPU_MDSS_PA, WUJI_DPU_MDSS_SIZE)) ||
+	    (!gDpu.smmu.va && !mapMmio(gDpu.smmu, WUJI_DPU_SMMU_PA, WUJI_DPU_SMMU_SIZE))) {
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:mmio-map");
 		wuji_boot_log("wuji-dpu: REFUSED MMIO map failed\r\n");
 		return false;
@@ -507,7 +677,9 @@ wuji_dpu_flip(uint32_t iova, uint32_t stride)
 	if (!gDpu.live || wuji_dpu_faulted()) return false;
 	writePipesAndFlush(iova, stride ? stride : gDpu.stride);
 	gDpu.flips++;
-	adreno830_dcvs_vsync();
+	if (!wuji_dpu_vsync_irq_active()) {
+		adreno830_dcvs_vsync();
+	}
 	return true;
 }
 
@@ -546,12 +718,200 @@ wuji_dpu_panel_stride(void)
 	return gDpu.stride;
 }
 
+extern "C" int
+wuji_dpu_vsync_irq_start(void (*cb)(void *), void *ctx, uint32_t mode)
+{
+	const uint32_t mask = wuji_dpu_vsync_mode_mask(mode);
+	if (mask == 0U) {
+		return -2;
+	}
+	if (__atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U) {
+		wuji_dpu_vsync_irq_stop();
+	}
+	if (!gDpu.mdss.va && !mapMmio(gDpu.mdss, WUJI_DPU_MDSS_PA, WUJI_DPU_MDSS_SIZE)) {
+		wuji_boot_log("wuji-vsync-irq: MDSS MMIO map failed\r\n");
+		return -1;
+	}
+
+	uint64_t freq = 0ULL;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	if (freq == 0ULL) {
+		freq = 19200000ULL;
+	}
+
+	const uintptr_t mdssVa = gDpu.mdss.va;
+	const uint32_t initMdssSt = rd(mdssVa, WUJI_DPU_MDSS_HW_INTR_STATUS);
+	const uint32_t initTearSt = rd(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_ST);
+	const uint32_t teEn       = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_EN);
+	const uint32_t rdPtrCfg0  = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG);
+	const uint32_t wrPtrCfg0  = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_WR_PTR_IRQ_CFG);
+	const uint32_t arReg      = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_AUTOREF);
+
+	/* Mask & clear all unused MDP/MDP2/HIST/INTF/TEAR/stray-DSI sources before arming SPI 83. */
+	sanitizeMdssIrqs(mdssVa, initMdssSt);
+
+	uint32_t rdPtrCfg1 = rdPtrCfg0;
+	if (mode == WUJI_DPU_VSYNC_MODE_RD_PTR) {
+		const uint32_t wantCfg = wuji_dpu_vsync_rdptr_cfg_sanitize(
+		    rdPtrCfg0, gDpu.height ? gDpu.height : 2560U);
+		if (wantCfg != rdPtrCfg0) {
+			wr(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG, wantCfg);
+			rdPtrCfg1 = rd(mdssVa, WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG);
+		}
+	}
+
+	__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_ACQ_REL);
+	wuji_dpu_vsync_stats_init(&gVsyncIrq.stats, mode, WUJI_DPU_VSYNC_IRQ_STORM_LIMIT);
+	gVsyncIrq.ticksPerSec = freq;
+	gVsyncIrq.mode        = mode;
+	gVsyncIrq.targetMask  = mask;
+	gVsyncIrq.ctx         = ctx;
+	__atomic_store_n(&gVsyncIrq.cb, cb, __ATOMIC_RELEASE);
+	__atomic_store_n(&gVsyncIrq.sleeping, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&gVsyncIrq.enabled, 1U, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_RELEASE);
+
+	wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_CLR, 0xFFFFFFFFU);
+	wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, mask);
+
+	IOReturn rc = kIOReturnSuccess;
+	if (gVsyncIrq.spiAttached == 0U) {
+		uint32_t rb = 0U;
+		uint64_t router = 0ULL;
+		rc = armcpu_spi_attach(WUJI_DPU_MDSS_INTID, false, &wujiMdssVsyncIsr, nullptr, &rb, &router);
+		if (rc != kIOReturnSuccess) {
+			wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+			__atomic_store_n(&gVsyncIrq.enabled, 0U, __ATOMIC_RELEASE);
+			wuji_boot_log("wuji-vsync-irq: attach FAILED rc=0x%x intid=%u mode=%u mask=0x%x\r\n",
+			    (unsigned)rc, WUJI_DPU_MDSS_INTID, mode, mask);
+			return (int)rc;
+		}
+		gVsyncIrq.spiAttached  = 1U;
+		gVsyncIrq.attachRb     = rb;
+		gVsyncIrq.attachRouter = router;
+	} else {
+		rc = armcpu_spi_mask(WUJI_DPU_MDSS_INTID, false);
+		if (rc != kIOReturnSuccess) {
+			wr(mdssVa, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+			__atomic_store_n(&gVsyncIrq.enabled, 0U, __ATOMIC_RELEASE);
+			wuji_boot_log("wuji-vsync-irq: unmask FAILED rc=0x%x intid=%u mode=%u\r\n",
+			    (unsigned)rc, WUJI_DPU_MDSS_INTID, mode);
+			return (int)rc;
+		}
+	}
+
+	wuji_boot_log("wuji-vsync-irq: attach rc=0 intid=%u rb=0x%x router=0x%llx mode=%u mask=0x%x "
+	              "mdss=0x%x tear_st=0x%x te_en=0x%x rd_cfg=%u->%u wr_cfg=%u ar=0x%x\r\n",
+	    WUJI_DPU_MDSS_INTID, gVsyncIrq.attachRb, (unsigned long long)gVsyncIrq.attachRouter,
+	    mode, mask, initMdssSt, initTearSt, teEn, rdPtrCfg0, rdPtrCfg1, wrPtrCfg0, arReg);
+	return 0;
+}
+
+extern "C" void
+wuji_dpu_vsync_irq_stop(void)
+{
+	__atomic_store_n(&gVsyncIrq.enabled, 0U, __ATOMIC_RELEASE);
+	if (gDpu.mdss.va) {
+		wr(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+		wr(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_CLR, 0xFFFFFFFFU);
+	}
+	if (gVsyncIrq.spiAttached != 0U) {
+		(void)armcpu_spi_mask(WUJI_DPU_MDSS_INTID, true);
+	}
+	drainVsyncIsr();
+	__atomic_store_n(&gVsyncIrq.cb, static_cast<void (*)(void *)>(nullptr), __ATOMIC_RELEASE);
+	gVsyncIrq.ctx = nullptr;
+}
+
+extern "C" void
+wuji_dpu_vsync_irq_set_sleep(bool sleeping)
+{
+	if (gVsyncIrq.spiAttached == 0U || !gDpu.mdss.va) {
+		return;
+	}
+	if (sleeping) {
+		__atomic_store_n(&gVsyncIrq.sleeping, 1U, __ATOMIC_RELEASE);
+		wr(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_EN, 0U);
+		(void)armcpu_spi_mask(WUJI_DPU_MDSS_INTID, true);
+		drainVsyncIsr();
+		return;
+	}
+	if (__atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U &&
+	    __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U &&
+	    gVsyncIrq.targetMask != 0U) {
+		__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_ACQ_REL);
+		wuji_dpu_vsync_stats_on_wake(&gVsyncIrq.stats);
+		__atomic_fetch_add(&gVsyncIrq.seq, 1U, __ATOMIC_RELEASE);
+		wr(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_CLR, 0xFFFFFFFFU);
+		wr(gDpu.mdss.va, WUJI_DPU_INTF1_TEAR_INTR_EN, gVsyncIrq.targetMask);
+		__atomic_store_n(&gVsyncIrq.sleeping, 0U, __ATOMIC_RELEASE);
+		(void)armcpu_spi_mask(WUJI_DPU_MDSS_INTID, false);
+	} else {
+		__atomic_store_n(&gVsyncIrq.sleeping, 0U, __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" bool
+wuji_dpu_vsync_irq_active(void)
+{
+	return __atomic_load_n(&gVsyncIrq.enabled, __ATOMIC_ACQUIRE) != 0U &&
+	       __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) == 0U &&
+	       __atomic_load_n(&gVsyncIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U;
+}
+
+extern "C" bool
+wuji_dpu_vsync_irq_snapshot(struct wuji_dpu_vsync_snap *out)
+{
+	if (!out) return false;
+	if (gVsyncIrq.mode == WUJI_DPU_VSYNC_MODE_OFF) {
+		wuji_dpu_vsync_stats_to_snap(nullptr, out);
+		return false;
+	}
+	for (unsigned tries = 0U; tries < 64U; ++tries) {
+		const uint32_t s0 = __atomic_load_n(&gVsyncIrq.seq, __ATOMIC_ACQUIRE);
+		if ((s0 & 1U) != 0U) {
+			__asm__ volatile("yield" ::: "memory");
+			continue;
+		}
+		struct wuji_dpu_vsync_snap tmp;
+		wuji_dpu_vsync_stats_to_snap(&gVsyncIrq.stats, &tmp);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		const uint32_t s1 = __atomic_load_n(&gVsyncIrq.seq, __ATOMIC_ACQUIRE);
+		if (s0 == s1) {
+			*out = tmp;
+			return true;
+		}
+	}
+	wuji_dpu_vsync_stats_to_snap(&gVsyncIrq.stats, out);
+	return true;
+}
+
 extern "C" size_t
 wuji_dpu_format_diag(char *buf, size_t cap)
 {
 	if (!buf || cap < 64U) return 0U;
+	size_t used = 0U;
 	int n = snprintf(buf, cap,
 	    "  DIRECT-DPU13 %s flips=%u faults=%u | %s\r\n",
 	    gDpu.status, gDpu.flips, gDpu.faults, gDpu.census);
-	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+	if (n > 0) {
+		used = ((size_t)n < cap) ? (size_t)n : cap - 1U;
+	}
+	if (used + 32U < cap) {
+		struct wuji_dpu_vsync_snap snap = {};
+		(void)wuji_dpu_vsync_irq_snapshot(&snap);
+		const unsigned en = wuji_dpu_vsync_irq_active() ? 1U : 0U;
+		const unsigned sl = __atomic_load_n(&gVsyncIrq.sleeping, __ATOMIC_ACQUIRE) ? 1U : 0U;
+		const uint64_t spiCnt = (gVsyncIrq.spiAttached != 0U) ? armcpu_spi_count(WUJI_DPU_MDSS_INTID) : 0ULL;
+		int m = snprintf(buf + used, cap - used,
+		    "  VSYNC-IRQ en=%u mode=%u sleep=%u cnt=%llu spi=%llu spurious=%u dt_last=%u dt_min=%u dt_max=%u storm=%u\r\n",
+		    en, gVsyncIrq.mode, sl,
+		    (unsigned long long)snap.count, (unsigned long long)spiCnt,
+		    snap.spurious, snap.dt_last_us, snap.dt_min_us, snap.dt_max_us, snap.storm_tripped);
+		if (m > 0) {
+			const size_t rem = cap - used;
+			used += ((size_t)m < rem) ? (size_t)m : rem - 1U;
+		}
+	}
+	return used;
 }

@@ -196,7 +196,9 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_DISP_DIAG     = 20, /* disp: pure software display/format/retire/TE stats (ZERO DPU MMIO!) */
 	WUJI_CMD_BOOT_LOG      = 21, /* log: dump sticky 16 KiB early-boot wuji: driver log */
 	WUJI_CMD_SET_EDGE      = 22, /* edge <0..100>: live-tune bottom FromEdgeTip px (0=off for Dock test!) */
-	WUJI_CMD_WIFI          = 23  /* wifi / 'wifi 1' / 'wifi 0': WCN7860 Stage 1 status/probe/quiesce */
+	WUJI_CMD_WIFI          = 23, /* wifi / 0|1|2|3|scan: WCN7860 status/quiesce/Stage1/Stage2a/Stage2b/scan */
+	WUJI_CMD_VIB           = 24, /* vib / 'vib <pattern|l|r|lr|test|stop|custom:...>' */
+	WUJI_CMD_ROT           = 25  /* rot/ori / 'rot <0|1|2|3|off>' */
 };
 
 struct wuji_usb_cmd_result {
@@ -204,6 +206,7 @@ struct wuji_usb_cmd_result {
 	int32_t                arg0;
 	int32_t                arg1;
 	int32_t                arg2;
+	char                   text[40];
 };
 
 struct wuji_usb_cmd_parser {

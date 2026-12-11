@@ -1,0 +1,92 @@
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index c1b578e..d3d517d 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3485,14 +3485,14 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+    } else if (is_swapped_format<CHIP>(src_format,
+                                       src_image->layout[0].is_mutable) ||
+               is_swapped_format<CHIP>(dst_format,
+-                                      src_image->layout[0].is_mutable)) {
++                                      dst_image->layout[0].is_mutable)) {
+       /* If either format has a non-identity swap, then we can't copy
+        * to/from it.
+        */
+       use_staging_blit = true;
+    } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
+       src_format = dst_format;
+-   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
++   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
+       dst_format = src_format;
+    } else {
+       /* Both formats use UBWC and so neither can be reinterpreted.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index a2a1823..8f4a02e 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6687,7 +6687,24 @@ vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
+          mask |= TU_ACCESS_UCHE_INCOHERENT_READ;
+       else
+          mask |= TU_ACCESS_UCHE_READ;
+-      mask |= TU_ACCESS_CCHE_READ;
++      /* Only invalidate CCHE when constant/uniform/legacy/input/vertex reads are requested;
++       * pure sampled/storage shader reads (compute blur chains) go through UCHE alone. */
++      if (gfx_read_access(flags, stages,
++                          VK_ACCESS_2_INDEX_READ_BIT |
++                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
++                          VK_ACCESS_2_UNIFORM_READ_BIT |
++                          VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++                          VK_ACCESS_2_SHADER_READ_BIT |
++                          VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
++                          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
++                          VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
++                          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
++                          SHADER_STAGES)) {
++         mask |= TU_ACCESS_CCHE_READ;
++      }
+    }
+ 
+    if (gfx_read_access(flags, stages,
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 6356dd6..dda55c0 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -520,10 +520,34 @@ format_list_ubwc_possible(struct tu_device *dev,
+ {
+    /* If there is no format list, we may have to assume that a
+     * UBWC-incompatible format may be used.
+-    * TODO: limit based on compatiblity class
++    * On A830+ (ubwc_all_formats_compatible), standalone (non-aliased, single-plane,
++    * >=16 bpp uncompressed) mutable color images such as Metal PixelFormatView
++    * render targets remain UBWC-compatible across their standard view formats
++    * (opt-out via TU_MUTABLE_UBWC=0).
+     */
+-   if (!fmt_list || !fmt_list->viewFormatCount)
++   if (!fmt_list || !fmt_list->viewFormatCount) {
++      static const bool mutable_ubwc = []() {
++         const char *v = getenv("TU_MUTABLE_UBWC");
++         return !v || strcmp(v, "0") != 0;
++      }();
++      if (mutable_ubwc &&
++          dev->physical_device->info->props.ubwc_all_formats_compatible &&
++          !(create_info->flags & (VK_IMAGE_CREATE_ALIAS_BIT |
++                                  VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) &&
++          !vk_format_is_compressed(create_info->format) &&
++          vk_format_get_plane_count(create_info->format) == 1 &&
++          vk_format_get_blocksizebits(create_info->format) >= 16 &&
++          create_info->format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
++          create_info->format != VK_FORMAT_R64_UINT &&
++          create_info->format != VK_FORMAT_R64_SINT &&
++          ubwc_possible(dev, create_info->format, create_info->imageType,
++                        create_info->flags, create_info->usage,
++                        create_info->usage, dev->physical_device->info,
++                        create_info->samples, create_info->mipLevels,
++                        dev->use_z24uint_s8uint))
++         return true;
+       return false;
++   }
+ 
+    for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+       if (!ubwc_possible(dev, fmt_list->pViewFormats[i],

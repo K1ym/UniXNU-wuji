@@ -197,53 +197,58 @@ run_case(uint32_t ver, bool idx_mode, bool has_fc)
 
 	struct wuji_cpufreq_gov gov;
 	wuji_cpufreq_gov_init(&gov, 2U, doms, ndom);
+	assert(gov.therm_tier == 0U);
 	uint32_t want[2] = { 0, 0 };
 
-	/* fix16: Touch boost uses cool interactive ceiling (72% d0, 58% d1), not 100% 4.74 GHz */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 1000ULL, 1U, 0U, 500, 1U, want);
-	assert(want[0] == 10U && want[1] == 8U && gov.boost_count == 1U);
+	/* Touch boost uses cool interactive ceiling (72% d0, 58% d1) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 1000ULL, 1U, 0U, 500, WUJI_THERM_VALID, want);
+	assert(want[0] == 10U && want[1] == 8U && gov.boost_count == 1U && gov.therm_tier == 0U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* Still held across 1500 ms inertial scroll fling window (fix17) */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2400ULL, 1U, 0U, 500, 1U, want);
+	/* Still held across full 1500 ms inertial scroll fling window */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2400ULL, 1U, 0U, 500, WUJI_THERM_VALID, want);
+	assert(want[0] == 10U && want[1] == 8U);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2500ULL, 1U, 0U, 500, WUJI_THERM_VALID, want);
 	assert(want[0] == 10U && want[1] == 8U);
 
 	/* Gentle step-down after 1500 ms touch hold expires (even with 12 Hz idle Clock widget submits!) */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL, 1U, 3U, 500, 1U, want);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL, 1U, 3U, 500, WUJI_THERM_VALID, want);
 	assert(want[0] == 9U && want[1] == 7U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	for (uint32_t k = 1U; k <= 12U; k++) {
-		wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, WUJI_THERM_VALID, want);
 		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	}
 	assert(want[0] == gov.min_idx[0] && want[1] == gov.min_idx[1] && gov.min_idx[0] <= 4U);
 
 	/* Moderate GPU burst (60 Hz = 48 submits / 800 ms, < 75 Hz) boosts to cool UI animation tier (65%/52%) */
 	gov.cur_idx[0] = 4U; gov.cur_idx[1] = 4U;
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6500ULL, 1U, 87U, 550, 1U, want);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6500ULL, 1U, 87U, 550, WUJI_THERM_VALID, want);
 	assert(want[0] == 9U && want[1] == 7U);
 
-	/* Heavy GPU burst (80 Hz = 8 submits / 100 ms, >= 75 Hz) while cool (< 68 C) boosts to 82%/70% */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6600ULL, 1U, 95U, 550, 1U, want);
-	assert(want[0] == 12U && want[1] == 10U);
+	/* Heavy GPU burst (80 Hz = 8 submits / 100 ms, >= 75 Hz) while < 78 C (e.g. 76 C) boosts to 82%/70%! */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6600ULL, 1U, 95U, 760, WUJI_THERM_VALID, want);
+	assert(want[0] == 12U && want[1] == 10U && gov.therm_tier == 0U);
 
-	/* Strict thermal wall at 72 C & 78 C applies EVEN during active touch! */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6100ULL, 2U, 100U, 730, 1U, want);
-	assert(want[0] <= 8U && want[1] <= 6U);
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6200ULL, 3U, 100U, 790, 1U, want);
-	assert(want[0] <= 6U && want[1] <= 4U);
+	/* Track A thermal wall: 78 C enters tier 1 (70%/55%), 84 C enters tier 2 (55%/42%), 90 C enters tier 3 (35%/25%) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6700ULL, 2U, 103U, 780, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 10U && want[1] == 8U);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6800ULL, 3U, 111U, 840, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 2U && want[0] == 8U && want[1] == 6U);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6900ULL, 4U, 119U, 900, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 3U && want[0] == 5U && want[1] == 3U);
 
-	/* Screen-off steps down all the way to OPP 0 */
+	/* Screen-off steps down all the way to OPP 0 and ignores touch while off */
 	gov.cur_idx[0] = 5U; gov.cur_idx[1] = 5U;
 	for (uint32_t k = 1U; k <= 8U; k++) {
-		wuji_cpufreq_gov_step(&gov, doms, ndom, 7000ULL + (uint64_t)k * 100ULL, 3U, 100U, 450, WUJI_THERM_SCREEN_OFF, want);
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 7000ULL + (uint64_t)k * 100ULL, 4U + k, 119U, 450, WUJI_THERM_SCREEN_OFF, want);
 		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	}
-	assert(want[0] == 0U && want[1] == 0U);
+	assert(want[0] == 0U && want[1] == 0U && gov.therm_tier == 0U);
 
-	/* Emergency thermal cap (>= 85 C) clamps tightly even during touch */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 9000ULL, 4U, 100U, 860, 5U, want);
-	assert(want[0] <= 4U && want[1] <= 3U);
+	/* Emergency flag overrides even when cool */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 9000ULL, 20U, 119U, 600, WUJI_THERM_VALID | WUJI_THERM_EMERGENCY, want);
+	assert(gov.therm_tier == 3U && want[0] <= 5U && want[1] <= 3U);
 
 	/* SM8850 TSENS 12-bit signed decidegrees decoder */
 	assert(wuji_tsens_decode_status(0U) == WUJI_TSENS_INVALID_DC);
@@ -256,12 +261,113 @@ run_case(uint32_t ver, bool idx_mode, bool has_fc)
 	assert(wuji_scmi_perf_set(&tr, 0U, doms[0].opp_perf[0], &st) != 0);
 }
 
+static void
+test_thermal_hysteresis_wuji_opps(void)
+{
+	/* Realistic TB324ZC SM8850 OPP tables: d0 = 28 OPPs (top=27), d1 = 31 OPPs (top=30).
+	 *   gpu_heavy (82/70%): 22 / 21
+	 *   touch     (72/58%): 19 / 17
+	 *   tier 1    (70/55%): 18 / 16  (enter >= 78.0 C / LIMITED, clear <= 75.0 C)
+	 *   tier 2    (55/42%): 14 / 12  (enter >= 84.0 C,           clear <= 81.0 C)
+	 *   tier 3    (35/25%):  9 /  7  (enter >= 90.0 C / EMERG,   clear <= 86.0 C) */
+	struct wuji_scmi_domain doms[WUJI_SCMI_MAX_DOMAINS];
+	memset(doms, 0, sizeof(doms));
+	doms[0].domain_id = 0U; doms[0].opp_count = 28U; doms[0].cur_idx = 7U;
+	doms[1].domain_id = 1U; doms[1].opp_count = 31U; doms[1].cur_idx = 7U;
+
+	struct wuji_cpufreq_gov gov;
+	wuji_cpufreq_gov_init(&gov, 2U, doms, 2U);
+	uint32_t want[2] = { 0U, 0U };
+	uint64_t t = 1000ULL;
+	uint32_t touch = 1U;
+	uint32_t submits = 0U;
+
+	/* Warm up GPU submit window so 75+ Hz heavy burst is active */
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 700, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 0U && want[0] == 19U && want[1] == 17U);
+
+	/* 77.9 C (779 dC): STILL tier 0! Heavy 80 Hz burst gets full 82%/70% (22/21) */
+	t += 100ULL; submits += 8U;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 779, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 0U && want[0] == 22U && want[1] == 21U);
+
+	/* 78.0 C (780 dC): enters Tier 1; touch CANNOT bypass (clamped 19/17 -> 18/16) */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 780, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+
+	/* Hysteresis band 75.1..77.9 C holds Tier 1 (does NOT bounce back to 19/17 or 22/21) */
+	t += 50ULL; submits += 8U;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 760, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 751, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+
+	/* 75.0 C (750 dC): clears Tier 1 -> Tier 0! Heavy burst resumes 22/21 */
+	t += 50ULL; submits += 8U;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 750, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 0U && want[0] == 22U && want[1] == 21U);
+
+	/* 83.9 C enters Tier 1 (not Tier 2); 84.0 C enters Tier 2 (55%/42% = 14/12) */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 839, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 840, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 2U && want[0] == 14U && want[1] == 12U);
+
+	/* Hysteresis band 81.1..83.9 C holds Tier 2; 81.0 C drops to Tier 1 (not Tier 0) */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 811, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 2U && want[0] == 14U && want[1] == 12U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 810, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+
+	/* 90.0 C enters Tier 3 (35%/25% = 9/7); 86.1 C holds Tier 3; 86.0 C drops to Tier 2 */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 900, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 3U && want[0] == 9U && want[1] == 7U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 861, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 3U && want[0] == 9U && want[1] == 7U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 860, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 2U && want[0] == 14U && want[1] == 12U);
+
+	/* Instant cool-down from Tier 3 (92.0 C) directly to 74.0 C cascades cleanly 3 -> 0 */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 920, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 3U && want[0] == 9U && want[1] == 7U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 740, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 0U && want[0] == 19U && want[1] == 17U);
+
+	/* WUJI_THERM_LIMITED holds Tier 1 at 65 C until flag clears */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 650, WUJI_THERM_VALID | WUJI_THERM_LIMITED, want);
+	assert(gov.therm_tier == 1U && want[0] == 18U && want[1] == 16U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 650, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 0U && want[0] == 19U && want[1] == 17U);
+
+	/* WUJI_THERM_EMERGENCY holds Tier 3 at 83 C; clearing flag drops to Tier 2 (83 > 81 C) */
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 830, WUJI_THERM_VALID | WUJI_THERM_EMERGENCY, want);
+	assert(gov.therm_tier == 3U && want[0] == 9U && want[1] == 7U);
+	t += 50ULL; touch++;
+	wuji_cpufreq_gov_step(&gov, doms, 2U, t, touch, submits, 830, WUJI_THERM_VALID, want);
+	assert(gov.therm_tier == 2U && want[0] == 14U && want[1] == 12U);
+}
+
 int
 main(void)
 {
 	run_case(0x00030000U, false, false);
 	run_case(0x00040000U, false, true);
 	run_case(0x00040000U, true,  true);
-	printf("wuji sm8850 pdp-scmi cpufreq (v3 + v4 + FastChannel 0x0B + Limits 0x05/0x06) tests: ALL PASS\n");
+	test_thermal_hysteresis_wuji_opps();
+	printf("wuji sm8850 pdp-scmi cpufreq (v3 + v4 + FastChannel 0x0B + Limits 0x05/0x06 + 78/84/90C hysteresis) tests: ALL PASS\n");
 	return 0;
 }

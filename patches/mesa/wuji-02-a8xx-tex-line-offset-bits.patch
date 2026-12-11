@@ -1,0 +1,15 @@
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+index 6a6a1ff..880366a 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -426,7 +426,9 @@ static inline void
+ tu_desc_set_tex_line_offset(uint32_t *desc, uint32_t tex_line_offset)
+ {
+    if (CHIP >= A8XX) {
+-      desc[6] = pkt_field_set(A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET, desc[6], tex_line_offset);
++      /* A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET is in bits (matches fd6_view.cc & fd6_gmem.cc),
++       * whereas all tu_desc_set_tex_line_offset callers pass byte pitch. */
++      desc[6] = pkt_field_set(A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET, desc[6], tex_line_offset * 8);
+    } else {
+       desc[2] = pkt_field_set(A6XX_TEX_MEMOBJ_2_PITCH, desc[2], tex_line_offset);
+    }

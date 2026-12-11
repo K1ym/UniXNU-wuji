@@ -1,0 +1,1022 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 4bba6db..705af84 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -126,8 +126,19 @@ darwin_va_holes(void)
+ 
+ struct darwin_retire_state {
+    pthread_mutex_t lock;
+-   struct darwin_retired_bo *entries;   /* a ring of `capacity` records, grown when full */
++   pthread_cond_t cond;
++   pthread_cond_t drain_cond;
++   pthread_t worker;
++   bool worker_started;
++   bool stopping;
++   bool drain_requested;
++   unsigned worker_inflight;
++   uint64_t worker_released;
++   struct tu_device *dev;
++   struct darwin_retired_bo *entries;   /* pending-fence retired BOs, grown when full */
+    unsigned capacity, head, count;
++   struct darwin_retired_bo *evict_entries; /* fence-complete BOs awaiting lock-free kernel BoFree */
++   unsigned evict_capacity, evict_head, evict_count;
+    VkResult failure;
+    uint64_t enqueued, reaped, pressure_waits;
+    struct darwin_cached_bo *cache;
+@@ -147,7 +158,6 @@ struct darwin_retire_state {
+    pthread_t fence_watcher_thread;
+    pthread_cond_t fence_watcher_cond;
+    struct tu_device *fence_watcher_dev;
+-   bool trim_timer_armed;
+ };
+ static pthread_mutex_t darwin_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct darwin_retire_state *darwin_stats_state;   /* protected by darwin_stats_lock */
+@@ -172,18 +182,30 @@ darwin_bo_cache_max_bo_bytes(void)
+    return limit;
+ }
+ 
+-static uint64_t
+-darwin_bo_cache_max_bytes(void)
++static bool
++darwin_is_compositor(void)
+ {
+-   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
+-   return limit;
++   static int cached = -1;
++   if (cached < 0) {
++      const char *prog = getprogname();
++      cached = (prog && (strcmp(prog, "backboardd") == 0 ||
++                         strcmp(prog, "WindowServer") == 0)) ? 1 : 0;
++   }
++   return cached != 0;
+ }
+ 
+-static bool
+-darwin_bo_cache_idle_trim_enabled(void)
+-{
+-   static const bool enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE_IDLE_TRIM", false);
+-   return enabled;
++static uint64_t
++darwin_bo_cache_budget(void)
++{
++   static const uint64_t budget = []() -> uint64_t {
++      uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
++      if (!limit)
++         limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MB");
++      if (limit)
++         return limit;
++      return darwin_is_compositor() ? (224ull << 20) : (48ull << 20);
++   }();
++   return budget;
+ }
+ /* [0] kernel_alloc_attempts, [1] darwin_bo_init_host calls, [2] darwin_bo_init_host ns */
+ extern "C" { uint64_t tu_darwin_bo_obs_counters[3] = {}; }
+@@ -496,17 +518,15 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+    }
+ }
+ 
+-static VkResult darwin_collect_retired(struct tu_device *dev, bool opportunistic = false);
++static VkResult darwin_wake_reaper(struct tu_device *dev);
+ 
+ static VkResult
+ dw_wait_fence_locked_free(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
+    VkResult result = dw_wait_fence_raw(dev, fence, abs_timeout_ns);
+-   /* Fence observation is also a retirement opportunity, so a quiet application
+-    * need not allocate another BO to release completed deferred storage. A sweep
+-    * another thread is running is that opportunity taken: this one does not wait
+-    * behind its kernel calls. */
+-   return result == VK_SUCCESS ? darwin_collect_retired(dev, true) : result;
++   /* Signal the background BO reaper after fence completion without ever running
++    * BoFree/unmap synchronously on the calling frame thread. */
++   return result == VK_SUCCESS ? darwin_wake_reaper(dev) : result;
+ }
+ 
+ static VkResult
+@@ -728,35 +748,105 @@ darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
+    pthread_mutex_unlock(&darwin_process_va_lock);
+ }
+ 
+-/* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
+- * anything else is final (an unexpected kernel status loses the device). Called under retire->lock. */
++/* Async per-device BO reaper: executes all slow kernel BoCpuUnmap / IOConnectUnmapMemory64 /
++ * BoFree / SMMU TLB teardown and idle cache TTL eviction OUTSIDE retire->lock on a dedicated
++ * worker thread so compositor/app frame threads never stall on BO cleanup. */
++static void
++darwin_wake_reaper_locked(struct darwin_retire_state *retire)
++{
++   if (retire->worker_started)
++      pthread_cond_signal(&retire->cond);
++}
++
+ static VkResult
+-darwin_release_native(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t handle, uint64_t iova,
+-                      uint64_t size, void **mapping, uint32_t *token)
+-{
+-   if (*token) {
+-      if (*mapping) {
+-         kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(), (mach_vm_address_t)(uintptr_t)*mapping);
+-         if (kr != KERN_SUCCESS)
+-            return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
+-         *mapping = NULL;
+-      }
+-      NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
+-      kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++darwin_wake_reaper(struct tu_device *dev)
++{
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (!retire)
++      return VK_SUCCESS;
++   pthread_mutex_lock(&retire->lock);
++   VkResult failure = retire->failure;
++   if (failure == VK_SUCCESS && (retire->count || retire->evict_count ||
++       p_atomic_read(&darwin_memory_pressure) != retire->pressure_seen))
++      darwin_wake_reaper_locked(retire);
++   pthread_mutex_unlock(&retire->lock);
++   return failure;
++}
++
++/* Releases only the CPU view and lease of a BO while keeping the BO handle and GPU IOVA intact.
++ * Safe to call WITHOUT retire->lock once the caller holds exclusive ownership of the BO. */
++static VkResult
++darwin_unmap_cpu_unlocked(struct tu_device *dev, uint64_t handle, void **mapping, uint32_t *token)
++{
++   if (!*token)
++      return VK_SUCCESS;
++   if (*mapping) {
++      kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(),
++                                                (mach_vm_address_t)(uintptr_t)*mapping);
+       if (kr != KERN_SUCCESS)
+-         return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
+-      *token = 0;
++         return vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
++      *mapping = NULL;
+    }
+-   NativeAdrenoAbiBoFree release = {.handle = handle};
++   NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
++   kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++   if (kr != KERN_SUCCESS)
++      return vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
++   *token = 0;
++   return VK_SUCCESS;
++}
++
++/* Hands the CPU lease, the kernel allocation and the GPU range of a BO back OUTSIDE retire->lock.
++ * VK_NOT_READY: kernel still holds it (requeue with updated mapping/token); other errors lose device. */
++static VkResult
++darwin_release_native_unlocked(struct tu_device *dev, struct darwin_retired_bo *bo)
++{
++   VkResult unmapped = darwin_unmap_cpu_unlocked(dev, bo->handle, &bo->mapping, &bo->token);
++   if (unmapped != VK_SUCCESS)
++      return unmapped;
++   NativeAdrenoAbiBoFree release = {.handle = bo->handle};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoFree, &release, sizeof(release), NULL, 0);
+    if (kr == kIOReturnBusy)
+       return VK_NOT_READY;
+    if (kr != KERN_SUCCESS)
+-      return retire->failure = vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
+-   darwin_free_iova(dev, iova, size);
++      return vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
++   darwin_free_iova(dev, bo->iova, bo->size);
+    return VK_SUCCESS;
+ }
+ 
++static bool
++darwin_ring_push(struct darwin_retired_bo **arr, unsigned *cap, unsigned *head, unsigned *count,
++                 const struct darwin_retired_bo *item)
++{
++   if (*count == *cap) {
++      const unsigned next_cap = *cap ? (*cap * 2u) : 64u;
++      struct darwin_retired_bo *next = (struct darwin_retired_bo *)calloc(next_cap, sizeof(*next));
++      if (!next)
++         return false;
++      for (unsigned i = 0; i < *count; ++i)
++         next[i] = (*arr)[(*head + i) % *cap];
++      free(*arr);
++      *arr = next;
++      *cap = next_cap;
++      *head = 0;
++   }
++   (*arr)[(*head + *count) % *cap] = *item;
++   ++(*count);
++   return true;
++}
++
++static bool
++darwin_ring_pop(struct darwin_retired_bo *arr, unsigned cap, unsigned *head, unsigned *count,
++                struct darwin_retired_bo *out)
++{
++   if (!*count)
++      return false;
++   *out = arr[*head];
++   arr[*head] = {};
++   *head = (*head + 1u) % cap;
++   --(*count);
++   return true;
++}
++
+ /* The size class of an allocation: a multiple of 4 KiB, then of a quarter of the power of two below it (at most 12.5 % over). */
+ static uint64_t
+ darwin_size_class(uint64_t size)
+@@ -779,83 +869,79 @@ darwin_cache_log(struct darwin_retire_state *retire)
+            (unsigned long long)darwin_va_holes());
+ }
+ 
+-/* Drops the cache entry at the index for real. VK_NOT_READY keeps it. */
+-static VkResult
+-darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
++/* Moves cache entry `at` into retire->evict_entries under retire->lock (zero kernel calls under lock). */
++static bool
++darwin_cache_queue_evict_locked(struct darwin_retire_state *retire, unsigned at)
+ {
+-   struct darwin_cached_bo *e = &retire->cache[at];
+-   VkResult result = darwin_release_native(dev, retire, e->handle, e->iova, e->size, &e->mapping, &e->token);
+-   if (result != VK_SUCCESS)
+-      return result;
+-   retire->cache_bytes -= e->size;
+-   *e = retire->cache[--retire->cache_count];
++   const struct darwin_cached_bo e = retire->cache[at];
++   struct darwin_retired_bo rb = {e.handle, e.iova, e.size, e.mapping, e.token, 0u, false, e.read_only};
++   if (!darwin_ring_push(&retire->evict_entries, &retire->evict_capacity,
++                         &retire->evict_head, &retire->evict_count, &rb))
++      return false;
++   retire->cache_bytes -= e.size;
++   retire->cache[at] = retire->cache[--retire->cache_count];
+    ++retire->cache_stats.evictions;
+-   return VK_SUCCESS;
++   return true;
+ }
+ 
+-static void darwin_arm_idle_trim_locked(struct darwin_retire_state *retire);
+-
+-/* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
++/* Called under retire->lock with an already-unmapped/fence-complete BO. True: cache took it. */
+ static bool
+-darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
++darwin_cache_insert_locked(struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
+ {
+-   const uint64_t max_cache_bytes = darwin_bo_cache_max_bytes();
+-   if (max_cache_bytes && bo->size > max_cache_bytes)
++   const uint64_t budget = darwin_bo_cache_budget();
++   if (bo->size > budget)
+       return false;
+    if (retire->cache_count == retire->cache_capacity) {
+       const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
+       struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
+       if (!cache)
+-         return false;   /* the BO is released instead */
++         return false;
+       retire->cache = cache;
+       retire->cache_capacity = capacity;
+    }
+    retire->cache[retire->cache_count++] = {bo->handle, bo->iova, bo->size, ++retire->cache_stamp,
+                                            (uint64_t)(os_time_get_nano() / 1000000000), bo->mapping, bo->token, bo->read_only};
+    retire->cache_bytes += bo->size;
+-   if (retire->cache_bytes > retire->cache_stats.bytes_peak)
+-      retire->cache_stats.bytes_peak = retire->cache_bytes;
+    ++retire->cache_stats.inserts;
+-   if (max_cache_bytes) {
+-      uint64_t min_stamp = 0;
+-      while (retire->cache_bytes > max_cache_bytes && retire->cache_count > 0) {
+-         int oldest = -1;
+-         for (unsigned i = 0; i < retire->cache_count; ++i) {
+-            if (retire->cache[i].stamp <= min_stamp)
+-               continue;
+-            if (oldest < 0 || retire->cache[i].stamp < retire->cache[oldest].stamp)
+-               oldest = (int)i;
+-         }
+-         if (oldest < 0)
+-            break;
+-         const uint64_t stamp = retire->cache[oldest].stamp;
+-         VkResult ev = darwin_cache_evict(dev, retire, (unsigned)oldest);
+-         if (ev == VK_NOT_READY) {
+-            min_stamp = stamp;
+-            continue;
+-         }
+-         if (ev != VK_SUCCESS)
+-            break;
++   const uint64_t large_evict_thresh = darwin_is_compositor() ? (16ull << 20) : (4ull << 20);
++   while (retire->cache_bytes > budget && retire->cache_count) {
++      int oldest_large = -1;
++      unsigned oldest_any = 0;
++      for (unsigned i = 0; i < retire->cache_count; ++i) {
++         if (retire->cache[i].stamp < retire->cache[oldest_any].stamp)
++            oldest_any = i;
++         if (retire->cache[i].size >= large_evict_thresh &&
++             (oldest_large < 0 || retire->cache[i].stamp < retire->cache[oldest_large].stamp))
++            oldest_large = (int)i;
+       }
++      const unsigned victim = oldest_large >= 0 ? (unsigned)oldest_large : oldest_any;
++      if (!darwin_cache_queue_evict_locked(retire, victim))
++         break;
+    }
+-   if (darwin_bo_cache_idle_trim_enabled() && retire->cache_count > 0)
+-      darwin_arm_idle_trim_locked(retire);
++   if (retire->cache_bytes > retire->cache_stats.bytes_peak)
++      retire->cache_stats.bytes_peak = retire->cache_bytes;
+    return true;
+ }
+ 
+ /* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
+ static bool
+-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, struct darwin_cached_bo *out)
++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, bool want_mapping, struct darwin_cached_bo *out)
+ {
+    ++retire->cache_stats.lookups;
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
+-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping) &&
+-          (best < 0 || e->size < retire->cache[best].size ||
+-           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
+-         best = (int)i;
++      /* The class asked for, or a BO up to a quarter larger (the smallest such, matching map state, then most recent). */
++      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping)) {
++         if (best < 0 || e->size < retire->cache[best].size) {
++            best = (int)i;
++         } else if (e->size == retire->cache[best].size) {
++            const bool e_match = (!!e->mapping == want_mapping);
++            const bool b_match = (!!retire->cache[best].mapping == want_mapping);
++            if ((e_match && !b_match) || (e_match == b_match && e->stamp > retire->cache[best].stamp))
++               best = (int)i;
++         }
++      }
+    }
+    if (best >= 0) {
+       *out = retire->cache[best];
+@@ -868,159 +954,300 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+    return best >= 0;
+ }
+ 
+-/* Memory ran out (kernel pool or GPU range): everything cached goes back. */
++/* Moves every cached BO to evict_entries under retire->lock (zero kernel calls under lock). */
+ static bool
+-darwin_cache_flush(struct tu_device *dev, struct darwin_retire_state *retire)
++darwin_cache_queue_flush_locked(struct darwin_retire_state *retire)
+ {
+    bool any = retire->cache_count != 0;
+-   for (unsigned i = retire->cache_count; i-- > 0;)
+-      darwin_cache_evict(dev, retire, i);
++   for (unsigned i = retire->cache_count; i-- > 0;) {
++      if (!darwin_cache_queue_evict_locked(retire, i))
++         break;
++   }
+    if (any)
+       ++retire->cache_stats.flushes;
+    return any;
+ }
+ 
+-/* Called under retire->lock: once per memory-pressure notification the whole cache goes back, and otherwise every BO not reused
+- * within a second of entering it, as freedreno's own BO cache keeps a freed BO (freedreno_bo_cache.c, fd_bo_cache_cleanup: "keep things
+- * in cache for at least 1 second", at most once a second). Without the second rule the cache held every BO the render server ever freed
+- * once the kernel stopped refusing allocations (untagged-7c2c611f: backboardd held 3099 MiB, the system's memory ran out). */
++/* Moves expired or memory-pressure-flushed cache entries to evict_entries under retire->lock. */
+ static void
+-darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
++darwin_cache_queue_trim_locked(struct darwin_retire_state *retire)
+ {
+    const uint32_t pressure = p_atomic_read(&darwin_memory_pressure);
+    if (pressure != retire->pressure_seen) {
+       retire->pressure_seen = pressure;
+-      darwin_cache_flush(dev, retire);
++      darwin_cache_queue_flush_locked(retire);
+       return;
+    }
+    const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
+-   for (unsigned i = retire->cache_count; i-- > 0;)
+-      if (now - retire->cache[i].freed_s > 1)
+-         darwin_cache_evict(dev, retire, i);
++   const uint64_t ttl = darwin_is_compositor() ? 120u : 3u;
++   for (unsigned i = retire->cache_count; i-- > 0;) {
++      if (now >= retire->cache[i].freed_s && now - retire->cache[i].freed_s > ttl) {
++         if (!darwin_cache_queue_evict_locked(retire, i))
++            break;
++      }
++   }
+ }
+ 
+-/* The process's memory-pressure source, made once: libdispatch delivers the kernel's memorystatus levels to it. */
+-static void
+-darwin_watch_memory_pressure(void)
++/* Dedicated per-device reaper thread: detaches fixed batches (<=32) under retire->lock,
++ * drops retire->lock for all fence polls / unmaps / BoFree / IOVA frees, then re-locks
++ * only to commit cache inserts, requeue busy/pending BOs, and notify OOM drain waiters. */
++static void *
++darwin_reaper_thread(void *arg)
+ {
+-   static pthread_once_t once = PTHREAD_ONCE_INIT;
+-   pthread_once(&once, [] {
+-      dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+-                                                        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+-                                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+-      if (!source)
+-         return;
+-      dispatch_source_set_event_handler_f(source, [](void *) { p_atomic_inc(&darwin_memory_pressure); });
+-      dispatch_activate(source);
+-   });
+-}
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)arg;
++   struct tu_device *dev = retire->dev;
++   pthread_setname_np("tu-bo-reaper");
++   const uint64_t budget = darwin_bo_cache_budget();
++   const uint64_t unmap_thresh = darwin_is_compositor() ? (33ull << 20) : (2ull << 20);
++   static constexpr unsigned kBatch = 32u;
+ 
+-/* Called under retire->lock. All fence polls are nonblocking. Failed/uncertain
+- * releases retain the record and the IOVA; a busy BO is retried by a later sweep. */
+-static VkResult
+-darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire)
+-{
+-   if (retire->failure != VK_SUCCESS)
+-      return retire->failure;
+-   /* Cache only within this sweep. Persisting a bare 32-bit fence across sweeps
+-    * could mistake a later wrapped value for an old observed completion. */
+-   uint32_t completed_fence = 0, pending_fence = 0;
+-   bool have_completed_fence = false, have_pending_fence = false;
+-   /* Every entry is looked at, not only the oldest: one BO behind a fence still in flight must not hold back the completed ones queued
+-    * after it (they would miss the cache). Entries that are not done yet keep their order at the front of the ring. */
+-   const unsigned total = retire->count;
+-   unsigned kept = 0;
+-   for (unsigned i = 0; i < total; ++i) {
+-      struct darwin_retired_bo *bo = &retire->entries[(retire->head + i) % retire->capacity];
+-      bool ready = true;
+-      if (bo->fence) {
+-         if (have_pending_fence && bo->fence == pending_fence) {
+-            ready = false;
+-         } else if (!have_completed_fence || bo->fence != completed_fence) {
+-            VkResult result = dw_wait_fence_raw(dev, bo->fence, 0);
+-            if (result == VK_TIMEOUT) {
++   pthread_mutex_lock(&retire->lock);
++   for (;;) {
++      if (retire->stopping)
++         break;
++      if (retire->failure != VK_SUCCESS) {
++         retire->drain_requested = false;
++         pthread_cond_broadcast(&retire->drain_cond);
++         pthread_cond_wait(&retire->cond, &retire->lock);
++         continue;
++      }
++
++      if (retire->drain_requested)
++         darwin_cache_queue_flush_locked(retire);
++      else if (retire->cache_count)
++         darwin_cache_queue_trim_locked(retire);
++
++      struct darwin_retired_bo evict_batch[kBatch];
++      struct darwin_retired_bo retire_batch[kBatch];
++      unsigned n_evict = 0, n_retire = 0;
++      while (n_evict < kBatch && retire->evict_count)
++         darwin_ring_pop(retire->evict_entries, retire->evict_capacity,
++                         &retire->evict_head, &retire->evict_count, &evict_batch[n_evict++]);
++      while (n_retire < kBatch && retire->count)
++         darwin_ring_pop(retire->entries, retire->capacity,
++                         &retire->head, &retire->count, &retire_batch[n_retire++]);
++
++      if (!n_evict && !n_retire) {
++         retire->drain_requested = false;
++         pthread_cond_broadcast(&retire->drain_cond);
++         if (retire->stopping)
++            break;
++         if (retire->cache_count) {
++            struct timespec ts;
++            clock_gettime(CLOCK_REALTIME, &ts);
++            ts.tv_sec += darwin_is_compositor() ? 5 : 1;
++            pthread_cond_timedwait(&retire->cond, &retire->lock, &ts);
++         } else {
++            pthread_cond_wait(&retire->cond, &retire->lock);
++         }
++         continue;
++      }
++
++      const bool no_recache = retire->drain_requested || retire->stopping;
++      retire->worker_inflight += (n_evict + n_retire);
++      pthread_mutex_unlock(&retire->lock);
++
++      struct darwin_retired_bo req_evict[kBatch];
++      struct darwin_retired_bo req_retire[kBatch];
++      struct darwin_retired_bo cache_puts[kBatch];
++      unsigned n_req_evict = 0, n_req_retire = 0, n_cache_puts = 0;
++      uint64_t freed_cnt = 0, reaped_cnt = 0;
++      VkResult hard_err = VK_SUCCESS;
++
++      for (unsigned i = 0; i < n_evict; ++i) {
++         if (hard_err != VK_SUCCESS) {
++            req_evict[n_req_evict++] = evict_batch[i];
++            continue;
++         }
++         VkResult res = darwin_release_native_unlocked(dev, &evict_batch[i]);
++         if (res == VK_SUCCESS) {
++            ++freed_cnt;
++         } else if (res == VK_NOT_READY) {
++            req_evict[n_req_evict++] = evict_batch[i];
++         } else {
++            hard_err = res;
++            req_evict[n_req_evict++] = evict_batch[i];
++         }
++      }
++
++      uint32_t completed_fence = 0, pending_fence = 0;
++      bool have_completed = false, have_pending = false;
++      for (unsigned i = 0; i < n_retire; ++i) {
++         struct darwin_retired_bo b = retire_batch[i];
++         if (hard_err != VK_SUCCESS) {
++            req_retire[n_req_retire++] = b;
++            continue;
++         }
++         bool ready = true;
++         if (b.fence) {
++            if (have_pending && b.fence == pending_fence) {
+                ready = false;
+-               have_pending_fence = true;
+-               pending_fence = bo->fence;
+-            } else if (result != VK_SUCCESS) {
+-               return retire->failure = result;
++            } else if (!have_completed || b.fence != completed_fence) {
++               VkResult res = dw_wait_fence_raw(dev, b.fence, 0);
++               if (res == VK_TIMEOUT) {
++                  ready = false;
++                  have_pending = true;
++                  pending_fence = b.fence;
++               } else if (res != VK_SUCCESS) {
++                  hard_err = res;
++                  ready = false;
++               } else {
++                  have_completed = true;
++                  completed_fence = b.fence;
++               }
++            }
++         }
++         if (!ready) {
++            req_retire[n_req_retire++] = b;
++            continue;
++         }
++         b.fence = 0;
++         if (!no_recache && b.cacheable && b.size <= budget) {
++            if (b.size >= unmap_thresh && b.token) {
++               VkResult ures = darwin_unmap_cpu_unlocked(dev, b.handle, &b.mapping, &b.token);
++               if (ures != VK_SUCCESS) {
++                  hard_err = ures;
++                  req_retire[n_req_retire++] = b;
++                  continue;
++               }
++            }
++            cache_puts[n_cache_puts++] = b;
++            ++reaped_cnt;
++         } else {
++            VkResult res = darwin_release_native_unlocked(dev, &b);
++            if (res == VK_SUCCESS) {
++               ++freed_cnt;
++               ++reaped_cnt;
++            } else if (res == VK_NOT_READY) {
++               req_retire[n_req_retire++] = b;
+             } else {
+-               have_completed_fence = true;
+-               completed_fence = bo->fence;
++               hard_err = res;
++               req_retire[n_req_retire++] = b;
+             }
+          }
+       }
+-      if (ready && !(bo->cacheable && darwin_cache_put(dev, retire, bo))) {
+-         VkResult released = darwin_release_native(dev, retire, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
+-         if (released == VK_NOT_READY)
+-            ready = false;   /* the kernel still holds it: try again at the next sweep */
+-         else if (released != VK_SUCCESS)
+-            return released;
++
++      pthread_mutex_lock(&retire->lock);
++      retire->worker_inflight -= (n_evict + n_retire);
++      retire->worker_released += freed_cnt;
++      retire->reaped += reaped_cnt;
++      if (hard_err != VK_SUCCESS && retire->failure == VK_SUCCESS)
++         retire->failure = hard_err;
++
++      for (unsigned i = 0; i < n_cache_puts; ++i) {
++         if (retire->drain_requested || retire->stopping || !darwin_cache_insert_locked(retire, &cache_puts[i])) {
++            if (!darwin_ring_push(&retire->evict_entries, &retire->evict_capacity,
++                                  &retire->evict_head, &retire->evict_count, &cache_puts[i]) &&
++                retire->failure == VK_SUCCESS) {
++               retire->failure = vk_device_set_lost(&dev->vk, "evict queue cannot grow");
++            }
++         }
+       }
+-      if (ready) {
+-         ++retire->reaped;
+-      } else {
+-         retire->entries[(retire->head + kept) % retire->capacity] = *bo;
+-         ++kept;
++      for (unsigned i = 0; i < n_req_evict; ++i) {
++         if (!darwin_ring_push(&retire->evict_entries, &retire->evict_capacity,
++                               &retire->evict_head, &retire->evict_count, &req_evict[i]) &&
++             retire->failure == VK_SUCCESS) {
++            retire->failure = vk_device_set_lost(&dev->vk, "evict requeue failed");
++         }
++      }
++      for (unsigned i = 0; i < n_req_retire; ++i) {
++         if (!darwin_ring_push(&retire->entries, &retire->capacity,
++                               &retire->head, &retire->count, &req_retire[i]) &&
++             retire->failure == VK_SUCCESS) {
++            retire->failure = vk_device_set_lost(&dev->vk, "retire requeue failed");
++         }
+       }
+-   }
+-   for (unsigned i = kept; i < total; ++i)
+-      retire->entries[(retire->head + i) % retire->capacity] = {};
+-   retire->count = kept;
+-   return VK_SUCCESS;
+-}
+ 
+-static VkResult
+-darwin_collect_retired(struct tu_device *dev, bool opportunistic)
+-{
+-   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+-   if (opportunistic) {
+-      if (pthread_mutex_trylock(&retire->lock))
+-         return VK_SUCCESS;
+-   } else {
+-      pthread_mutex_lock(&retire->lock);
++      const bool all_stalled = (freed_cnt == 0 && n_cache_puts == 0 &&
++                                (n_req_retire > 0 || n_req_evict > 0) &&
++                                retire->failure == VK_SUCCESS && !retire->stopping);
++      if (freed_cnt > 0 || (retire->count == 0 && retire->evict_count == 0 && retire->cache_count == 0))
++         pthread_cond_broadcast(&retire->drain_cond);
++      if (all_stalled) {
++         /* Back off 2 ms when only busy/in-flight fences remain so the worker never spins CPU. */
++         struct timespec ts;
++         clock_gettime(CLOCK_REALTIME, &ts);
++         ts.tv_nsec += 2000000L;
++         if (ts.tv_nsec >= 1000000000L) {
++            ts.tv_sec += 1;
++            ts.tv_nsec -= 1000000000L;
++         }
++         pthread_cond_timedwait(&retire->cond, &retire->lock, &ts);
++      }
+    }
+-   VkResult result = darwin_reap_locked(dev, retire);
+-   if (result == VK_SUCCESS)
+-      darwin_cache_trim(dev, retire);
++   retire->drain_requested = false;
++   pthread_cond_broadcast(&retire->drain_cond);
+    pthread_mutex_unlock(&retire->lock);
+-   return result;
++   return NULL;
+ }
+ 
+-static void
+-darwin_idle_trim_cb(void *ctx)
++/* Synchronous OOM/VA relief: asks the reaper worker for a no-recache drain and waits up to 250 ms
++ * for confirmed native releases (returning true if any native BO/IOVA was freed). */
++static bool
++darwin_relieve(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+-   struct darwin_retire_state *expected = (struct darwin_retire_state *)ctx;
+-   pthread_mutex_lock(&darwin_stats_lock);
+-   if (darwin_stats_state != expected || !expected || !expected->fence_watcher_dev) {
+-      pthread_mutex_unlock(&darwin_stats_lock);
+-      return;
+-   }
+-   pthread_mutex_lock(&expected->lock);
+-   expected->trim_timer_armed = false;
+-   if (expected->failure == VK_SUCCESS) {
+-      darwin_reap_locked(expected->fence_watcher_dev, expected);
+-      darwin_cache_trim(expected->fence_watcher_dev, expected);
++   (void)dev;
++   pthread_mutex_lock(&retire->lock);
++   ++retire->pressure_waits;
++   const uint64_t before_rel = retire->worker_released;
++   const uint64_t deadline_ns = os_time_get_nano() + 250000000ull;
++   for (;;) {
++      if (retire->failure != VK_SUCCESS || retire->stopping)
++         break;
++      const bool have_work = (retire->cache_count > 0 || retire->count > 0 ||
++                              retire->evict_count > 0 || retire->worker_inflight > 0);
++      if (!have_work)
++         break;
++      retire->drain_requested = true;
++      darwin_wake_reaper_locked(retire);
++      const uint64_t now = os_time_get_nano();
++      if (now >= deadline_ns)
++         break;
++      uint64_t slice_ns = MIN2(deadline_ns - now, 10000000ull);
++      struct timespec ts;
++      clock_gettime(CLOCK_REALTIME, &ts);
++      ts.tv_nsec += (long)slice_ns;
++      if (ts.tv_nsec >= 1000000000L) {
++         ts.tv_sec += 1;
++         ts.tv_nsec -= 1000000000L;
++      }
++      pthread_cond_timedwait(&retire->drain_cond, &retire->lock, &ts);
++      if (retire->worker_released > before_rel &&
++          retire->cache_count == 0 && retire->evict_count == 0 && retire->worker_inflight == 0)
++         break;
+    }
+-   if (expected->failure == VK_SUCCESS && (expected->cache_count > 0 || expected->count > 0))
+-      darwin_arm_idle_trim_locked(expected);
+-   pthread_mutex_unlock(&expected->lock);
+-   pthread_mutex_unlock(&darwin_stats_lock);
++   const bool any = (retire->worker_released > before_rel);
++   pthread_mutex_unlock(&retire->lock);
++   return any;
+ }
+ 
+-/* Called under retire->lock. Schedules a one-shot 2 s idle trim pass when entries remain. */
++/* The process's memory-pressure source, made once: libdispatch delivers the kernel's memorystatus levels to it. */
+ static void
+-darwin_arm_idle_trim_locked(struct darwin_retire_state *retire)
++darwin_watch_memory_pressure(void)
+ {
+-   if (retire->trim_timer_armed)
+-      return;
+-   retire->trim_timer_armed = true;
+-   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
+-                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+-                    retire, darwin_idle_trim_cb);
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, [] {
++      dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++                                                        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
++                                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++      if (!source)
++         return;
++      dispatch_source_set_event_handler_f(source, [](void *) {
++         p_atomic_inc(&darwin_memory_pressure);
++         pthread_mutex_lock(&darwin_stats_lock);
++         struct darwin_retire_state *st = darwin_stats_state;
++         if (st) {
++            pthread_mutex_lock(&st->lock);
++            darwin_wake_reaper_locked(st);
++            pthread_mutex_unlock(&st->lock);
++         }
++         pthread_mutex_unlock(&darwin_stats_lock);
++      });
++      dispatch_activate(source);
++   });
+ }
+ 
+ extern "C" __attribute__((visibility("default"))) uint64_t tu_darwin_bo_cache_trim(uint64_t max_age_s);
+@@ -1029,26 +1256,28 @@ tu_darwin_bo_cache_trim(uint64_t max_age_s)
+ {
+    pthread_mutex_lock(&darwin_stats_lock);
+    struct darwin_retire_state *retire = darwin_stats_state;
+-   if (!retire || !retire->fence_watcher_dev) {
++   if (!retire || !retire->dev) {
+       pthread_mutex_unlock(&darwin_stats_lock);
+       return 0;
+    }
+    pthread_mutex_lock(&retire->lock);
+-   struct tu_device *dev = retire->fence_watcher_dev;
+    uint64_t evicted = 0;
+    if (retire->failure == VK_SUCCESS) {
+-      darwin_reap_locked(dev, retire);
+       const uint64_t before = retire->cache_bytes;
+       if (max_age_s == 0) {
+-         darwin_cache_flush(dev, retire);
++         darwin_cache_queue_flush_locked(retire);
+       } else {
+          const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
+          for (unsigned i = retire->cache_count; i-- > 0;) {
+-            if (now >= retire->cache[i].freed_s && now - retire->cache[i].freed_s >= max_age_s)
+-               darwin_cache_evict(dev, retire, i);
++            if (now >= retire->cache[i].freed_s && now - retire->cache[i].freed_s >= max_age_s) {
++               if (!darwin_cache_queue_evict_locked(retire, i))
++                  break;
++            }
+          }
+       }
+       evicted = before > retire->cache_bytes ? before - retire->cache_bytes : 0;
++      if (evicted || retire->count || retire->evict_count)
++         darwin_wake_reaper_locked(retire);
+    }
+    pthread_mutex_unlock(&retire->lock);
+    pthread_mutex_unlock(&darwin_stats_lock);
+@@ -1096,35 +1325,41 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
+    uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
+ 
++   const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
++   const bool want_mapping = need_mapping || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    uint64_t iova = 0, handle = 0;
+    void *cached_mapping = NULL;
+    uint32_t cached_token = 0;
+    bool reused = false;
+    if (!cacheable) {
+-      VkResult collected = darwin_collect_retired(dev);
+-      if (collected != VK_SUCCESS)
+-         return collected;
++      VkResult status = darwin_wake_reaper(dev);
++      if (status != VK_SUCCESS)
++         return status;
+    } else {
+-      struct darwin_cached_bo hit;
+-      /* The retired BOs are swept (a kernel call for each fence and each release, under the lock every allocating thread
+-       * takes) only when the cache has nothing for this allocation: an allocation the cache serves costs no kernel call.
+-       * Sweeping before every allocation made each command stream chunk of a render pass wait for the lock behind another
+-       * thread's sweep (most of the encoding thread's time in frames of 30 passes and more).
+-       */
++      struct darwin_cached_bo hit = {};
+       pthread_mutex_lock(&retire->lock);
+-      VkResult swept = retire->failure;
+-      reused = swept == VK_SUCCESS &&
+-               darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+-      if (swept == VK_SUCCESS && !reused && retire->count) {
+-         swept = darwin_reap_locked(dev, retire);
+-         if (swept == VK_SUCCESS) {
+-            darwin_cache_trim(dev, retire);
+-            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+-         }
++      VkResult status = retire->failure;
++      if (status == VK_SUCCESS) {
++         if (retire->cache_count)
++            darwin_cache_queue_trim_locked(retire);
++         reused = darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping, &hit);
++         if (!reused && (retire->count || retire->evict_count))
++            darwin_wake_reaper_locked(retire);
+       }
+       pthread_mutex_unlock(&retire->lock);
+-      if (swept != VK_SUCCESS)
+-         return swept;
++      if (status != VK_SUCCESS)
++         return status;
++      if (reused && !want_mapping && hit.token) {
++         /* Exclusive ownership of `hit`: drop CPU mapping completely OUTSIDE retire->lock. */
++         VkResult ures = darwin_unmap_cpu_unlocked(dev, hit.handle, &hit.mapping, &hit.token);
++         if (ures != VK_SUCCESS) {
++            pthread_mutex_lock(&retire->lock);
++            if (retire->failure == VK_SUCCESS)
++               retire->failure = ures;
++            pthread_mutex_unlock(&retire->lock);
++            return ures;
++         }
++      }
+       if (reused) {
+          handle = hit.handle;
+          alloc_size = hit.size;
+@@ -1145,10 +1380,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+          result = darwin_allocate_iova(dev, alloc_size, client_iova, flags, &iova);
+       if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !flushed) {
+          flushed = true;
+-         pthread_mutex_lock(&retire->lock);
+-         bool any = darwin_cache_flush(dev, retire);
+-         pthread_mutex_unlock(&retire->lock);
+-         if (any)
++         if (darwin_relieve(dev, retire))
+             continue;
+       }
+       if (result != VK_SUCCESS)
+@@ -1162,12 +1394,9 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       if (kr != KERN_SUCCESS) {
+          if (!lazy_vma)
+             darwin_free_iova(dev, iova, alloc_size);
+-         if (!flushed) {   /* memory may be held by cached BOs */
++         if (!flushed) {   /* memory may be held by cached/retired BOs */
+             flushed = true;
+-            pthread_mutex_lock(&retire->lock);
+-            bool any = darwin_cache_flush(dev, retire);
+-            pthread_mutex_unlock(&retire->lock);
+-            if (any)
++            if (darwin_relieve(dev, retire))
+                continue;
+          }
+          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr);
+@@ -1248,11 +1477,14 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+    } obs_timer(dev->phase1_obs);
+    if (!(dw.params.flags & NativeAdrenoParamsHostImport))
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+-   VkResult collected = darwin_collect_retired(dev);
+-   if (collected != VK_SUCCESS)
+-      return collected;
+-   uint64_t iova;
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   VkResult status = darwin_wake_reaper(dev);
++   if (status != VK_SUCCESS)
++      return status;
++   uint64_t iova = 0;
+    VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && retire && darwin_relieve(dev, retire))
++      result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -1409,34 +1641,18 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+     * the VMA mutex for the same reason. */
+    const struct tu_bo gone = *bo;
+    memset(bo, 0, sizeof(*bo));
+-   darwin_reap_locked(dev, retire);
+-   if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
+-      /* The ring grows, its records in order from the head. */
+-      const unsigned capacity = retire->capacity ? retire->capacity * 2 : 64;
+-      struct darwin_retired_bo *entries = (struct darwin_retired_bo *)calloc(capacity, sizeof(*entries));
+-      if (entries) {
+-         for (unsigned i = 0; i < retire->count; ++i)
+-            entries[i] = retire->entries[(retire->head + i) % retire->capacity];
+-         free(retire->entries);
+-         retire->entries = entries;
+-         retire->capacity = capacity;
+-         retire->head = 0;
+-      }
+-   }
+-   if (retire->count < retire->capacity) {
+-      pthread_mutex_lock(&dw.lock);
+-      uint32_t fence = dw.last_fence;
+-      pthread_mutex_unlock(&dw.lock);
+-      unsigned slot = (retire->head + retire->count) % retire->capacity;
+-      retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.darwin_alloc_size ? gone.darwin_alloc_size : gone.size, gone.map,
+-                               gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only};
+-      ++retire->count;
++   /* Always enqueue onto the lock-free async reaper worker (zero synchronous BoFree/unmap
++    * on frame threads). Wake the worker immediately so freed BOs return to cache/kernel fast. */
++   pthread_mutex_lock(&dw.lock);
++   uint32_t fence = dw.last_fence;
++   pthread_mutex_unlock(&dw.lock);
++   struct darwin_retired_bo entry = {
++      gone.darwin_handle, gone.iova, gone.darwin_alloc_size ? gone.darwin_alloc_size : gone.size,
++      gone.map, gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only
++   };
++   if (darwin_ring_push(&retire->entries, &retire->capacity, &retire->head, &retire->count, &entry)) {
+       ++retire->enqueued;
+-      if (darwin_reap_locked(dev, retire) == VK_SUCCESS && darwin_bo_cache_idle_trim_enabled()) {
+-         darwin_cache_trim(dev, retire);
+-         if (retire->cache_count > 0 || retire->count > 0)
+-            darwin_arm_idle_trim_locked(retire);
+-      }
++      darwin_wake_reaper_locked(retire);
+    } else if (retire->failure == VK_SUCCESS) {
+       /* No reusable range is reported on error. The kernel still owns the handle
+        * and view; connection teardown must drain them, even if this record cannot fit. */
+@@ -2395,6 +2611,22 @@ darwin_device_init(struct tu_device *dev)
+       dw_close_connection();
+       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+    }
++   if (pthread_cond_init(&retire->cond, NULL)) {
++      pthread_cond_destroy(&retire->fence_watcher_cond);
++      pthread_mutex_destroy(&retire->lock);
++      vk_free(&dev->vk.alloc, retire);
++      dw_close_connection();
++      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   }
++   if (pthread_cond_init(&retire->drain_cond, NULL)) {
++      pthread_cond_destroy(&retire->cond);
++      pthread_cond_destroy(&retire->fence_watcher_cond);
++      pthread_mutex_destroy(&retire->lock);
++      vk_free(&dev->vk.alloc, retire);
++      dw_close_connection();
++      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   }
++   retire->dev = dev;
+    retire->fence_watcher_dev = dev;
+    dev->darwin_retire = retire;
+    pthread_mutex_lock(&darwin_stats_lock);
+@@ -2402,6 +2634,22 @@ darwin_device_init(struct tu_device *dev)
+    pthread_mutex_unlock(&darwin_stats_lock);
+    darwin_watch_memory_pressure();
+    retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
++   if (pthread_create(&retire->worker, NULL, darwin_reaper_thread, retire) == 0) {
++      retire->worker_started = true;
++   } else {
++      pthread_mutex_lock(&darwin_stats_lock);
++      if (darwin_stats_state == retire)
++         darwin_stats_state = NULL;
++      pthread_mutex_unlock(&darwin_stats_lock);
++      dev->darwin_retire = NULL;
++      pthread_cond_destroy(&retire->drain_cond);
++      pthread_cond_destroy(&retire->cond);
++      pthread_cond_destroy(&retire->fence_watcher_cond);
++      pthread_mutex_destroy(&retire->lock);
++      vk_free(&dev->vk.alloc, retire);
++      dw_close_connection();
++      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   }
+    /* M4.9 R2-1: Read status page BEFORE initial GetStatus so cached_fault_epoch <= GetStatus epoch. */
+    NativeAdrenoSharedStatus sp_init = {};
+    if (dw_read_shared_status(&sp_init) && !(sp_init.flags & NativeAdrenoStatusPoisoned)) {
+@@ -2427,6 +2675,14 @@ darwin_device_finish(struct tu_device *dev)
+       if (darwin_stats_state == retire)
+          darwin_stats_state = NULL;
+       pthread_mutex_unlock(&darwin_stats_lock);
++      pthread_mutex_lock(&retire->lock);
++      retire->stopping = true;
++      pthread_cond_broadcast(&retire->cond);
++      pthread_cond_broadcast(&retire->drain_cond);
++      const bool join_worker = retire->worker_started;
++      pthread_mutex_unlock(&retire->lock);
++      if (join_worker)
++         pthread_join(retire->worker, NULL);
+       pthread_mutex_lock(&dev->submit_mutex);
+       bool join_watcher = retire->fence_watcher_started;
+       retire->fence_watcher_stop = true;
+@@ -2447,8 +2703,11 @@ darwin_device_finish(struct tu_device *dev)
+                    retire->count, (unsigned long long)retire->pressure_waits);
+       if (retire->cache_stats.lookups)
+          darwin_cache_log(retire);
++      pthread_cond_destroy(&retire->drain_cond);
++      pthread_cond_destroy(&retire->cond);
+       pthread_mutex_destroy(&retire->lock);
+       free(retire->entries);
++      free(retire->evict_entries);
+       free(retire->cache);
+       vk_free(&dev->vk.alloc, retire);
+       dev->darwin_retire = NULL;

@@ -13,6 +13,9 @@
 #include <kern/thread_call.h>
 #include <mach/kmod.h>
 #include "wuji_goodix_proto.h"
+#include "wuji_accel_service.h"
+#include "wuji_haptics.h"
+extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 #include "wuji_usb_cdc_proto.h"
 extern "C" {
 #include "GeniSpi.h"
@@ -143,6 +146,8 @@ struct WujiInputState {
 	bool hadTouch;
 	/* r60: Bottom Home-Bar swipe-up -> Consumer Menu (0x40) virtual Home / App Switcher */
 	uint8_t lastPhysBtn;
+	uint64_t rotComboStartNs;
+	bool rotComboFired;
 	bool homeSwipeArmed;
 	bool homeSwipeFired;
 	bool homeDoubleClick;
@@ -1128,6 +1133,25 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 			uint8_t vmask = btn_out | ((gIn.homePulseStep == 1U || gIn.homePulseStep == 3U) ? WUJI_BTN_HOME : 0U);
 			wuji_hid_encode_button_report(vmask, rpt);
 			(void)wuji_hid_input_send_buttons(btnHid, rpt);
+		}
+	}
+	/* VolUp + VolDown simultaneous hold (>= 600 ms) cycles orientation without needing USB console */
+	{
+		const uint8_t rotMask = WUJI_BTN_VOL_UP | WUJI_BTN_VOL_DOWN;
+		if ((gIn.lastPhysBtn & rotMask) == rotMask) {
+			if (gIn.rotComboStartNs == 0ULL) {
+				gIn.rotComboStartNs = poll_now_ns;
+				gIn.rotComboFired   = false;
+			} else if (!gIn.rotComboFired && (poll_now_ns - gIn.rotComboStartNs) >= 600000000ULL) {
+				gIn.rotComboFired = true;
+				int nextOri = wuji_accel_cycle_orientation();
+				(void)wuji_haptics_trigger_pattern(WUJI_HAPTIC_SELECTION, 0);
+				wuji_boot_log("wuji: btn VolUp+VolDown hold -> rot %d (%s)\r\n",
+				              nextOri, wuji_accel_orient_name(nextOri));
+			}
+		} else {
+			gIn.rotComboStartNs = 0ULL;
+			gIn.rotComboFired   = false;
 		}
 	}
 	/* Drive non-blocking virtual Home (Consumer Menu 0x40) single/double click state machine */

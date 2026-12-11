@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * SM8850 (TB324ZC / qcom,canoe) DPU 13.0 + Apps SMMU v500 direct scanout pure helpers.
+ * SM8850 (TB324ZC / qcom,canoe) DPU 13.0 + Apps SMMU v500 direct scanout & VBlank IRQ pure helpers.
  */
 #include "wuji_dpu_direct_proto.h"
 
@@ -194,3 +194,137 @@ wuji_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, unsi
 	}
 	return WUJI_DPU_SLOT_BASE + (uint32_t)slot * WUJI_DPU_SLOT_BYTES;
 }
+
+uint32_t
+wuji_dpu_vsync_mode_mask(uint32_t mode)
+{
+	switch (mode) {
+	case WUJI_DPU_VSYNC_MODE_RD_PTR:
+		return WUJI_DPU_TEAR_IRQ_RD_PTR;
+	case WUJI_DPU_VSYNC_MODE_AR_DONE:
+		return WUJI_DPU_TEAR_IRQ_AR_DONE;
+	case WUJI_DPU_VSYNC_MODE_TE_ASSERT:
+		return WUJI_DPU_TEAR_IRQ_TE_ASSERT;
+	case WUJI_DPU_VSYNC_MODE_WR_PTR:
+		return WUJI_DPU_TEAR_IRQ_WR_PTR;
+	default:
+		return 0U;
+	}
+}
+
+uint32_t
+wuji_dpu_vsync_rdptr_cfg_sanitize(uint32_t cur_cfg, uint32_t panel_height)
+{
+	const uint32_t max_line = (panel_height > 0U) ? panel_height : 2560U;
+	if (cur_cfg >= 1U && cur_cfg <= max_line) {
+		return cur_cfg;
+	}
+	return 1U;
+}
+
+uint32_t
+wuji_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec)
+{
+	if (ticks_per_sec == 0ULL) {
+		return 0U;
+	}
+	const uint64_t whole_s = dt_ticks / ticks_per_sec;
+	const uint64_t rem     = dt_ticks % ticks_per_sec;
+	if (whole_s >= 4294ULL) {
+		return 0xFFFFFFFFU;
+	}
+	const uint64_t us = whole_s * 1000000ULL + (rem * 1000000ULL) / ticks_per_sec;
+	return (us > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)us;
+}
+
+void
+wuji_dpu_vsync_stats_init(struct wuji_dpu_vsync_stats *s, uint32_t mode, uint32_t storm_limit)
+{
+	if (!s) return;
+	uint8_t *p = (uint8_t *)s;
+	for (size_t i = 0U; i < sizeof(*s); i++) {
+		p[i] = 0U;
+	}
+	s->mode        = mode;
+	s->target_mask = wuji_dpu_vsync_mode_mask(mode);
+	s->storm_limit = (storm_limit > 0U) ? storm_limit : WUJI_DPU_VSYNC_IRQ_STORM_LIMIT;
+}
+
+void
+wuji_dpu_vsync_stats_on_wake(struct wuji_dpu_vsync_stats *s)
+{
+	if (!s) return;
+	/* Clear prior timestamp so screen-off sleep duration does not inflate dt_max_us. */
+	s->last_abs        = 0ULL;
+	s->spurious_streak = 0U;
+}
+
+enum wuji_dpu_vsync_isr_action
+wuji_dpu_vsync_stats_step(struct wuji_dpu_vsync_stats *s,
+                          uint32_t tear_st,
+                          uint64_t abs_now,
+                          uint64_t cont_now,
+                          uint64_t ticks_per_sec,
+                          uint32_t frame,
+                          uint32_t rdptr)
+{
+	if (!s || s->target_mask == 0U || s->storm_tripped != 0U) {
+		return WUJI_DPU_VSYNC_ACT_NONE;
+	}
+	s->last_raw_st = tear_st;
+
+	if ((tear_st & s->target_mask) != 0U) {
+		if (s->last_abs != 0ULL && abs_now >= s->last_abs && ticks_per_sec > 0ULL) {
+			const uint32_t dt_us = wuji_dpu_ticks_to_us(abs_now - s->last_abs, ticks_per_sec);
+			s->dt_last_us = dt_us;
+			if (s->dt_samples == 0U || dt_us < s->dt_min_us) {
+				s->dt_min_us = dt_us;
+			}
+			if (s->dt_samples == 0U || dt_us > s->dt_max_us) {
+				s->dt_max_us = dt_us;
+			}
+			s->dt_samples++;
+		}
+		s->last_abs        = abs_now;
+		s->last_cont       = cont_now;
+		s->last_frame      = frame;
+		s->last_rdptr      = rdptr;
+		s->count++;
+		s->spurious_streak = 0U;
+		return WUJI_DPU_VSYNC_ACT_VBLANK;
+	}
+
+	s->spurious_total++;
+	s->spurious_streak++;
+	if (s->spurious_streak >= s->storm_limit) {
+		s->storm_tripped = 1U;
+		return WUJI_DPU_VSYNC_ACT_STORM;
+	}
+	return WUJI_DPU_VSYNC_ACT_SPURIOUS;
+}
+
+void
+wuji_dpu_vsync_stats_to_snap(const struct wuji_dpu_vsync_stats *s,
+                             struct wuji_dpu_vsync_snap *out)
+{
+	if (!out) return;
+	if (!s) {
+		uint8_t *p = (uint8_t *)out;
+		for (size_t i = 0U; i < sizeof(*out); i++) {
+			p[i] = 0U;
+		}
+		return;
+	}
+	out->abs_time      = s->last_abs;
+	out->cont_time     = s->last_cont;
+	out->count         = s->count;
+	out->frame         = s->last_frame;
+	out->rdptr         = s->last_rdptr;
+	out->dt_last_us    = s->dt_last_us;
+	out->dt_min_us     = s->dt_min_us;
+	out->dt_max_us     = s->dt_max_us;
+	out->spurious      = s->spurious_total;
+	out->storm_tripped = s->storm_tripped;
+	out->mode          = s->mode;
+}
+

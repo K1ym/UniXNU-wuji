@@ -1,0 +1,105 @@
+diff --git a/bridge/NativeMetalHostMapping.rs b/bridge/NativeMetalHostMapping.rs
+index 4a418b2..4b984a1 100644
+--- a/bridge/NativeMetalHostMapping.rs
++++ b/bridge/NativeMetalHostMapping.rs
+@@ -325,7 +325,9 @@ mod tests {
+     }
+ }
+ 
+-/// Copy caller-owned bytes through the VM API, which reports a hole or remap as an error.
++/// Copy caller-owned bytes through the VM API on macOS (which reports a hole or remap as an
++/// error), or directly on iOS/iPadOS where Seatbelt denies `mach_vm_read_overwrite` on
++/// `mach_task_self()` with `KERN_DENIED` (53) for sandboxed system processes.
+ /// No Rust slice borrows memory that another process or thread can replace.
+ #[cfg(target_vendor = "apple")]
+ pub unsafe fn copy_readable(
+@@ -333,42 +335,59 @@ pub unsafe fn copy_readable(
+     destination: NonNull<u8>,
+     length: u64,
+ ) -> Result<(), String> {
+-    unsafe extern "C" {
+-        static mach_task_self_: u32;
+-        fn mach_vm_read_overwrite(
+-            task: u32,
+-            source: u64,
+-            length: u64,
+-            destination: u64,
+-            copied: *mut u64,
+-        ) -> i32;
+-    }
+     if length == 0 {
+         return Ok(());
+     }
+-    if source.is_null()
+-        || (source as usize)
+-            .checked_add(usize::try_from(length).map_err(|_| "host copy length overflow")?)
+-            .is_none()
+-    {
++    let length_usize = usize::try_from(length).map_err(|_| "host copy length overflow")?;
++    if source.is_null() || (source as usize).checked_add(length_usize).is_none() {
+         return Err("host copy source range overflows".into());
+     }
+-    let mut copied = 0;
+-    let status = unsafe {
+-        mach_vm_read_overwrite(
+-            mach_task_self_,
+-            source as u64,
+-            length,
+-            destination.as_ptr() as u64,
+-            &mut copied,
+-        )
+-    };
+-    if status != 0 || copied != length {
+-        return Err(format!(
+-            "host bytes unavailable: VM status {status}, copied {copied}/{length}"
+-        ));
++    #[cfg(target_os = "ios")]
++    {
++        // SAFETY: Metal's `newBufferWithBytes:length:options:` contract guarantees `source`
++        // is readable for `length` bytes for the duration of the call; iOS/iPadOS Seatbelt
++        // denies `mach_vm_read_overwrite` with KERN_DENIED (53) even for `mach_task_self()`.
++        unsafe {
++            std::ptr::copy_nonoverlapping(source, destination.as_ptr(), length_usize);
++        }
++        return Ok(());
++    }
++    #[cfg(not(target_os = "ios"))]
++    {
++        unsafe extern "C" {
++            static mach_task_self_: u32;
++            fn mach_vm_read_overwrite(
++                task: u32,
++                source: u64,
++                length: u64,
++                destination: u64,
++                copied: *mut u64,
++            ) -> i32;
++        }
++        let mut copied = 0;
++        let status = unsafe {
++            mach_vm_read_overwrite(
++                mach_task_self_,
++                source as u64,
++                length,
++                destination.as_ptr() as u64,
++                &mut copied,
++            )
++        };
++        if status == 53 {
++            // KERN_DENIED under strict Seatbelt sandbox: fall back to direct copy.
++            unsafe {
++                std::ptr::copy_nonoverlapping(source, destination.as_ptr(), length_usize);
++            }
++            return Ok(());
++        }
++        if status != 0 || copied != length {
++            return Err(format!(
++                "host bytes unavailable: VM status {status}, copied {copied}/{length}"
++            ));
++        }
++        Ok(())
+     }
+-    Ok(())
+ }
+ #[cfg(not(target_vendor = "apple"))]
+ pub unsafe fn copy_readable(

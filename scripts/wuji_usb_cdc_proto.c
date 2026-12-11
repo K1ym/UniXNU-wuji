@@ -508,12 +508,13 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 	if (!p || !out) return false;
 	out->kind = WUJI_CMD_NONE;
 	out->arg0 = out->arg1 = out->arg2 = 0;
+	out->text[0] = '\0';
 
-	/* Instant single-char diagnostic commands when line buffer is empty */
+	/* Instant single-char diagnostic commands when line buffer is empty
+	 * (r/R moved to line-buffered so multi-char 'rot' command parses cleanly) */
 	if (p->len == 0U && p->overflow == 0U) {
 		if (ch == 'h' || ch == 'H') { out->kind = WUJI_CMD_HEARTBEAT;  return true; }
 		if (ch == 't' || ch == 'T') { out->kind = WUJI_CMD_TOUCH_DUMP; return true; }
-		if (ch == 'r' || ch == 'R') { out->kind = WUJI_CMD_REGS;       return true; }
 		if (ch == 'm' || ch == 'M') { out->kind = WUJI_CMD_MATRIX;     return true; }
 		if (ch == 'c' || ch == 'C') { out->kind = WUJI_CMD_RECAL;      return true; }
 		if (ch == '?')              { out->kind = WUJI_CMD_HELP;       return true; }
@@ -717,12 +718,71 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 		    (buf[2] == 'f' || buf[2] == 'F') && (buf[3] == 'i' || buf[3] == 'I') &&
 		    (buf[4] == ' ' || buf[4] == '\t')) {
 			const char *s = buf + 4;
+			while (*s == ' ' || *s == '\t') s++;
+			if ((s[0] == 's' || s[0] == 'S') && (s[1] == 'c' || s[1] == 'C') &&
+			    (s[2] == 'a' || s[2] == 'A') && (s[3] == 'n' || s[3] == 'N') && s[4] == '\0') {
+				out->kind = WUJI_CMD_WIFI;
+				out->arg0 = 10;
+				return true;
+			}
 			int32_t act = -1;
 			if (parse_next_int(&s, &act)) {
 				while (*s == ' ' || *s == '\t') s++;
-				if (*s == '\0' && (act == 0 || act == 1)) {
+				if (*s == '\0' && (act >= 0 && act <= 3)) {
 					out->kind = WUJI_CMD_WIFI;
 					out->arg0 = act;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* r: Goodix register dump (line-buffered so 'rot' can share leading r) */
+		if (n == 1U && (buf[0] == 'r' || buf[0] == 'R')) {
+			out->kind = WUJI_CMD_REGS;
+			return true;
+		}
+		/* vib or 'vib <arg>': dual AW8693x haptics status / trigger / selftest */
+		if (n >= 3U && (buf[0] == 'v' || buf[0] == 'V') && (buf[1] == 'i' || buf[1] == 'I') &&
+		    (buf[2] == 'b' || buf[2] == 'B') && (n == 3U || buf[3] == ' ' || buf[3] == '\t')) {
+			out->kind = WUJI_CMD_VIB;
+			out->text[0] = '\0';
+			if (n > 3U) {
+				const char *s = buf + 3;
+				while (*s == ' ' || *s == '\t') s++;
+				size_t k = 0U;
+				while (s[k] != '\0' && k + 1U < sizeof(out->text)) {
+					out->text[k] = s[k];
+					k++;
+				}
+				out->text[k] = '\0';
+			}
+			return true;
+		}
+		/* rot/ori / 'rot <0|1|2|3|off>': immediate landscape/portrait rotation control */
+		if (n >= 3U &&
+		    (((buf[0] == 'r' || buf[0] == 'R') && (buf[1] == 'o' || buf[1] == 'O') && (buf[2] == 't' || buf[2] == 'T')) ||
+		     ((buf[0] == 'o' || buf[0] == 'O') && (buf[1] == 'r' || buf[1] == 'R') && (buf[2] == 'i' || buf[2] == 'I'))) &&
+		    (n == 3U || buf[3] == ' ' || buf[3] == '\t')) {
+			if (n == 3U) {
+				out->kind = WUJI_CMD_ROT;
+				out->arg0 = -2;
+				return true;
+			}
+			const char *s = buf + 3;
+			while (*s == ' ' || *s == '\t') s++;
+			if ((s[0] == 'o' || s[0] == 'O') && (s[1] == 'f' || s[1] == 'F') &&
+			    (s[2] == 'f' || s[2] == 'F') && s[3] == '\0') {
+				out->kind = WUJI_CMD_ROT;
+				out->arg0 = -1;
+				return true;
+			}
+			int32_t ori = -2;
+			if (parse_next_int(&s, &ori)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && ori >= 0 && ori <= 3) {
+					out->kind = WUJI_CMD_ROT;
+					out->arg0 = ori;
 					return true;
 				}
 			}

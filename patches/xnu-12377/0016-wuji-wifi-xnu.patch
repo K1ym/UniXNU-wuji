@@ -1,0 +1,255 @@
+WCN7860 (Peach) Wi-Fi Stage 2 XNU kernel support for Lenovo Legion Y700 Wuji:
+  1. osfmk/arm/pmap/pmap.c: map SM8850 low-4GB Wi-Fi DMA arena (0xB0000000..0xB8000000)
+     as Normal Non-Cacheable (CACHE_ATTRINDX_WRITECOMB) instead of Device memory.
+  2. bsd/kern/kern_event.c: allow MCLBYTES (m_getcl) for KEV_VENDOR_APPLE /
+     KEV_IEEE80211_CLASS so 540-byte iPadOS 27 association events succeed.
+  3. bsd/kern/kern_exec.c: when boot-arg wuji-wifi >= 3, mount /private/var/ngpu/xpc
+     and /private/var/ngpu/wifi-bin before AppSync so launchd.plist cache and
+     unixnu-wpa_supplicant stack cleanly with AppSync.
+  4. bsd/dev/wuji_ufs.c: export strictly read-only wuji_ufs_lun4_capacity() and
+     wuji_ufs_lun4_read() serialized on wuji_ufs_cmd_lock without touching LUN 0
+     state or wuji_ufs.bounce.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 3938739..4e9729b 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2945,3 +2945,147 @@ wuji_ufs_rootdev(dev_t *dev, char *bsd_name, size_t bsd_name_len)
+ 	return 0;
+ #endif
+ }
++
++/*
++ * Strictly read-only UFS LUN 4 accessor for WCN7860 modem_a firmware loading.
++ * Uses only ufs_command_unlocked(4, ..., to_device=FALSE) under wuji_ufs_cmd_lock
++ * with a dedicated LUN 4 copy path (never touches LUN 0 state, wuji_ufs.bounce,
++ * or wuji_ufs_bounce_lock, and never issues any WRITE command).
++ */
++#define WUJI_UFS_LUN4 4U
++static uint64_t  wuji_ufs_lun4_blocks;
++static uint32_t  wuji_ufs_lun4_block_bytes;
++static boolean_t wuji_ufs_lun4_ready;
++
++int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
++int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
++
++static int
++wuji_ufs_lun4_probe_locked(void)
++{
++	static const uint8_t tur[6] = { 0x00, 0, 0, 0, 0, 0 };
++	uint8_t cap_cdb[10] = { 0 };
++	uint32_t ocs = 0;
++	uint32_t last_lba, block_size;
++	int error = 0;
++
++	if (wuji_ufs_lun4_ready) {
++		return 0;
++	}
++	if (!wuji_ufs.ready || wuji_ufs.data == NULL || wuji_ufs.dma_blocks == 0) {
++		return ENXIO;
++	}
++
++	/* Clear initial UNIT ATTENTION on LUN 4 via read-only TEST UNIT READY. */
++	for (unsigned attempt = 0; attempt < 4; attempt++) {
++		error = ufs_command_unlocked(WUJI_UFS_LUN4, tur, sizeof(tur), 0, FALSE, &ocs);
++		if (error == 0) {
++			break;
++		}
++	}
++
++	/* READ CAPACITY(10) on LUN 4 (strictly data-in, to_device = FALSE). */
++	cap_cdb[0] = 0x25;
++	error = ufs_command_unlocked(WUJI_UFS_LUN4, cap_cdb, sizeof(cap_cdb), 8, FALSE, &ocs);
++	if (error != 0) {
++		return error;
++	}
++	last_lba = ((uint32_t)wuji_ufs.data[0] << 24) |
++	    ((uint32_t)wuji_ufs.data[1] << 16) |
++	    ((uint32_t)wuji_ufs.data[2] << 8) | (uint32_t)wuji_ufs.data[3];
++	block_size = ((uint32_t)wuji_ufs.data[4] << 24) |
++	    ((uint32_t)wuji_ufs.data[5] << 16) |
++	    ((uint32_t)wuji_ufs.data[6] << 8) | (uint32_t)wuji_ufs.data[7];
++	if (last_lba == 0xffffffffU || block_size != WUJI_UFS_BLOCK) {
++		return ENXIO;
++	}
++
++	wuji_ufs_lun4_blocks = (uint64_t)last_lba + 1ULL;
++	wuji_ufs_lun4_block_bytes = block_size;
++	wuji_ufs_lun4_ready = TRUE;
++	return 0;
++}
++
++int
++wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out)
++{
++	int error;
++
++	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	error = wuji_ufs_lun4_probe_locked();
++	if (error == 0) {
++		if (blocks_out != NULL) {
++			*blocks_out = wuji_ufs_lun4_blocks;
++		}
++		if (block_bytes_out != NULL) {
++			*block_bytes_out = wuji_ufs_lun4_block_bytes;
++		}
++	}
++	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	return error;
++}
++
++int
++wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst)
++{
++	uint8_t *out = (uint8_t *)dst;
++	uint64_t lun4_blocks;
++	uint32_t max_run;
++	int error;
++
++	if (count == 0) {
++		return 0;
++	}
++	if (dst == NULL) {
++		return EINVAL;
++	}
++
++	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	error = wuji_ufs_lun4_probe_locked();
++	lun4_blocks = wuji_ufs_lun4_blocks;
++	max_run = wuji_ufs.dma_blocks;
++	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	if (error != 0) {
++		return error;
++	}
++
++	if (max_run == 0 || max_run > (uint32_t)(DATA_BYTES / WUJI_UFS_BLOCK)) {
++		max_run = (uint32_t)(DATA_BYTES / WUJI_UFS_BLOCK);
++	}
++	if (lba > ~0ULL - (uint64_t)count || lba + (uint64_t)count > lun4_blocks ||
++	    (lba + (uint64_t)count - 1ULL) > 0xffffffffULL) {
++		return EIO;
++	}
++
++	while (count > 0) {
++		uint8_t cdb[10];
++		uint32_t ocs = 0;
++		uint32_t run = count < max_run ? count : max_run;
++		uint32_t length = run * (uint32_t)WUJI_UFS_BLOCK;
++
++		cdb[0] = 0x28; /* READ(10) - strictly read-only */
++		cdb[1] = 0;
++		cdb[2] = (uint8_t)(lba >> 24);
++		cdb[3] = (uint8_t)(lba >> 16);
++		cdb[4] = (uint8_t)(lba >> 8);
++		cdb[5] = (uint8_t)lba;
++		cdb[6] = 0;
++		cdb[7] = (uint8_t)(run >> 8);
++		cdb[8] = (uint8_t)run;
++		cdb[9] = 0;
++
++		lck_mtx_lock(&wuji_ufs_cmd_lock);
++		error = ufs_command_unlocked(WUJI_UFS_LUN4, cdb, sizeof(cdb), length, FALSE, &ocs);
++		if (error == 0) {
++			memcpy(out, wuji_ufs.data, length);
++		}
++		lck_mtx_unlock(&wuji_ufs_cmd_lock);
++		if (error != 0) {
++			return error;
++		}
++		out += length;
++		lba += run;
++		count -= run;
++	}
++	return 0;
++}
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..290e44f 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8912,22 +8912,21 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 	}
+ #endif /* SKYWALK && XNU_TARGET_OS_OSX */
+ 
+-	/* Verify the message is small enough to fit in one mbuf w/o cluster */
++	/* iPadOS 27 association events carry a 540-byte result structure. */
++	u_int32_t maximum = event_msg->vendor_code == KEV_VENDOR_APPLE &&
++	    event_msg->kev_class == KEV_IEEE80211_CLASS ? MCLBYTES : MLEN;
+ 	total_size = KEV_MSG_HEADER_SIZE;
+-
+ 	for (i = 0; i < 5; i++) {
+ 		if (event_msg->dv[i].data_length == 0) {
+ 			break;
+ 		}
++		if (event_msg->dv[i].data_length > maximum - total_size) {
++			os_atomic_inc(&kevtstat.kes_toobig, relaxed);
++			return EMSGSIZE;
++		}
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+-
+-	if (total_size > MLEN) {
+-		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+-		return EMSGSIZE;
+-	}
+-
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 9fcde7c..cfa322b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8724,6 +8724,26 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
++	/* WCN7860 Stage 2b (wuji-wifi >= 3): overlay launchd.plist cache and
++	 * unixnu-wpa_supplicant before AppSync so /usr/libexec union layers stack. */
++	uint32_t wuji_wifi_mode = 0;
++	PE_parse_boot_argn("wuji-wifi", &wuji_wifi_mode, sizeof(wuji_wifi_mode));
++	if (wuji_wifi_mode >= 3) {
++		static const char wifi_xpc_source[] = "/private/var/ngpu/xpc";
++		static const char wifi_xpc_point[] = "/System/Library/xpc";
++		static volatile int wifi_cache_stage, wifi_cache_status;
++		native_gpu_addon_mount(p, scratch, 0x600, wifi_xpc_source, sizeof(wifi_xpc_source),
++		    wifi_xpc_point, sizeof(wifi_xpc_point), "/System/Library/xpc/foreground_user_endpoints.plist",
++		    "/System/Library/xpc/launchd.plist", &wifi_cache_stage, &wifi_cache_status);
++		static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin";
++		static const char wifi_bin_point[] = "/usr/libexec";
++		static volatile int wifi_bin_stage, wifi_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, wifi_bin_source, sizeof(wifi_bin_source),
++		    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
++		    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
++		printf("[wuji-wifi] xpc=%d/%d bin=%d/%d\n",
++		    wifi_cache_stage, wifi_cache_status, wifi_bin_stage, wifi_bin_status);
++	}
+ 	/* AppSync uses owner-signed copies at the original service paths. Mount
+ 	 * the adapter first so a missing library cannot hide a system executable. */
+ 	uint32_t appsync_enabled = 0;
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 0c1ece2..b6b495a 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1999,7 +1999,8 @@ pmap_map_bd_with_options(
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
++		/* SM8850 Wi-Fi DMA arena (0xB0000000..0xB8000000) is low DDR outside gDramBase: Normal-NC, not Device. */
++		if (is_dram_addr(start) || (start >= 0xb0000000ULL && end <= 0xb8000000ULL)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6101,8 +6102,8 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		/* DRAM outside the gDramBase window (more than one physical range) is still managed memory: Normal, not Device. */
+-		if (is_dram_addr(pa) || pa_valid(pa)) {
++		/* DRAM outside the gDramBase window (more than one physical range, plus SM8850 Wi-Fi DMA 0xB0000000..0xB8000000) is Normal-NC, not Device. */
++		if (is_dram_addr(pa) || pa_valid(pa) || (pa >= 0xb0000000ULL && pa < 0xb8000000ULL)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS

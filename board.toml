@@ -81,7 +81,7 @@ kernel_args = [
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3",
   "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=222", "pagani-gpu-dcvs-max=1050", "ci-mps=0", "fb-gpu=1", "fb-bgra=1", "dpu-scanout=2", "wuji-te-phase-us=20000",
-  "backlight=1", "battery=1",
+  "backlight=1", "battery=1", "wuji-haptics=1", "wuji-rot=1",
   # fix12: patch 0015 writes launchd's disabled.plist from these (before fix12 nothing read disable-watchdogd).
   "disable-watchdogd=1", "lite=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1",
   # Native Apple USB (05ac:12ab) with the kernel console on usbmux port 6278; usb=0 gives the COM4 CDC console instead.
@@ -96,6 +96,10 @@ data_gib = 32
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 appsync = true
+wifi_tool = "scripts/build-wuji-wifi-userspace.py"
+wifi_target = "ios27"
+wifi_launchd_cache = true
+wifi_bin_prefix = "wifi-bin"
 
 [package]
 unixnu = "../UniXNU-27"

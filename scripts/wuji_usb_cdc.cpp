@@ -51,8 +51,13 @@ extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" uint32_t wuji_hid_get_last_edge_px(void);
 extern "C" void wuji_wifi_init(void);
 extern "C" int wuji_wifi_stage1_probe(void);
+extern "C" int wuji_wifi_stage2_bringup(unsigned mode);
+extern "C" int wuji_wifi_stage2_scan(void);
+extern "C" size_t wuji_wifi_stage2_format_scan(char *buf, size_t len);
 extern "C" void wuji_wifi_stage1_quiesce(const char *reason);
 extern "C" size_t wuji_wifi_format_status(char *buf, size_t len);
+#include "wuji_haptics.h"
+#include "wuji_accel_service.h"
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -842,14 +847,38 @@ usb_handle_console_cmd(char ch)
 	}
 	case WUJI_CMD_WIFI: {
 		if (cmd.arg0 == 1) (void)wuji_wifi_stage1_probe();
+		else if (cmd.arg0 == 2) (void)wuji_wifi_stage2_bringup(2U);
+		else if (cmd.arg0 == 3) (void)wuji_wifi_stage2_bringup(3U);
 		else if (cmd.arg0 == 0) wuji_wifi_stage1_quiesce("cmd");
-		char wbuf[256];
+		else if (cmd.arg0 == 10) {
+			(void)wuji_wifi_stage2_scan();
+			char sbuf[1024];
+			size_t sn = wuji_wifi_stage2_format_scan(sbuf, sizeof(sbuf));
+			if (sn > 0U) (void)wuji_log_ring_write(&gUsb.ring, sbuf, sn);
+		}
+		char wbuf[512];
 		size_t n = wuji_wifi_format_status(wbuf, sizeof(wbuf));
 		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, wbuf, n);
 		break;
 	}
+	case WUJI_CMD_VIB: {
+		(void)wuji_haptics_cmd(cmd.text);
+		break;
+	}
+	case WUJI_CMD_ROT: {
+		if (cmd.arg0 >= -1 && cmd.arg0 <= 3) {
+			(void)wuji_accel_set_orientation(cmd.arg0);
+		}
+		char rbuf[192];
+		size_t n = wuji_accel_format_status(rbuf, sizeof(rbuf));
+		if (n > 0U) {
+			(void)wuji_log_ring_write(&gUsb.ring, rbuf, n);
+			usb_ring_puts("\r\n");
+		}
+		break;
+	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0|1]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0..3|scan]' 'vib [l|r|lr|test|stop]' 'rot [0..3|off]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");

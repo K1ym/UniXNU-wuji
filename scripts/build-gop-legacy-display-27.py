@@ -39,11 +39,12 @@ sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 ABI_PATH = SCRIPTS_DIR / f'legacy-display-{BUILD}.json'
 HID_ABI_PATH = SCRIPTS_DIR / f'hid-device-{BUILD}.json'
+HID_ES_ABI_PATH = SCRIPTS_DIR / f'hid-event-service-{BUILD}.json'
 ACCEL_ABI_PATH = ROOT / f'scripts/data/ioaccelerator-base-abi-{BUILD}.json'
 
 
-def run(cmd, **kw):
-    return subprocess.check_output([str(x) for x in cmd], timeout=300, **kw)
+def run(cmd, timeout=300, **kw):
+    return subprocess.check_output([str(x) for x in cmd], timeout=timeout, **kw)
 
 
 def require(v, why):
@@ -350,13 +351,23 @@ disp_patches = [
         'extern "C" void wuji_display_power_changed(uint32_t state,int32_t status);\n'
         'extern "C" void wuji_backlight_note_frame(void);\n'
         'extern "C" void adreno830_dcvs_late_frame(uint32_t late_us);\n'
+        'extern "C" void adreno830_dcvs_vsync(void);\n'
+        'struct wuji_dpu_vsync_snap {\n'
+        '    uint64_t abs_time,cont_time,count;\n'
+        '    uint32_t frame,rdptr,dt_last_us,dt_min_us,dt_max_us,spurious,storm_tripped,mode;\n'
+        '};\n'
         'extern "C" bool wuji_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride,uint32_t mode);\n'
         'extern "C" bool wuji_dpu_flip(uint32_t iova,uint32_t stride);\n'
         'extern "C" bool wuji_dpu_flush_pending(uint32_t *raw_flush);\n'
         'extern "C" bool wuji_dpu_faulted(void);\n'
         'extern "C" uint32_t wuji_dpu_vig0_addr(void);\n'
         'extern "C" uint32_t wuji_dpu_panel_iova(void);\n'
-        'extern "C" uint32_t wuji_dpu_panel_stride(void);'
+        'extern "C" uint32_t wuji_dpu_panel_stride(void);\n'
+        'extern "C" int  wuji_dpu_vsync_irq_start(void (*cb)(void *),void *ctx,uint32_t mode);\n'
+        'extern "C" void wuji_dpu_vsync_irq_stop(void);\n'
+        'extern "C" void wuji_dpu_vsync_irq_set_sleep(bool sleeping);\n'
+        'extern "C" bool wuji_dpu_vsync_irq_active(void);\n'
+        'extern "C" bool wuji_dpu_vsync_irq_snapshot(struct wuji_dpu_vsync_snap *out);'
     ),
     (
         '    IOMemoryMap *mdpMap=nullptr;\n    volatile uint32_t *mdp=nullptr;\n',
@@ -445,14 +456,124 @@ disp_patches = [
         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'
         '    }\n'
         '    IOReturn requestPowerChange(uint32_t state,void *arg) override {\n'
+        '        if(state==0)wuji_dpu_vsync_irq_set_sleep(true);\n'
         '        IOReturn st=IOMobileFramebufferLegacy::requestPowerChange(state,arg);\n'
         '        wuji_display_power_changed(state,st);\n'
+        '        if(state!=0)wuji_dpu_vsync_irq_set_sleep(false);\n'
         '        return st;\n'
         '    }'
     ),
     (
         '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;',
         '                if(us>=5500)adreno830_dcvs_late_frame(us);\n                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;'
+    ),
+    (
+        '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;',
+        '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;\n'
+        '    IOInterruptEventSource *vsyncIrqEvent;\n'
+        '    uint64_t hwVsyncLastCount;\n'
+        '    uint32_t hwVsyncActive,hwVsyncFaultHandled,hwLatchIrqHits;\n'
+        '    static void onWujiVsyncIsrWake(void *ctx) {\n'
+        '        auto *d=static_cast<NativeLegacyDisplay *>(ctx);\n'
+        '        if(d && d->vsyncIrqEvent)d->vsyncIrqEvent->interruptOccurred(nullptr,nullptr,0);\n'
+        '    }\n'
+        '    static void wujiVsyncIrqFired(OSObject *owner,IOInterruptEventSource *,int) {\n'
+        '        static_cast<NativeLegacyDisplay *>(owner)->onHwVsyncWork();\n'
+        '    }\n'
+        '    void onHwVsyncWork() {\n'
+        '        struct wuji_dpu_vsync_snap snap={};\n'
+        '        if(!wuji_dpu_vsync_irq_snapshot(&snap))return;\n'
+        '        if(snap.storm_tripped) {\n'
+        '            if(!hwVsyncFaultHandled) {\n'
+        '                hwVsyncFaultHandled=1;\n'
+        '                __atomic_store_n(&hwVsyncActive,0u,__ATOMIC_RELEASE);\n'
+        '                IOLog("wuji-vsync-irq: storm-fallback (spurious=%u)\\n",snap.spurious);\n'
+        '                armVsync();\n'
+        '            }\n'
+        '            return;\n'
+        '        }\n'
+        '        if(snap.count==0)return;\n'
+        '        if(!__atomic_load_n(&hwVsyncActive,__ATOMIC_RELAXED)) {\n'
+        '            __atomic_store_n(&hwVsyncActive,1u,__ATOMIC_RELEASE);\n'
+        '            if(vsyncTimer){vsyncTimer->cancelTimeout();vsyncArmed=false;}\n'
+        '        }\n'
+        '        vsyncPllAnchor=snap.abs_time;\n'
+        '        if(snap.count!=hwVsyncLastCount) {\n'
+        '            hwVsyncLastCount=snap.count;\n'
+        '            adreno830_dcvs_vsync();\n'
+        '            if(vsyncWanted()) {\n'
+        '                native_legacy_vsync_notify(this,snap.abs_time,snap.cont_time,vsyncInterval);\n'
+        '                native_legacy_vsync_observed(1,vsyncHz);\n'
+        '            }\n'
+        '            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
+        '        }\n'
+        '        if(latchRequest) {\n'
+        '            if(latchTimer)latchTimer->cancelTimeout();\n'
+        '            hwLatchIrqHits++;\n'
+        '            latchTick();\n'
+        '        }\n'
+        '    }\n'
+        '    void startWujiVsyncIrq() {\n'
+        '        uint32_t mode=0;\n'
+        '        if(!PE_parse_boot_argn("dpu-vsync-irq",&mode,sizeof(mode)) || mode<1 || mode>4)return;\n'
+        '        if(vsyncIrqEvent)return;\n'
+        '        IOWorkLoop *loop=getWorkLoop();\n'
+        '        if(!loop)return;\n'
+        '        vsyncIrqEvent=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::wujiVsyncIrqFired);\n'
+        '        if(!vsyncIrqEvent)return;\n'
+        '        if(loop->addEventSource(vsyncIrqEvent)!=kIOReturnSuccess){OSSafeReleaseNULL(vsyncIrqEvent);return;}\n'
+        '        vsyncIrqEvent->enable();\n'
+        '        if(wuji_dpu_vsync_irq_start(&NativeLegacyDisplay::onWujiVsyncIsrWake,this,mode)!=0) {\n'
+        '            vsyncIrqEvent->disable();\n'
+        '            loop->removeEventSource(vsyncIrqEvent);\n'
+        '            OSSafeReleaseNULL(vsyncIrqEvent);\n'
+        '        }\n'
+        '    }\n'
+        '    void stopWujiVsyncIrq() {\n'
+        '        wuji_dpu_vsync_irq_stop();\n'
+        '        __atomic_store_n(&hwVsyncActive,0u,__ATOMIC_RELEASE);\n'
+        '        if(vsyncIrqEvent) {\n'
+        '            vsyncIrqEvent->disable();\n'
+        '            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncIrqEvent);\n'
+        '            OSSafeReleaseNULL(vsyncIrqEvent);\n'
+        '        }\n'
+        '    }'
+    ),
+    (
+        '    void armLatchTimer(bool initial) {\n'
+        '        if(!latchTimer)return;',
+        '    void armLatchTimer(bool initial) {\n'
+        '        if(!latchTimer)return;\n'
+        '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active()) {\n'
+        '            latchCoarseWake=false;\n'
+        '            latchTimer->setTimeoutUS(12000);\n'
+        '            return;\n'
+        '        }'
+    ),
+    (
+        '    void armVsync() {\n'
+        '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;',
+        '    void armVsync() {\n'
+        '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active())return;\n'
+        '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;'
+    ),
+    (
+        '    void vsyncTick() {\n'
+        '        vsyncArmed=false;',
+        '    void vsyncTick() {\n'
+        '        vsyncArmed=false;\n'
+        '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active())return;'
+    ),
+    (
+        '    void stopVsync() {\n'
+        '        if(latchTimer)latchTimer->cancelTimeout();',
+        '    void stopVsync() {\n'
+        '        stopWujiVsyncIrq();\n'
+        '        if(latchTimer)latchTimer->cancelTimeout();'
+    ),
+    (
+        '        startVsync();startDirect();return true;',
+        '        startVsync();startDirect();startWujiVsyncIrq();return true;'
     ),
 ]
 for old_s, new_s in disp_patches:
@@ -585,15 +706,45 @@ board_objs = [
     ks_late, gop_late,
 ]
 
-for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq', 'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wifi_pcie'):
+ath12k_out = OUT / 'ath12k-peach'
+ath12k_out.mkdir(parents=True, exist_ok=True)
+ath12k_stdout = run([
+    'python3', str(SCRIPTS_DIR / 'build-wuji-ath12k.py'),
+    '--output', str(ath12k_out),
+    '--triple', 'arm64e-apple-ios27.0',
+], timeout=600, text=True)
+ath12k_objs = [
+    Path(line[4:].strip())
+    for line in ath12k_stdout.splitlines()
+    if line.startswith('OBJ ')
+]
+require(len(ath12k_objs) >= 100, f'Expected >=100 Ath12kPeach objs, got {len(ath12k_objs)}')
+ath12k_inc = ath12k_out / 'include'
+
+for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq',
+             'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wifi_pcie', 'wuji_haptics'):
     dst = OUT / f'{stem}.o'
     compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
     board_objs.append(dst)
 
-for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes', 'wuji_dpu_direct_proto', 'wuji_wifi_proto'):
+for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes',
+             'wuji_dpu_direct_proto', 'wuji_wifi_proto', 'wuji_ufs_fat16', 'wuji_wifi_dma',
+             'wuji_gcc_arbiter', 'wuji_geni_i2c', 'wuji_aw86937', 'wuji_haptics_hw', 'wuji_haptics_patterns'):
     dst = OUT / f'{stem}.o'
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)
+
+wifi_s2_obj = OUT / 'wuji_wifi_stage2.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_wifi_stage2.cpp', wifi_s2_obj, extra=('-I', str(ath12k_inc)))
+board_objs.append(wifi_s2_obj)
+
+wifi_net_raw = OUT / 'wuji_wifi_net.o'
+wifi_net_late = OUT / 'wuji_wifi_net.late.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_wifi_net.cpp', wifi_net_raw, extra=('-I', str(ath12k_inc)))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_wuji_wifi_net.cpp', wifi_net_raw, wifi_net_late])
+board_objs.append(wifi_net_late)
+board_objs.extend(ath12k_objs)
 
 for late_stem in ('wuji_backlight', 'wuji_battery'):
     raw_obj = OUT / f'{late_stem}.o'
@@ -669,6 +820,55 @@ hid_late = OUT / 'wuji_hid_input.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_wuji_hid_input.cpp', hid_obj, hid_late])
 board_objs += [hid_late, *hid_bind_objs]
+
+# ==============================================================================
+# 4b. WujiAccelService (Immediate Landscape Rotation, 24A446 IOHIDEventService PAC ABI)
+# ==============================================================================
+require(HID_ES_ABI_PATH.is_file(), f'Missing IOHIDEventService ABI fixture: {HID_ES_ABI_PATH}')
+hid_es_abi = json.loads(HID_ES_ABI_PATH.read_text())
+require(hid_es_abi['kernelcache_sha256'] == abi['kernelcache_sha256'],
+        'IOHIDEventService ABI fixture kernelcache SHA mismatch')
+hid_es_slots = [(int(t, 16), int(d, 16)) for t, d in hid_es_abi['slots']]
+hid_es_pure = {i for i, (t, _) in enumerate(hid_es_slots) if t == PURE_TARGET}
+
+accel_svc_obj = OUT / 'wuji_accel_service.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_accel_service.cpp', accel_svc_obj,
+            extra=('-I', str(iohid_inc), '-idirafter', str(mac_kern_hdrs)))
+accel_svc_raw = accel_svc_obj.read_bytes()
+accel_svc_syms = object_symbols(accel_svc_raw)
+hid_es_bindings = {n: int(v, 16) + slide for n, v in hid_es_abi['bindings'].items()}
+
+es_by_div = {}
+for i, (_, d) in enumerate(hid_es_slots):
+    es_by_div.setdefault(d, []).append(i)
+es_slot_of = {}
+es_vt = '__ZTV16WujiAccelService'
+es_entries = object_vtable(accel_svc_raw, accel_svc_syms, es_vt, len(hid_es_slots))
+require(all(es_entries), f'{es_vt}: expected {len(hid_es_slots)} IOHIDEventService slots')
+for i, (ename, word) in enumerate(es_entries):
+    require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3 == 0) and
+            (((word >> 32) & 0xffff) == hid_es_slots[i][1]),
+            f'{es_vt} slot {i} ({ename}) PAC diversity mismatch (want {hid_es_slots[i][1]:#x})')
+    if '17IOHIDEventService' in ename:
+        es_slot_of[ename] = i
+
+for name in sorted({n for n, _, k in accel_svc_syms if k == 1 and
+                    ('17IOHIDEventService' in n or '10IOHIDEvent' in n)} - set(hid_es_bindings)):
+    slot = es_slot_of[name] if name in es_slot_of else es_by_div[discriminator(name[1:])][0]
+    require(slot not in hid_es_pure, f'{name}: not an abstract original slot')
+    hid_es_bindings[name] = hid_es_slots[slot][0] + slide
+
+hid_es_data_syms = {
+    '__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService',
+    '__ZN10IOHIDEvent10gMetaClassE', '__ZTV10IOHIDEvent',
+}
+hid_es_bind_objs = emit_pac_bindings('hid-es', hid_es_bindings, hid_es_data_syms, sdk)
+accel_svc_late = OUT / 'wuji_accel_service.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_wuji_accel_service.cpp',
+     accel_svc_obj, accel_svc_late])
+board_objs += [accel_svc_late, *hid_es_bind_objs]
+print(f'HID EventService: {len(hid_es_bindings)} original bindings, {es_vt} matches all {len(hid_es_slots)} PAC diversities')
 
 # ==============================================================================
 # 5. Adreno 840v2 Kernel Driver + 24A446 IOAcceleratorES PAC ABI
@@ -1006,6 +1206,7 @@ for a in (archive, early):
     'objects': len(board_objs),
     'display_abi_sha256': sha(ABI_PATH),
     'hid_abi_sha256': sha(HID_ABI_PATH),
+    'hid_es_abi_sha256': sha(HID_ES_ABI_PATH),
     'accel_abi_sha256': sha(ACCEL_ABI_PATH),
     'gpu_fw_embedded': has_real_gpu_fw,
 }, indent=2) + '\n')

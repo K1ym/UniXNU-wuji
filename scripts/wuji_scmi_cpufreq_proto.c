@@ -3,10 +3,6 @@
  * Pure freestanding C (no libc/OS headers) for identical kernel + host ASan/UBSan execution. */
 #include "wuji_scmi_cpufreq_proto.h"
 
-#define WUJI_THERM_VALID     0x1U
-#define WUJI_THERM_LIMITED   0x2U
-#define WUJI_THERM_EMERGENCY 0x4U
-
 uint32_t
 wuji_scmi_perf_to_mhz(const struct wuji_scmi_domain *d, uint32_t perf)
 {
@@ -384,14 +380,36 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 		}
 	}
 
+	/* Track A: SM8850 3-tier thermal wall (78 / 84 / 90 C) with 3 C hysteresis (75 / 81 / 86 C).
+	 * Touch boost and GPU bursts NEVER bypass the thermal wall at >= 78 C. */
+	const bool flag_emerg = (thermal_flags & WUJI_THERM_EMERGENCY) != 0U;
+	const bool flag_lim   = (thermal_flags & WUJI_THERM_LIMITED) != 0U;
+	uint8_t tier = (g->therm_tier > 3U) ? 3U : g->therm_tier;
+
+	/* Escalate immediately when entering a hotter tier or thermal flag is asserted. */
+	if (flag_emerg || gpu_temp_dc >= WUJI_THERM_TIER3_ENTER_DC) {
+		tier = 3U;
+	} else if (gpu_temp_dc >= WUJI_THERM_TIER2_ENTER_DC) {
+		if (tier < 2U) tier = 2U;
+	} else if (flag_lim || gpu_temp_dc >= WUJI_THERM_TIER1_ENTER_DC) {
+		if (tier < 1U) tier = 1U;
+	}
+
+	/* Step down only once temperature cools to/below each tier's hysteresis clear point. */
+	if (tier == 3U && !flag_emerg && gpu_temp_dc <= WUJI_THERM_TIER3_CLEAR_DC) {
+		tier = 2U;
+	}
+	if (tier == 2U && gpu_temp_dc <= WUJI_THERM_TIER2_CLEAR_DC) {
+		tier = 1U;
+	}
+	if (tier == 1U && !flag_lim && gpu_temp_dc <= WUJI_THERM_TIER1_CLEAR_DC) {
+		tier = 0U;
+	}
+	g->therm_tier = tier;
+
 	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
 	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
-	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 75U) && (gpu_temp_dc < 680);
-	/* fix16: Progressive TSENS thermal wall (65/72/78/85 C), NEVER bypassed by touch_active! */
-	bool therm_emerg  = ((thermal_flags & WUJI_THERM_EMERGENCY) != 0U) || (gpu_temp_dc >= 850);
-	bool therm_78     = (gpu_temp_dc >= 780);
-	bool therm_72     = ((thermal_flags & WUJI_THERM_LIMITED) != 0U)   || (gpu_temp_dc >= 720);
-	bool therm_65     = (gpu_temp_dc >= 650);
+	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 75U) && (gpu_temp_dc < WUJI_THERM_TIER1_ENTER_DC) && (tier == 0U);
 
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + 80ULL);
 
@@ -407,7 +425,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 			want = top;
 		} else {
 			if (gpu_heavy) {
-				/* Sustained 120Hz burst while cool (<68C): ~82% d0 (~3.0 GHz), ~70% d1 (~3.4 GHz) */
+				/* Sustained 120Hz burst while cool (<78C): ~82% d0 (~3.0 GHz), ~70% d1 (~3.4 GHz) */
 				want = (d == 0U) ? ((top * 82U) / 100U) : ((top * 70U) / 100U);
 			} else if (touch_active) {
 				/* Snappy cool interactive boost: ~72% d0 (~2.65 GHz), ~58% d1 (~2.95 GHz) */
@@ -425,17 +443,17 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 			}
 		}
 
-		if (therm_emerg) {
-			uint32_t cap = (d == 0U) ? ((top * 30U) / 100U) : ((top * 20U) / 100U);
+		if (tier == 3U) {
+			/* >= 90 C or WUJI_THERM_EMERGENCY (clears <= 86 C): 35% d0 / 25% d1 */
+			uint32_t cap = (d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U);
 			if (want > cap) want = cap;
-		} else if (therm_78) {
-			uint32_t cap = (d == 0U) ? ((top * 42U) / 100U) : ((top * 30U) / 100U);
-			if (want > cap) want = cap;
-		} else if (therm_72) {
+		} else if (tier == 2U) {
+			/* >= 84 C (clears <= 81 C): 55% d0 / 42% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
-		} else if (therm_65) {
-			uint32_t cap = (d == 0U) ? ((top * 68U) / 100U) : ((top * 55U) / 100U);
+		} else if (tier == 1U) {
+			/* >= 78 C or WUJI_THERM_LIMITED (clears <= 75 C): 70% d0 / 55% d1 */
+			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
 		}
 

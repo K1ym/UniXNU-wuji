@@ -24,6 +24,11 @@ extern "C" size_t wuji_backlight_format_diag(char *buf, size_t cap);
 extern "C" void wuji_battery_static_init(void) __asm__("__GLOBAL__sub_I_wuji_battery.cpp");
 extern "C" void wuji_battery_start(void);
 extern "C" size_t wuji_battery_format_diag(char *buf, size_t cap);
+extern "C" void wuji_accel_static_init(void) __asm__("__GLOBAL__sub_I_wuji_accel_service.cpp");
+extern "C" void wuji_accel_start(void);
+extern "C" size_t wuji_accel_format_status(char *buf, size_t cap);
+extern "C" void wuji_haptics_start(void);
+extern "C" size_t wuji_haptics_format_status(char *buf, size_t cap);
 
 static inline uint32_t mmio_rd32(uintptr_t base, uint32_t off) {
 	volatile const uint32_t *p = (volatile const uint32_t *)(base + off);
@@ -325,6 +330,12 @@ extern "C" void wuji_hw_probe_run_all(void) {
 	if (wuji_battery_format_diag(diag, sizeof(diag)) > 0U) {
 		wuji_usb_log("%s\r\n", diag);
 	}
+	if (wuji_haptics_format_status(diag, sizeof(diag)) > 0U) {
+		wuji_usb_log("HW HAPTICS: %s\r\n", diag);
+	}
+	if (wuji_accel_format_status(diag, sizeof(diag)) > 0U) {
+		wuji_usb_log("HW %s\r\n", diag);
+	}
 }
 
 extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit) {
@@ -371,6 +382,23 @@ static void wuji_periphs_late_cb(thread_call_param_t, thread_call_param_t) {
 			}
 		}
 	}
+	/* WujiAccelService: native 24A446 IOHIDEventService (0xFF00/0x0003) for immediate rotation.
+	 * Gated by boot-arg wuji-rot=1 (default enabled=1; wuji-rot=0 stays 100% inert). */
+	{
+		uint32_t rot_en = 1U;
+		PE_parse_boot_argn("wuji-rot", &rot_en, sizeof(rot_en));
+		if (rot_en != 0U) {
+			void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+			if (h) {
+				wuji_accel_static_init();
+				if (OSMetaClass::postModLoad(h) == kIOReturnSuccess) {
+					wuji_accel_start();
+				}
+			}
+		}
+	}
+	/* Dual AW8693x Haptics (strictly inert when wuji-haptics=0/unset; 1=probe/ro; 2=active). */
+	wuji_haptics_start();
 }
 
 static void schedule_periphs_once(void) {

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * Host ASan+UBSan unit tests for SM8850 (TB324ZC / Wuji) DPU 13.0 direct scanout helpers.
+ * Host ASan+UBSan unit tests for SM8850 (TB324ZC / Wuji) DPU 13.0 direct scanout & VBlank IRQ helpers.
  */
 #include <assert.h>
 #include <stdint.h>
@@ -161,6 +161,148 @@ test_page_tables_and_slot_mapping(void)
 	free(pt);
 }
 
+static void
+test_vsync_irq_register_map_and_mode_helpers(void)
+{
+	/* Verify SM8850 (canoe_v2.dts + msm_drm.ko) DPU 13.0 IRQ constants */
+	assert(WUJI_DPU_MDSS_SPI == 83U);
+	assert(WUJI_DPU_MDSS_INTID == 115U);
+	assert(WUJI_DPU_INTF1_TEAR_INTR_EN == 0x18F800U);
+	assert(WUJI_DPU_INTF1_TEAR_INTR_ST == 0x18F804U);
+	assert(WUJI_DPU_INTF1_TEAR_INTR_CLR == 0x18F808U);
+	assert(WUJI_DPU_INTF1_BASE + WUJI_DPU_TEAR_RD_PTR_IRQ_CFG == 0x18F2A4U);
+	assert(WUJI_DPU_DSI0_PA == 0x09AC0000ULL);
+	assert(WUJI_DPU_DSI1_PA == 0x09AC3000ULL);
+	assert(WUJI_DPU_VSYNC_IRQ_STORM_LIMIT == 64U);
+
+	/* Mode -> INTF_1_TEAR_INTR bitmask mapping */
+	assert(wuji_dpu_vsync_mode_mask(WUJI_DPU_VSYNC_MODE_OFF) == 0U);
+	assert(wuji_dpu_vsync_mode_mask(WUJI_DPU_VSYNC_MODE_RD_PTR) == (1U << 2));
+	assert(wuji_dpu_vsync_mode_mask(WUJI_DPU_VSYNC_MODE_AR_DONE) == (1U << 0));
+	assert(wuji_dpu_vsync_mode_mask(WUJI_DPU_VSYNC_MODE_TE_ASSERT) == (1U << 3));
+	assert(wuji_dpu_vsync_mode_mask(WUJI_DPU_VSYNC_MODE_WR_PTR) == (1U << 1));
+	assert(wuji_dpu_vsync_mode_mask(5U) == 0U);
+	assert(wuji_dpu_vsync_mode_mask(99U) == 0U);
+
+	/* TEAR_RD_PTR_IRQ_CFG sanitization */
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(0U, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(1U, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(120U, 2560U) == 120U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2560U, 2560U) == 2560U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(0xFFFFU, 2560U) == 1U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2560U, 0U) == 2560U);
+	assert(wuji_dpu_vsync_rdptr_cfg_sanitize(2561U, 0U) == 1U);
+
+	/* Overflow-safe tick -> microsecond conversion at SM8850 19.2 MHz */
+	assert(wuji_dpu_ticks_to_us(0ULL, 19200000ULL) == 0U);
+	assert(wuji_dpu_ticks_to_us(160000ULL, 0ULL) == 0U);
+	assert(wuji_dpu_ticks_to_us(160000ULL, 19200000ULL) == 8333U);   /* 120 Hz */
+	assert(wuji_dpu_ticks_to_us(320000ULL, 19200000ULL) == 16666U);  /* 60 Hz */
+	assert(wuji_dpu_ticks_to_us(19200000ULL * 5000ULL, 19200000ULL) == 0xFFFFFFFFU);
+}
+
+static void
+test_vsync_irq_stats_cadence_and_sleep_wake(void)
+{
+	const uint64_t freq = 19200000ULL;
+	struct wuji_dpu_vsync_stats s;
+	wuji_dpu_vsync_stats_init(&s, WUJI_DPU_VSYNC_MODE_RD_PTR, 0U);
+	assert(s.mode == WUJI_DPU_VSYNC_MODE_RD_PTR);
+	assert(s.target_mask == WUJI_DPU_TEAR_IRQ_RD_PTR);
+	assert(s.storm_limit == WUJI_DPU_VSYNC_IRQ_STORM_LIMIT);
+
+	/* Tick 1: first valid VBlank establishes baseline timestamp, no dt sample yet */
+	uint64_t t = 10ULL * freq;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1000U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.count == 1ULL && s.dt_samples == 0U && s.dt_last_us == 0U);
+
+	/* Tick 2: +8333 us (120 Hz nominal) */
+	t += 160000ULL;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1001U, 2U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.count == 2ULL && s.dt_samples == 1U);
+	assert(s.dt_last_us == 8333U && s.dt_min_us == 8333U && s.dt_max_us == 8333U);
+
+	/* Tick 3: +8250 us (min updates) */
+	t += 158400ULL;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1002U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.dt_last_us == 8250U && s.dt_min_us == 8250U && s.dt_max_us == 8333U);
+
+	/* Tick 4: +8500 us (max updates) */
+	t += 163200ULL;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1003U, 3U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.dt_last_us == 8500U && s.dt_min_us == 8250U && s.dt_max_us == 8500U);
+
+	/* 5 spurious ticks (wrong bit) increment streak & total, then a valid tick resets streak only */
+	for (unsigned i = 0U; i < 5U; i++) {
+		assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_AR_DONE, t, t, freq, 1003U, 3U) ==
+		       WUJI_DPU_VSYNC_ACT_SPURIOUS);
+	}
+	assert(s.spurious_total == 5U && s.spurious_streak == 5U && s.storm_tripped == 0U);
+
+	t += 160000ULL;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR | WUJI_DPU_TEAR_IRQ_AR_DONE,
+	                                 t, t + 100ULL, freq, 1004U, 1U) == WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.spurious_total == 5U && s.spurious_streak == 0U && s.count == 5ULL);
+
+	/* Sleep for 30 s + wake: on_wake clears last_abs so sleep gap never pollutes dt_max_us */
+	wuji_dpu_vsync_stats_on_wake(&s);
+	t += 30ULL * freq;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1005U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.dt_max_us == 8500U);
+	t += 160000ULL;
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, t, t + 100ULL, freq, 1006U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_VBLANK);
+	assert(s.dt_last_us == 8333U && s.dt_min_us == 8250U && s.dt_max_us == 8500U);
+
+	/* Snapshot extraction */
+	struct wuji_dpu_vsync_snap snap;
+	wuji_dpu_vsync_stats_to_snap(&s, &snap);
+	assert(snap.count == 7ULL && snap.frame == 1006U && snap.rdptr == 1U);
+	assert(snap.abs_time == t && snap.cont_time == t + 100ULL);
+	assert(snap.dt_last_us == 8333U && snap.dt_min_us == 8250U && snap.dt_max_us == 8500U);
+	assert(snap.spurious == 5U && snap.storm_tripped == 0U && snap.mode == 1U);
+
+	wuji_dpu_vsync_stats_to_snap(NULL, &snap);
+	assert(snap.count == 0ULL && snap.mode == 0U && snap.dt_max_us == 0U);
+}
+
+static void
+test_vsync_irq_storm_guard(void)
+{
+	const uint64_t freq = 19200000ULL;
+	struct wuji_dpu_vsync_stats s;
+	wuji_dpu_vsync_stats_init(&s, WUJI_DPU_VSYNC_MODE_RD_PTR, 0U);
+
+	/* 63 consecutive spurious interrupts: below threshold 64 */
+	for (unsigned i = 0U; i < 63U; i++) {
+		assert(wuji_dpu_vsync_stats_step(&s, 0U, 1000ULL + i, 1000ULL + i, freq, 0U, 0U) ==
+		       WUJI_DPU_VSYNC_ACT_SPURIOUS);
+		assert(s.storm_tripped == 0U);
+	}
+	assert(s.spurious_streak == 63U && s.spurious_total == 63U);
+
+	/* 64th consecutive spurious interrupt trips storm guard! */
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_TE_ASSERT, 2000ULL, 2000ULL, freq, 0U, 0U) ==
+	       WUJI_DPU_VSYNC_ACT_STORM);
+	assert(s.storm_tripped == 1U && s.spurious_total == 64U);
+
+	/* Once tripped, further ticks (even matching bit) return NONE */
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, 3000ULL, 3000ULL, freq, 1U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_NONE);
+	assert(s.count == 0ULL);
+
+	/* Disabled mode (mode=0) returns NONE */
+	wuji_dpu_vsync_stats_init(&s, WUJI_DPU_VSYNC_MODE_OFF, 0U);
+	assert(wuji_dpu_vsync_stats_step(&s, WUJI_DPU_TEAR_IRQ_RD_PTR, 3000ULL, 3000ULL, freq, 1U, 1U) ==
+	       WUJI_DPU_VSYNC_ACT_NONE);
+}
+
 int
 main(void)
 {
@@ -168,6 +310,9 @@ main(void)
 	test_ctl_selection();
 	test_smr_and_free_bank_selection();
 	test_page_tables_and_slot_mapping();
+	test_vsync_irq_register_map_and_mode_helpers();
+	test_vsync_irq_stats_cadence_and_sleep_wake();
+	test_vsync_irq_storm_guard();
 	printf("test_wuji_dpu_direct: ALL PASS\n");
 	return 0;
 }

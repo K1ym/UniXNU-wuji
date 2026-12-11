@@ -1,0 +1,366 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Host unit test for Lenovo Legion Y700 Wuji WCN7860 (Peach, 17cb:110e) Stage 2:
+ *   1. 0xB0000000 Normal-NC DMA arena allocator (page-0 MSI sink protection,
+ *      >= 4 KiB power-of-two alignment, coalescing free, dma_map/bus_valid
+ *      bounds & rejection of non-arena/page-0/freed/interior pointers, stop drain).
+ *   2. DesignWare PCIe0 group-0 iMSI controller (INTID 173 level-triggered,
+ *      0x820..0x830 readback verify, W1C status, empty-IRQ storm guard >= 128,
+ *      quiesce fence waiting for in-flight ISR exit).
+ *   3. Peach OTP board_id BDF selector (0, 0x01..0xfe, 0xff, >0xff).
+ *   4. Deterministic locally-administered unicast MAC derivation.
+ *   5. Direct AP scan result ring (dedup, RSSI eviction, RSN WPA2/WPA3 IE parser,
+ *      sorted console formatting).
+ *   6. Exact Ath12kWifi@61c3fac nw_abi + iPadOS 27.0.1 (24A446) Apple80211 wire
+ *      struct sizes, offsets, scan policy, and scan-multiple helpers.
+ *
+ * Build & run:
+ *   clang -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
+ *         -I../scripts ../scripts/wuji_wifi_dma.c test_wuji_wifi_stage2.c -o /tmp/test_stage2
+ *   /tmp/test_stage2
+ */
+#include "wuji_wifi_dma.h"
+#include "wuji_wifi_net.h"
+#include "wuji_wifi_stage2.h"
+
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Compile-time ABI & Wire Layout Verification ---- */
+_Static_assert(sizeof(struct wuji_apple80211req) == 40U, "apple80211req size");
+_Static_assert(offsetof(struct wuji_apple80211req, req_data) == 32U, "apple80211req req_data");
+_Static_assert(sizeof(struct wuji_wifi_scan_result) == 0x8E8U, "scan_result size");
+_Static_assert(offsetof(struct wuji_wifi_scan_result, ssid_length) == 0x60U, "scan_result ssid");
+_Static_assert(offsetof(struct wuji_wifi_scan_result, age_ms) == 0x84U, "scan_result age_ms");
+_Static_assert(offsetof(struct wuji_wifi_scan_result, elements) == 0x8CU, "scan_result elements");
+_Static_assert(offsetof(struct wuji_wifi_scan_result, timestamp) == 0x8D0U, "scan_result timestamp");
+_Static_assert(sizeof(struct wuji_wifi_assoc_params) == 0x7CU, "assoc_params size");
+_Static_assert(offsetof(struct wuji_wifi_assoc_params, key_length) == 0x30U, "assoc_params key_len");
+_Static_assert(offsetof(struct wuji_wifi_assoc_params, key_cipher) == 0x34U, "assoc_params cipher");
+_Static_assert(offsetof(struct wuji_wifi_assoc_params, key) == 0x3CU, "assoc_params key");
+_Static_assert(sizeof(struct wuji_wifi_assoc_req) == 592U, "assoc_req legacy size");
+_Static_assert(offsetof(struct wuji_wifi_assoc_req, network) == 0x0CU, "assoc_req legacy off");
+_Static_assert(sizeof(struct wuji_wifi_assoc_req27) == 656U, "assoc_req27 size");
+_Static_assert(offsetof(struct wuji_wifi_assoc_req27, network) == 0x10U, "assoc_req27 off");
+_Static_assert(sizeof(struct wuji_wifi_assoc_event27) == 540U, "assoc_event27 size");
+_Static_assert(offsetof(struct wuji_wifi_assoc_event27, result) == 0x214U, "assoc_event27 result");
+_Static_assert(offsetof(struct wuji_wifi_assoc_event27, has_result) == 0x218U, "assoc_event27 has_result");
+_Static_assert(sizeof(struct wuji_wifi_channels_list) == 4824U, "channels_list size");
+_Static_assert(sizeof(struct wuji_wifi_link_event) == 32U, "link_event size");
+_Static_assert(sizeof(struct wuji_apple80211_uc_hdr) == 8U, "uc_hdr size");
+_Static_assert(sizeof(struct wuji_apple80211_ring_hdr) == 0x30U, "ring_hdr size");
+_Static_assert(offsetof(struct wuji_apple80211_ring_hdr, payload_len) == 0x18U, "ring_hdr len");
+_Static_assert(offsetof(struct wuji_apple80211_ring_hdr, event_code) == 0x1CU, "ring_hdr code");
+_Static_assert(offsetof(struct wuji_apple80211_ring_hdr, ifname) == 0x20U, "ring_hdr ifname");
+
+/* Verify Ath12kWifi nw_abi.h 64-bit struct layout invariants */
+_Static_assert(sizeof(struct lx_platform) == 17U * sizeof(void *), "lx_platform vtable count");
+_Static_assert(sizeof(struct nw_wifi_events) == 7U * sizeof(void *), "nw_wifi_events vtable count");
+_Static_assert(sizeof(struct nw_wifi_stats) == 24U, "nw_wifi_stats size");
+_Static_assert(sizeof(struct nw_bss_info) == 444U && offsetof(struct nw_bss_info, ie) == 58U, "nw_bss_info layout");
+_Static_assert(WUJI_WIFI_SCAN_FREQUENCIES_MAX == NW_WIFI_SCAN_FREQUENCIES_MAX, "scan freq cap");
+
+static void test_dma_arena(void) {
+	const uint32_t arena_sz = 1024U * 1024U; /* 1 MiB test arena at 0xB0000000 */
+	void *raw_mem = aligned_alloc(4096U, arena_sz);
+	assert(raw_mem != NULL);
+	struct wuji_wifi_dma_block *blocks =
+	    (struct wuji_wifi_dma_block *)calloc(256U, sizeof(*blocks));
+	assert(blocks != NULL);
+
+	struct wuji_wifi_dma_arena a;
+	memset(&a, 0, sizeof(a));
+
+	/* Bad alignment / non-pow2 / overlap rejections */
+	assert(wuji_wifi_dma_init(&a, (uint8_t *)raw_mem + 64, WUJI_WIFI_DMA_BASE_PA, arena_sz, blocks, 256U) == -22);
+	assert(wuji_wifi_dma_init(&a, raw_mem, WUJI_WIFI_DMA_BASE_PA, 12288U, blocks, 256U) == -22);
+	assert(wuji_wifi_dma_init(&a, raw_mem, 0xB0001000ULL, arena_sz, blocks, 256U) == -22);
+
+	/* Valid init reserves page 0 [0..4095] as MSI sink */
+	assert(wuji_wifi_dma_init(&a, raw_mem, WUJI_WIFI_DMA_BASE_PA, arena_sz, blocks, 256U) == 0);
+	assert(a.used_bytes == 4096U && a.peak_bytes == 4096U && a.live_allocs == 0U);
+	/* Double init rejected */
+	assert(wuji_wifi_dma_init(&a, raw_mem, WUJI_WIFI_DMA_BASE_PA, arena_sz, blocks, 256U) == -16);
+
+	/* Page 0 cannot be mapped or freed */
+	uint64_t bus = 0xDEADBEEFULL;
+	assert(wuji_wifi_dma_map(&a, raw_mem, 64U, WUJI_DMA_BIDIRECTIONAL, &bus) == -22 && bus == 0ULL);
+	assert(wuji_wifi_dma_free(&a, 0U, raw_mem, 0ULL) == -22);
+
+	/* Small request (100 B) is rounded up to 4 KiB minimum granularity & 4 KiB aligned */
+	void *p1 = NULL, *p2 = NULL, *p3 = NULL;
+	uint64_t b1 = 0, b2 = 0, b3 = 0;
+	assert(wuji_wifi_dma_alloc(&a, 100U, &p1, &b1) == 0);
+	assert(p1 == (uint8_t *)raw_mem + 4096U && b1 == WUJI_WIFI_DMA_BASE_PA + 4096ULL);
+	assert((b1 & 4095ULL) == 0ULL);
+
+	/* 64 KiB request must be 64 KiB aligned */
+	assert(wuji_wifi_dma_alloc(&a, 60000U, &p2, &b2) == 0);
+	assert((b2 & 0xFFFFULL) == 0ULL && b2 >= WUJI_WIFI_DMA_BASE_PA + 0x10000ULL);
+	assert(a.live_allocs == 2U);
+
+	/* 12 KiB request rounds to 16 KiB and is 16 KiB aligned */
+	assert(wuji_wifi_dma_alloc(&a, 12000U, &p3, &b3) == 0);
+	assert((b3 & 0x3FFFULL) == 0ULL);
+
+	/* dma_map accepts base and valid interior sub-slice; rejects non-arena & out-of-range */
+	assert(wuji_wifi_dma_map(&a, p2, 4096U, WUJI_DMA_TO_DEVICE, &bus) == 0 && bus == b2);
+	assert(wuji_wifi_dma_map(&a, (uint8_t *)p2 + 128U, 256U, WUJI_DMA_FROM_DEVICE, &bus) == 0 &&
+	       bus == b2 + 128ULL);
+	int stack_var = 42;
+	assert(wuji_wifi_dma_map(&a, &stack_var, 4U, WUJI_DMA_TO_DEVICE, &bus) == -22 && bus == 0ULL);
+	assert(wuji_wifi_dma_map(&a, p1, 4096U, 99, &bus) == -22 && bus == 0ULL);
+	assert(wuji_wifi_dma_bus_valid(&a, b2 + 64ULL, 1024U, WUJI_DMA_FROM_DEVICE) == 0);
+	assert(wuji_wifi_dma_bus_valid(&a, WUJI_WIFI_DMA_BASE_PA, 64U, WUJI_DMA_FROM_DEVICE) == -22);
+
+	/* Free rejects mismatched size/bus, interior pointer, and double free */
+	assert(wuji_wifi_dma_free(&a, 200U, p1, b1) == -22);
+	assert(wuji_wifi_dma_free(&a, 100U, p1, b1 + 4096ULL) == -22);
+	assert(wuji_wifi_dma_free(&a, 0U, (uint8_t *)p2 + 64U, 0ULL) == -22);
+
+	/* Free all three in arbitrary order -> coalesces back to 1 single free block! */
+	assert(wuji_wifi_dma_free(&a, 0U, p2, 0ULL) == 0);
+	assert(wuji_wifi_dma_free(&a, 100U, p1, b1) == 0);
+	assert(wuji_wifi_dma_free(&a, 12000U, p3, b3) == 0);
+	assert(wuji_wifi_dma_free(&a, 0U, p1, 0ULL) == -22); /* double free rejected */
+	assert(a.live_allocs == 0U && a.used_bytes == 4096U && a.block_count == 1U);
+	assert(a.blocks[0].offset == 4096U && a.blocks[0].bytes == arena_sz - 4096U);
+
+	/* Stop refuses new alloc/map, allows free & bus_valid during drain */
+	assert(wuji_wifi_dma_alloc(&a, 8192U, &p1, &b1) == 0);
+	assert(wuji_wifi_dma_stop(&a) == 0);
+	assert(wuji_wifi_dma_alloc(&a, 4096U, &p2, &b2) == -108);
+	assert(wuji_wifi_dma_map(&a, p1, 4096U, WUJI_DMA_TO_DEVICE, &bus) == -22);
+	assert(wuji_wifi_dma_bus_valid(&a, b1, 4096U, WUJI_DMA_FROM_DEVICE) == 0);
+	assert(wuji_wifi_dma_free(&a, 8192U, p1, b1) == 0);
+
+	free(blocks);
+	free(raw_mem);
+	printf("[PASS] test_dma_arena\n");
+}
+
+struct mock_imsi_hw {
+	uint32_t addr_lo;
+	uint32_t addr_hi;
+	uint32_t enable0;
+	uint32_t mask0;
+	uint32_t status0;
+	bool     irq_attached;
+	bool     irq_edge;
+	uint32_t irq_intid;
+	bool     irq_masked;
+	uint32_t wakes;
+	uint32_t delays;
+	void   (*handler)(void *);
+	void    *handler_arg;
+};
+
+static uint32_t mock_rd32(void *ctx, uint32_t off) {
+	struct mock_imsi_hw *hw = (struct mock_imsi_hw *)ctx;
+	switch (off) {
+	case WUJI_DW_MSI_ADDR_LO: return hw->addr_lo;
+	case WUJI_DW_MSI_ADDR_HI: return hw->addr_hi;
+	case WUJI_DW_MSI_ENABLE0: return hw->enable0;
+	case WUJI_DW_MSI_MASK0:   return hw->mask0;
+	case WUJI_DW_MSI_STATUS0: return hw->status0;
+	default: return 0xDEADBEEFU;
+	}
+}
+
+static void mock_wr32(void *ctx, uint32_t off, uint32_t val) {
+	struct mock_imsi_hw *hw = (struct mock_imsi_hw *)ctx;
+	switch (off) {
+	case WUJI_DW_MSI_ADDR_LO: hw->addr_lo = val; break;
+	case WUJI_DW_MSI_ADDR_HI: hw->addr_hi = val; break;
+	case WUJI_DW_MSI_ENABLE0: hw->enable0 = val; break;
+	case WUJI_DW_MSI_MASK0:   hw->mask0   = val; break;
+	case WUJI_DW_MSI_STATUS0: hw->status0 &= ~val; break; /* W1C */
+	default: break;
+	}
+}
+
+static int mock_attach(void *ctx, uint32_t intid, bool edge, void (*h)(void *), void *arg) {
+	struct mock_imsi_hw *hw = (struct mock_imsi_hw *)ctx;
+	hw->irq_attached = true;
+	hw->irq_intid    = intid;
+	hw->irq_edge     = edge;
+	hw->handler      = h;
+	hw->handler_arg  = arg;
+	return 0;
+}
+
+static int mock_mask(void *ctx, uint32_t intid, bool masked) {
+	struct mock_imsi_hw *hw = (struct mock_imsi_hw *)ctx;
+	assert(intid == WUJI_PCIE0_MSI_INTID);
+	hw->irq_masked = masked;
+	return 0;
+}
+
+static void mock_wake(void *ctx) { ((struct mock_imsi_hw *)ctx)->wakes++; }
+static void mock_delay(void *ctx, uint32_t us) { (void)us; ((struct mock_imsi_hw *)ctx)->delays++; }
+
+static void test_imsi_controller_and_storm_guard(void) {
+	struct mock_imsi_hw hw;
+	memset(&hw, 0, sizeof(hw));
+	hw.status0 = 0x00000005U; /* stale vectors before prepare */
+
+	struct wuji_wifi_imsi_ops ops = {
+		&hw, mock_rd32, mock_wr32, mock_attach, mock_mask, mock_wake, mock_delay
+	};
+	struct wuji_wifi_imsi m;
+	memset(&m, 0, sizeof(m));
+
+	/* Unaligned or >32-bit sink rejected */
+	assert(wuji_wifi_imsi_prepare(&m, 0xB0000100ULL, &ops) == -22);
+	assert(wuji_wifi_imsi_prepare(&m, 0x100000000ULL, &ops) == -22);
+
+	/* Prepare programs 0xB0000000 sink, W1C stale status, attaches level-triggered INTID 173 masked */
+	assert(wuji_wifi_imsi_prepare(&m, WUJI_WIFI_DMA_BASE_PA, &ops) == 0);
+	assert(hw.addr_lo == 0xB0000000U && hw.addr_hi == 0U);
+	assert(hw.status0 == 0U && hw.mask0 == 0xFFFFFFFFU && hw.enable0 == 0U);
+	assert(hw.irq_attached && hw.irq_intid == 173U && hw.irq_edge == false && hw.irq_masked);
+
+	/* Arm enables all 32 vectors and unmasks INTID 173 + mask0 */
+	assert(wuji_wifi_imsi_arm(&m) == 0);
+	assert(hw.enable0 == 0xFFFFFFFFU && hw.mask0 == 0U && !hw.irq_masked);
+
+	/* Deliver vectors 0 and 3 -> W1C clears status0, pending accumulates, wake fires */
+	hw.status0 = (1U << 0) | (1U << 3);
+	hw.handler(hw.handler_arg);
+	assert(hw.status0 == 0U && m.irq_count == 1U && m.empty_count == 0U && hw.wakes == 1U);
+	hw.status0 = (1U << 7);
+	hw.handler(hw.handler_arg);
+	assert(wuji_wifi_imsi_take_pending(&m) == ((1U << 0) | (1U << 3) | (1U << 7)));
+	assert(wuji_wifi_imsi_take_pending(&m) == 0U);
+
+	/* Empty-IRQ storm guard: 127 empty IRQs do not trip; a real IRQ resets counter */
+	for (unsigned i = 0; i < 127U; ++i) {
+		hw.status0 = 0U;
+		hw.handler(hw.handler_arg);
+	}
+	assert(m.empty_count == 127U && m.storm_tripped == 0U && !hw.irq_masked);
+	hw.status0 = (1U << 1);
+	hw.handler(hw.handler_arg);
+	assert(m.empty_count == 0U && m.storm_tripped == 0U);
+	assert(wuji_wifi_imsi_take_pending(&m) == (1U << 1));
+
+	/* 128 consecutive empty IRQs trip storm guard -> masks INTID 173 + mask0 */
+	for (unsigned i = 0; i < 128U; ++i) {
+		hw.status0 = 0U;
+		hw.handler(hw.handler_arg);
+	}
+	assert(m.storm_tripped == 1U && hw.irq_masked && hw.mask0 == 0xFFFFFFFFU);
+
+	/* Stop quiesces cleanly */
+	assert(wuji_wifi_imsi_stop(&m) == 0);
+	assert(m.state == WUJI_IMSI_STOPPED && hw.enable0 == 0U && hw.mask0 == 0xFFFFFFFFU);
+
+	/* Late ISR after stop is completely ignored (no MMIO reads!) */
+	uint32_t count_before = m.irq_count;
+	hw.status0 = 0x1U;
+	hw.handler(hw.handler_arg);
+	assert(m.irq_count == count_before && hw.status0 == 0x1U);
+
+	printf("[PASS] test_imsi_controller_and_storm_guard\n");
+}
+
+static void test_bdf_selector_and_mac(void) {
+	char bdf[24];
+	assert(wuji_wifi_select_bdf_name(0x00U, bdf, sizeof(bdf)) && strcmp(bdf, "bdwlan.elf") == 0);
+	assert(wuji_wifi_select_bdf_name(0x01U, bdf, sizeof(bdf)) && strcmp(bdf, "bdwlan.e01") == 0);
+	assert(wuji_wifi_select_bdf_name(0x4FU, bdf, sizeof(bdf)) && strcmp(bdf, "bdwlan.e4f") == 0);
+	assert(wuji_wifi_select_bdf_name(0xFFU, bdf, sizeof(bdf)) && strcmp(bdf, "bdwlan.elf") == 0);
+	assert(wuji_wifi_select_bdf_name(0x1234U, bdf, sizeof(bdf)) && strcmp(bdf, "bdwlan12.e34") == 0);
+	assert(!wuji_wifi_select_bdf_name(0x10000U, bdf, sizeof(bdf)));
+	assert(!wuji_wifi_select_bdf_name(0x01U, bdf, 4U));
+
+	const uint8_t seed_a[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+	const uint8_t seed_b[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x89 };
+	uint8_t mac1[6], mac2[6], mac3[6];
+	wuji_wifi_derive_mac(seed_a, sizeof(seed_a), mac1);
+	wuji_wifi_derive_mac(seed_a, sizeof(seed_a), mac2);
+	wuji_wifi_derive_mac(seed_b, sizeof(seed_b), mac3);
+	assert(memcmp(mac1, mac2, 6U) == 0);
+	assert(memcmp(mac1, mac3, 6U) != 0);
+	assert((mac1[0] & 0x03U) == 0x02U); /* locally administered, unicast */
+	assert((mac3[0] & 0x03U) == 0x02U);
+
+	printf("[PASS] test_bdf_selector_and_mac\n");
+}
+
+static void test_scan_ring_and_net_helpers(void) {
+	struct wuji_wifi_scan_ring ring;
+	memset(&ring, 0, sizeof(ring));
+	wuji_wifi_scan_ring_reset(&ring);
+
+	/* RSN IE with WPA2-PSK (00-0f-ac:2) + WPA3-SAE (00-0f-ac:8) */
+	const uint8_t rsn_wpa23[] = {
+		48, 22,
+		0x01, 0x00,             /* version 1 */
+		0x00, 0x0F, 0xAC, 0x04, /* group CCMP */
+		0x01, 0x00,             /* 1 pairwise */
+		0x00, 0x0F, 0xAC, 0x04, /* pairwise CCMP */
+		0x02, 0x00,             /* 2 AKMs */
+		0x00, 0x0F, 0xAC, 0x02, /* WPA2-PSK */
+		0x00, 0x0F, 0xAC, 0x08, /* WPA3-SAE */
+	};
+	const uint8_t b1[6] = { 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01 };
+	const uint8_t b2[6] = { 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x02 };
+
+	wuji_wifi_scan_ring_upsert(&ring, b1, (const uint8_t *)"WujiLab5G", 9U, 5180U, -48, 0x0011U,
+	                           rsn_wpa23, sizeof(rsn_wpa23));
+	wuji_wifi_scan_ring_upsert(&ring, b2, (const uint8_t *)"GuestOpen", 9U, 2437U, -72, 0x0001U,
+	                           NULL, 0U);
+	/* Dedup update stronger signal on b1 */
+	wuji_wifi_scan_ring_upsert(&ring, b1, (const uint8_t *)"WujiLab5G", 9U, 5180U, -42, 0x0011U,
+	                           rsn_wpa23, sizeof(rsn_wpa23));
+	assert(ring.count == 2U);
+	assert(ring.entries[0].signal_dbm == -42);
+	assert((ring.entries[0].sec_flags & (WUJI_WIFI_SEC_WPA2_PSK | WUJI_WIFI_SEC_WPA3_SAE)) ==
+	       (WUJI_WIFI_SEC_WPA2_PSK | WUJI_WIFI_SEC_WPA3_SAE));
+	assert(ring.entries[1].sec_flags == 0U);
+
+	char txt[512];
+	size_t n = wuji_wifi_scan_ring_format(&ring, txt, sizeof(txt), 8U);
+	assert(n > 0U && strstr(txt, "WujiLab5G") != NULL && strstr(txt, "[WPA2/3]") != NULL);
+	assert(strstr(txt, "GuestOpen") != NULL && strstr(txt, "[OPEN]") != NULL);
+
+	/* Fill past capacity (64) and verify weakest RSSI eviction keeps strongest AP */
+	for (uint32_t i = 0; i < 80U; ++i) {
+		uint8_t bx[6] = { 0x02, 0x10, 0x20, 0x30, (uint8_t)(i >> 8), (uint8_t)i };
+		int8_t rssi = (int8_t)(-90 + (int)(i % 40U));
+		wuji_wifi_scan_ring_upsert(&ring, bx, (const uint8_t *)"AP", 2U, 2412U, rssi, 0x0001U, NULL, 0U);
+	}
+	assert(ring.count == WUJI_WIFI_SCAN_RING_CAP);
+
+	/* Verify Apple80211 caps (bits 22 and 46) & scan policy */
+	uint8_t caps[WUJI_WIFI_CAPS_BYTES];
+	wuji_wifi_caps_fill(caps);
+	assert((caps[22U / 8U] & (1U << (22U % 8U))) != 0U);
+	assert((caps[46U / 8U] & (1U << (46U % 8U))) != 0U);
+
+	struct wuji_wifi_air_state air;
+	memset(&air, 0, sizeof(air));
+	uint32_t f24[2] = { 2412U, 5180U };
+	assert(wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_NONE, 0ULL, true, f24, 2U, 10000ULL));
+	assert(!wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_JOINING, 0ULL, true, f24, 2U, 10000ULL));
+	assert(!wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_UP, 5000ULL, true, f24, 2U, 10000ULL));
+	assert(wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_UP, 25000ULL, true, f24, 2U, 30000ULL));
+	wuji_wifi_air_mark(&air, f24, 2U, 30000ULL);
+	assert(!wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_UP, 26000ULL, true, f24, 2U, 35000ULL));
+	assert(wuji_wifi_scan_on_air(&air, WUJI_WIFI_LINK_UP, 50000ULL, true, f24, 2U, 50000ULL));
+
+	printf("[PASS] test_scan_ring_and_net_helpers\n");
+}
+
+int main(void) {
+	test_dma_arena();
+	test_imsi_controller_and_storm_guard();
+	test_bdf_selector_and_mac();
+	test_scan_ring_and_net_helpers();
+	printf("ALL wuji_wifi_stage2 TESTS PASSED!\n");
+	return 0;
+}

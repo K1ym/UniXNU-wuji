@@ -27,6 +27,8 @@
  * Verified against 24A446 kernelcache IOHIDEventDriver (220 vtable slots, IOHIDFamily-2238.120.5).
  * Every single slot is PAC-verified against kSlotDiversity[] before switching the touch driver's
  * vptr; any mismatch cleanly aborts without modifying the driver so touch remains 100% safe. */
+extern "C" int wuji_accel_get_orientation(void);
+
 namespace wuji_edge {
 enum {
 	kSlots      = 256,
@@ -151,8 +153,14 @@ markFinger(void *child)
 		const int32_t x = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kX, 0);
 		const int32_t y = callSlot<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kDivGetFixed, kY, 0);
 		const int32_t bpx = __atomic_load_n(&gEdgeYBottomPx, __ATOMIC_RELAXED);
-		const bool bot_edge = (bpx > 0) && (y >= 65536 - (bpx * 65536) / (int32_t)WUJI_DISP_HEIGHT);
-		const bool is_edge = (x <= kEdgeX || x >= 65536 - kEdgeX || y <= kEdgeYTop || bot_edge);
+		const int ori = wuji_accel_get_orientation();
+		const int32_t dockX = (bpx > 0) ? ((bpx * 65536) / (int32_t)WUJI_DISP_WIDTH) : -1;
+		const int32_t dockY = (bpx > 0) ? ((bpx * 65536) / (int32_t)WUJI_DISP_HEIGHT) : -1;
+		const bool left_e  = (ori == 3) ? (dockX >= 0 && x <= dockX)         : (x <= kEdgeX);
+		const bool right_e = (ori == 1) ? (dockX >= 0 && x >= 65536 - dockX) : (x >= 65536 - kEdgeX);
+		const bool top_e   = (ori == 2) ? (dockY >= 0 && y <= dockY)         : (y <= kEdgeYTop);
+		const bool bot_e   = (ori == 0 || ori < 0) ? (dockY >= 0 && y >= 65536 - dockY) : (y >= 65536 - kEdgeYTop);
+		const bool is_edge = (left_e || right_e || top_e || bot_e);
 		gFromEdge[index] = is_edge;
 		if (is_edge) {
 			uint32_t px = (uint32_t)(((int64_t)(x < 0 ? 0 : x) * (int64_t)WUJI_DISP_WIDTH) >> 16);

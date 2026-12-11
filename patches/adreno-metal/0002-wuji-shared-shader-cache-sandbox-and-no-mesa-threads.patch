@@ -1,0 +1,54 @@
+diff --git a/SharedShaderCache.h b/SharedShaderCache.h
+index 5492786..1c2575c 100644
+--- a/SharedShaderCache.h
++++ b/SharedShaderCache.h
+@@ -29,14 +29,17 @@ inline std::string sharedShaderCacheDirectory() {
+         struct stat st = {};
+         if (lstat(root.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0022)) return {};
+         // A sandboxed process (sandbox_check with no operation answers 1) asks for the write first: SANDBOX_FILTER_PATH (1) |
+-        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal.
++        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal. Pass the existing canonical directory itself (never a
++        // non-existent ".write-probe" child, which Darwin sandbox_check(SANDBOX_FILTER_PATH) always rejects with rc=1!).
++        std::string canon = root;
++        if (canon.rfind("/var/", 0) == 0) canon = "/private" + canon;
+         if (sandbox_check(getpid(), nullptr, 0) == 1 &&
+-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, (root + "/.write-probe").c_str()) != 0) return {};
+-        std::string probe = root + "/.write-XXXXXX";
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, canon.c_str()) != 0) return {};
++        std::string probe = canon + "/.write-XXXXXX";
+         int fd = mkstemp(probe.data());
+         if (fd < 0) return {};
+         close(fd); unlink(probe.c_str());
+-        return root;
++        return canon;
+     }();
+     return path;
+ }
+@@ -69,9 +72,25 @@ inline std::string writerDirectory() {
+ }  // namespace systemcache
+ 
+ // Call before the first Vulkan device is opened, including the optional smoke path.
++// metal2vulkan-runtime already persists Turnip VkPipelineCache records in its own pipeline cache,
++// so Mesa's second disk_cache spawns 4 redundant disk$0..3 worker threads per Metal process
++// (pushing MercuryPosterExtension over the 32-thread EXC_RESOURCE watermark) and doubles APFS
++// tx_flush writes. Disable Mesa's redundant disk cache by default (opt-in via
++// NATIVE_METAL_KEEP_MESA_CACHE=1).
+ inline void configureShaderDiskCache(const std::string &root) {
++    if (!getenv("NATIVE_METAL_KEEP_MESA_CACHE")) {
++        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
++        return;
++    }
+     if (root.empty()) return;
+     const std::string ir3 = root + "/ir3";
+-    mkdir(ir3.c_str(), 0700);
+-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
++    struct stat rst = {};
++    const mode_t mode = (!lstat(root.c_str(), &rst) && (rst.st_mode & 0055)) ? 0755 : 0700;
++    mkdir(ir3.c_str(), mode);
++    if (mode == 0755) {
++        struct stat ist = {};
++        if (!lstat(ir3.c_str(), &ist) && S_ISDIR(ist.st_mode) && ist.st_uid == getuid() && (ist.st_mode & 0777) != 0755)
++            chmod(ir3.c_str(), 0755);
++    }
++    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 1);
+ }

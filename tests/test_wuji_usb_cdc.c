@@ -183,7 +183,8 @@ test_console_cmds_and_bootfb(void)
 	/* Single-char instant commands */
 	assert(wuji_usb_cmd_parser_feed(&p, 'h', &res) && res.kind == WUJI_CMD_HEARTBEAT);
 	assert(wuji_usb_cmd_parser_feed(&p, 't', &res) && res.kind == WUJI_CMD_TOUCH_DUMP);
-	assert(wuji_usb_cmd_parser_feed(&p, 'r', &res) && res.kind == WUJI_CMD_REGS);
+	assert(!wuji_usb_cmd_parser_feed(&p, 'r', &res));
+	assert(wuji_usb_cmd_parser_feed(&p, '\n', &res) && res.kind == WUJI_CMD_REGS);
 	assert(wuji_usb_cmd_parser_feed(&p, 'm', &res) && res.kind == WUJI_CMD_MATRIX);
 	assert(wuji_usb_cmd_parser_feed(&p, 'c', &res) && res.kind == WUJI_CMD_RECAL);
 	assert(wuji_usb_cmd_parser_feed(&p, '?', &res) && res.kind == WUJI_CMD_HELP);
@@ -288,6 +289,36 @@ test_hw_probe_cmds(void)
 	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 0);
 
 	for (const char *s = "wifi 2"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 2);
+
+	for (const char *s = "wifi 3"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 3);
+
+	for (const char *s = "wifi scan"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_WIFI && cr.arg0 == 10);
+
+	for (const char *s = "wifi 4"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_INVALID);
+
+	for (const char *s = "vib"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_VIB && cr.text[0] == '\0');
+
+	for (const char *s = "vib lr"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_VIB && strcmp(cr.text, "lr") == 0);
+
+	for (const char *s = "rot"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_ROT && cr.arg0 == -2);
+
+	for (const char *s = "rot 1"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_ROT && cr.arg0 == 1);
+
+	for (const char *s = "ori 3"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_ROT && cr.arg0 == 3);
+
+	for (const char *s = "rot off"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
+	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_ROT && cr.arg0 == -1);
+
+	for (const char *s = "rot 9"; *s; s++) assert(!wuji_usb_cmd_parser_feed(&cp, *s, &cr));
 	assert(wuji_usb_cmd_parser_feed(&cp, '\n', &cr) && cr.kind == WUJI_CMD_INVALID);
 }
 
