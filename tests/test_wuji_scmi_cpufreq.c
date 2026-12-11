@@ -204,27 +204,27 @@ run_case(uint32_t ver, bool idx_mode, bool has_fc)
 	assert(want[0] == 10U && want[1] == 8U && gov.boost_count == 1U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* Still held during 900 ms touch boost window */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 1800ULL, 1U, 0U, 500, 1U, want);
+	/* Still held across 1500 ms inertial scroll fling window (fix17) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2400ULL, 1U, 0U, 500, 1U, want);
 	assert(want[0] == 10U && want[1] == 8U);
 
-	/* Gentle step-down after 900 ms touch hold expires (even with 12 Hz idle Clock widget submits!) */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 2100ULL, 1U, 3U, 500, 1U, want);
+	/* Gentle step-down after 1500 ms touch hold expires (even with 12 Hz idle Clock widget submits!) */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL, 1U, 3U, 500, 1U, want);
 	assert(want[0] == 9U && want[1] == 7U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	for (uint32_t k = 1U; k <= 12U; k++) {
-		wuji_cpufreq_gov_step(&gov, doms, ndom, 2100ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
+		wuji_cpufreq_gov_step(&gov, doms, ndom, 2700ULL + (uint64_t)k * 250ULL, 1U, 3U + k * 3U, 500, 1U, want);
 		gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 	}
 	assert(want[0] == gov.min_idx[0] && want[1] == gov.min_idx[1] && gov.min_idx[0] <= 4U);
 
-	/* Moderate GPU burst (~67 Hz) boosts to cool UI animation tier (65%/52%) */
+	/* Moderate GPU burst (60 Hz = 48 submits / 800 ms, < 75 Hz) boosts to cool UI animation tier (65%/52%) */
 	gov.cur_idx[0] = 4U; gov.cur_idx[1] = 4U;
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6000ULL, 1U, 100U, 550, 1U, want);
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6500ULL, 1U, 87U, 550, 1U, want);
 	assert(want[0] == 9U && want[1] == 7U);
 
-	/* Heavy GPU burst (>= 90 Hz) while cool (< 68 C) boosts to 82%/70% */
-	wuji_cpufreq_gov_step(&gov, doms, ndom, 6050ULL, 1U, 112U, 550, 1U, want);
+	/* Heavy GPU burst (80 Hz = 8 submits / 100 ms, >= 75 Hz) while cool (< 68 C) boosts to 82%/70% */
+	wuji_cpufreq_gov_step(&gov, doms, ndom, 6600ULL, 1U, 95U, 550, 1U, want);
 	assert(want[0] == 12U && want[1] == 10U);
 
 	/* Strict thermal wall at 72 C & 78 C applies EVEN during active touch! */

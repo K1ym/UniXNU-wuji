@@ -348,7 +348,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 	if (touch_events != g->last_touch_ev) {
 		g->last_touch_ev = touch_events;
 		if (!screen_off) {
-			g->touch_hold_until_ms = now_ms + 900ULL;
+			g->touch_hold_until_ms = now_ms + 1500ULL;
 			g->boost_count++;
 		}
 	}
@@ -386,7 +386,7 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 
 	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
 	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
-	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 90U) && (gpu_temp_dc < 680);
+	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 75U) && (gpu_temp_dc < 680);
 	/* fix16: Progressive TSENS thermal wall (65/72/78/85 C), NEVER bypassed by touch_active! */
 	bool therm_emerg  = ((thermal_flags & WUJI_THERM_EMERGENCY) != 0U) || (gpu_temp_dc >= 850);
 	bool therm_78     = (gpu_temp_dc >= 780);

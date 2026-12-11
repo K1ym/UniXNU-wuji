@@ -96,17 +96,20 @@ struct A830DcvsConfig {
     /* policy (4.16) */
     uint32_t windowMs=16;               /* timer window when no TE arrives */
     uint32_t teTimeoutMs=50;            /* TEs older than this: back to the timer */
-    uint16_t targetBusyPermille=750;
-    uint16_t upBusyPermille=900,upJump=2,upBoostPermille=1250,upMarginPermille=1100;
-    uint16_t downMarginPermille=850,downWindows=4,downWindowsAfterUp=6;
+    /* fix17 (120 Hz pacing on SM8850 A840, modeled on Elden R42): 1-TE (8.33 ms) window,
+     * 55% busy target so 3 ms frames ramp off 222 MHz, 826 MHz touch boost held across 1500 ms
+     * inertial flings, and fast 2-window sustain ramp up to 902 MHz while cool. */
+    uint16_t targetBusyPermille=550;
+    uint16_t upBusyPermille=850,upJump=2,upBoostPermille=1250,upMarginPermille=1100;
+    uint16_t downMarginPermille=850,downWindows=8,downWindowsAfterUp=12;
     uint32_t idleMs=150;
-    uint32_t wakeBoostKhz=578000,wakeBoostMs=100;
-    uint32_t touchBoostKhz=734000,touchHoldMs=600;
-    uint16_t lateBusyPermille=500;
-    uint32_t lateHoldMs=100;
+    uint32_t wakeBoostKhz=646000,wakeBoostMs=150;
+    uint32_t touchBoostKhz=826000,touchHoldMs=1500;
+    uint16_t lateBusyPermille=400;
+    uint32_t lateHoldMs=300;
     uint32_t acdOffMaxKhz=734000;
-    uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
-    uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
+    uint32_t sustainKhz=902000;         /* the highest level a burst reaches; 0 = none (every level at once) */
+    uint16_t sustainWindows=2;          /* saturated windows in a row at that level or above for one level more */
     /* thermal loop of the design profile (4.16) */
     int32_t thermalTargetDeci=880;      /* pagani-gpu-ttarget (whole C on the command line, x 10 here) */
     int32_t thermalBandDeci=50;         /* up only this far below the target; thermal pressure from here up */
@@ -242,8 +245,8 @@ private:
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     /* hooks */
-    uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,underrunTotal_=0,
-             seenUnderruns_=0;
+    uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,lateMaxUs_=0,
+             underrunTotal_=0,seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,parked_=0;

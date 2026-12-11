@@ -66,7 +66,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
-    submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
+    submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=lateMaxUs_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
@@ -194,15 +194,22 @@ void A830Dcvs::noteSubmit()
 void A830Dcvs::noteVsync()
 {
     __atomic_store_n(&lastVsyncNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
-    const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
-    /* A window every two TEs, while the GPU is up (asleep, the thread keeps its own touch cadence). */
-    if(!(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
+    (void)__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
+    /* fix17: 1-TE (8.33 ms @120Hz) window while GPU is active for fast 120 Hz ramp response. */
+    if(power_->phase()==A830PowerActive)env_.wake(env_.context);
     /* Refresh ticks again while the GPU sleeps through a dark display (the display ticks only while it is on): the thread looks
      * at the screen at once and wakes the GPU before the first frame (A830PowerState screen rule). */
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
 }
 
-void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);}
+void A830Dcvs::noteLateFrame(uint32_t lateUs)
+{
+    uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
+    while(lateUs>prev &&
+          !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    __atomic_fetch_add(&late_,1u,__ATOMIC_RELEASE);
+    if(lateUs>=5500u && power_ && power_->phase()==A830PowerActive && env_.wake)env_.wake(env_.context);
+}
 
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
 
@@ -259,11 +266,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             account(now);
             level_=power_->votedLevel();bus_=power_->votedBus();
         }
-        /* 4. Window: two TEs when the display reports them, else the timer. */
+        /* 4. Window: every TE (8.33 ms @120Hz) when the display reports them, else the timer. */
         const bool teMode=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
         const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
-        const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+        const bool due=teMode?vsyncs-windowVsyncs_>=1u || now-lastWindow_>=ms(config_.teTimeoutMs)
                              :now-lastWindow_>=ms(config_.windowMs);
         if(due || !haveSample_)window(now);
         /* Boosts can start between windows (first submission after idle, a touch): apply them right away. */
@@ -353,13 +360,21 @@ void A830Dcvs::window(uint64_t now)
     ++stats_.windows;
     account(now);
     sampleThermal(now);
-    /* Late frame: the display missed a TE while this window was more than half busy. */
-    const uint32_t late=__atomic_load_n(&late_,__ATOMIC_RELAXED);
+    /* Late frame: fix17 honors severe GPU fence stalls (>= 5.5 ms) immediately by jumping to
+     * touchBoostKhz (826 MHz) or policy_+2 regardless of average window busy (a 5.5 ms frame
+     * at 222 MHz can average < 40% busy yet still miss the 8.33 ms 120 Hz TE!). */
+    const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
     if(late!=seenLate_) {
+        const uint32_t lateUs=__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
-        if(busy>config_.lateBusyPermille) {
-            /* From the governor's level, not the boosted one: late frames in a row must not walk up the table (most are the CPU's). */
+        if(lateUs>=5500u) {
+            const uint8_t boost=max8(levelAtLeast(config_.touchBoostKhz),min8(uint8_t(policy_+2),table_.count));
+            lateLevel_=min8(boost,ceiling());
+            lateUntil_=now+ms(config_.lateHoldMs);
+            ++stats_.lateBoosts;
+        } else if(busy>config_.lateBusyPermille) {
+            /* Mild/synthetic late signal: require GPU busy above threshold so CPU-only slips do not waste power. */
             lateLevel_=min8(uint8_t(policy_+1),max8(policy_,sustainLevel_));
             lateUntil_=now+ms(config_.lateHoldMs);
             ++stats_.lateBoosts;

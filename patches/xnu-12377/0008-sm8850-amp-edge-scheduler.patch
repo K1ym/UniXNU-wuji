@@ -1,24 +1,21 @@
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 768efa7f..b27d2913 100644
+index 768efa7..18f764f 100644
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1379,6 +1379,30 @@ sched_clutch_bucket_init(
+@@ -1379,6 +1379,36 @@ sched_clutch_bucket_init(
  	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
  }
  
 +#if CONFIG_SCHED_EDGE
 +/*
-+ * wuji (SM8850 6+2 Oryon Gen 3): Cluster 0 (E) has 6 full-power 3.63 GHz Oryon-L cores and
-+ * Cluster 1 (P) has only 2 x 4.74 GHz Oryon-P cores. Thread groups prefer the P cluster for
-+ * interactive/foreground work and spill freely via weighted_spill onto the 6 Oryon-L cores
-+ * whenever both P cores are busy (unlike SM8550 A510, never lock UI/FG/IN to only 2 cores).
++ * wuji (SM8850 6+2 Oryon Gen 3, fix17 R41-style Prime isolation): Cluster 0 (E) has 6 full-power
++ * 3.63 GHz Oryon-L cores and Cluster 1 (P) has 2 x 4.74 GHz Oryon-P cores. Keep kernel_task and
++ * DF/UT/BG work on the 6 E-cores so the 2 Prime cores stay clear for user-space FIXPRI/RT
++ * (CARenderServer / Metal workers) and FG/IN UI work, spilling freely onto E via weighted_spill.
 + */
 +static pset_id_t
-+sched_edge_default_preferred_pset(sched_bucket_t bucket)
++sched_edge_prime_pset_id(void)
 +{
-+	if (bucket >= TH_BUCKET_SHARE_UT) {
-+		return sched_boot_pset->pset_id;
-+	}
 +	/* The first pset of a cluster takes the cluster ID. */
 +	const ml_topology_info_t *topology = ml_get_topology_info();
 +	for (unsigned int i = 0; i < topology->num_clusters; i++) {
@@ -28,12 +25,21 @@ index 768efa7f..b27d2913 100644
 +	}
 +	return sched_boot_pset->pset_id;
 +}
++
++static pset_id_t
++sched_edge_default_preferred_pset(sched_bucket_t bucket)
++{
++	if (bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) {
++		return sched_boot_pset->pset_id;
++	}
++	return sched_edge_prime_pset_id();
++}
 +#endif /* CONFIG_SCHED_EDGE */
 +
  /*
   * sched_clutch_bucket_group_init()
   *
-@@ -1401,7 +1425,11 @@ sched_clutch_bucket_group_init(
+@@ -1401,7 +1431,11 @@ sched_clutch_bucket_group_init(
  
  	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
  	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
@@ -45,7 +51,7 @@ index 768efa7f..b27d2913 100644
  	/*
  	 * All thread groups should be initialized to be interactive; this allows the newly launched
  	 * thread groups to fairly compete with already running thread groups.
-@@ -1473,7 +1501,12 @@ sched_clutch_destroy(
+@@ -1473,7 +1507,12 @@ sched_clutch_destroy(
  static pset_id_t
  sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
  {
@@ -59,7 +65,28 @@ index 768efa7f..b27d2913 100644
  }
  
  static pset_id_t
-@@ -6359,8 +6392,8 @@ sched_edge_cpu_init_completed(void)
+@@ -1495,6 +1534,20 @@ sched_edge_thread_preferred_pset(thread_t thread)
+ 	if (thread->sched_flags & TH_SFLAG_DEPRESSED_MASK) {
+ 		sched_bucket = sched_clutch_thread_bucket_map(thread, thread->base_pri);
+ 	}
++	/* fix17: Keep kernel_task FIXPRI strictly on the 6 E-cores while routing user-space
++	 * FIXPRI/RT compositor & Metal worker threads (even in THREAD_GROUP_SYSTEM) to Prime. */
++	if (sched_bucket == TH_BUCKET_FIXPRI &&
++	    get_threadtask(thread) != kernel_task) {
++		uint64_t tg_id = clutch->sc_tg ? thread_group_get_id(clutch->sc_tg) : THREAD_GROUP_SYSTEM;
++		if (tg_id != THREAD_GROUP_BACKGROUND &&
++		    tg_id != THREAD_GROUP_VM &&
++		    tg_id != THREAD_GROUP_IO_STORAGE) {
++			pset_id_t p_pset = sched_edge_prime_pset_id();
++			if (os_atomic_load(&pset_array[p_pset], acquire) != PROCESSOR_SET_NULL) {
++				return p_pset;
++			}
++		}
++	}
+ 	sched_clutch_bucket_group_t clutch_bucket_group = &clutch->sc_clutch_groups[sched_bucket];
+ 	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket_group);
+ }
+@@ -6359,8 +6412,8 @@ sched_edge_cpu_init_completed(void)
  	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
  	/* P -> E */
  	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
@@ -70,7 +97,7 @@ index 768efa7f..b27d2913 100644
  #if HAS_MCORE
  	/* M -> M */
  	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
-@@ -6459,7 +6492,10 @@ sched_edge_cpu_init_completed(void)
+@@ -6459,7 +6512,10 @@ sched_edge_cpu_init_completed(void)
  	}
  	sched_edge_config_final_push();
  #if DEVELOPMENT || DEBUG
@@ -83,7 +110,7 @@ index 768efa7f..b27d2913 100644
  	splx(s);
  }
 diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
-index 5a5574ea..b12c67b4 100644
+index 5a5574e..b1e09e4 100644
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
 @@ -17,6 +17,8 @@
@@ -95,4 +122,3 @@ index 5a5574ea..b12c67b4 100644
  
  /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
  #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
-
