@@ -1072,7 +1072,7 @@ bool IO80211APIUserClient::start(IOService *provider) {
 	                                                       WUJI_WIFI_UC_RING_SIZE, page_size);
 	metaMem_ = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts,
 	                                                       page_size, page_size);
-	if (!ringMem_ || !metaMem_) {
+	if (!ringMem_ || !metaMem_ || !ringMem_->getBytesNoCopy() || !metaMem_->getBytesNoCopy()) {
 		OSSafeReleaseNULL(ringMem_);
 		OSSafeReleaseNULL(metaMem_);
 		return false;

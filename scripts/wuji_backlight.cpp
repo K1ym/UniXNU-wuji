@@ -337,24 +337,37 @@ public:
 				uint32_t b = __atomic_load_n(&gExtraLogBudget, __ATOMIC_RELAXED);
 				while (b > 0U && !__atomic_compare_exchange_n(&gExtraLogBudget, &b, b - 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 				if (b > 0U) {
-					const OSSymbol *sk0 = nullptr;
+					char summary[160];
+					size_t pos = 0U;
+					summary[0] = 0;
 					if (OSCollectionIterator *sit = OSCollectionIterator::withCollection(dbDict)) {
-						sk0 = OSDynamicCast(OSSymbol, sit->getNextObject());
+						while (const OSSymbol *sk = OSDynamicCast(OSSymbol, sit->getNextObject())) {
+							OSObject *sv = dbDict->getObject(sk);
+							OSNumber *sn = OSDynamicCast(OSNumber, sv);
+							int wr = sn
+							    ? snprintf(summary + pos, sizeof(summary) - pos, "%s%s=0x%llx",
+							               pos ? "," : "", sk->getCStringNoCopy(),
+							               (unsigned long long)sn->unsigned64BitValue())
+							    : snprintf(summary + pos, sizeof(summary) - pos, "%s%s(%s)",
+							               pos ? "," : "", sk->getCStringNoCopy(),
+							               sv ? sv->getMetaClass()->getClassName() : "null");
+							if (wr <= 0 || (size_t)wr >= sizeof(summary) - pos) break;
+							pos += (size_t)wr;
+						}
 						sit->release();
 					}
-					wuji_boot_log("wuji: backlight: DB sub=%u sk0=%s nits=0x%llx brt=0x%llx fb=%d\r\n",
-					    (unsigned)dbDict->getCount(), sk0 ? sk0->getCStringNoCopy() : "?",
-					    dn ? (unsigned long long)dn->unsigned64BitValue() : 0ULL,
-					    db ? (unsigned long long)db->unsigned64BitValue() : 0ULL,
-					    allowFallback ? 1 : 0);
+					wuji_boot_log("wuji: backlight: DB sub=%u [%s] fb=%d\r\n",
+					    (unsigned)dbDict->getCount(), summary, allowFallback ? 1 : 0);
 				}
 				if (allowFallback) {
 					if (dn) {
 						int32_t nv = (int32_t)dn->unsigned32BitValue();
 						if (nv > 0) {
+							/* CoreBrightness NitsPhysical arrives as integer nits (1..500), not 16.16 fixed-point. */
+							int32_t nvFixed = (nv <= (int32_t)kMaxNits) ? (nv << 16) : nv;
 							kind = 4U;
-							raw_val = nv;
-							goal = (uint32_t)wuji_bl_nits_to_dbv(nv, kMaxNits);
+							raw_val = nvFixed;
+							goal = (uint32_t)wuji_bl_nits_to_dbv(nvFixed, kMaxNits);
 							if (goal < kMinLitLevel) goal = kMinLitLevel;
 							handled = true;
 						}

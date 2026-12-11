@@ -25,6 +25,8 @@
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
 #include <kern/clock.h>
 #include <kern/cpu_data.h>
 #include <kern/sched_prim.h>
@@ -47,6 +49,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
 int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
+extern kmod_info_t g_kernel_kmod_info;
 void wuji_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_wuji_wifi_net.cpp");
 }
 
@@ -960,11 +963,27 @@ void stage2Worker(void *, wait_result_t) {
 					gS2.netStarted = true;
 					setStage("S2b-NET", 0);
 					if (!gS2.netStaticInited) {
-						wuji_wifi_net_static_init();
-						gS2.netStaticInited = true;
+						void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+						if (!modHandle) {
+							wuji_wifi_stage2_logf(3, "wuji: wifi: OSMetaClass::preModLoad failed");
+							setStage("s2-meta-fail", -12);
+						} else {
+							wuji_wifi_net_static_init();
+							OSReturn mr = OSMetaClass::postModLoad(modHandle);
+							if (mr != kIOReturnSuccess) {
+								wuji_wifi_stage2_logf(3, "wuji: wifi: OSMetaClass::postModLoad failed: 0x%x",
+								                      static_cast<unsigned>(mr));
+								setStage("s2-meta-fail", static_cast<int>(mr));
+							} else {
+								gS2.netStaticInited = true;
+							}
+						}
 					}
-					wuji_wifi_net_start(gS2.mac);
-					(void)registerControlSocket();
+					if (gS2.netStaticInited) {
+						wuji_wifi_net_start(gS2.mac);
+						(void)registerControlSocket();
+						IOLog("wuji: wifi: Stage 2b en0 + IO80211 + control socket ready\n");
+					}
 				} else if (gS2.mode == WUJI_WIFI_MODE_STAGE2 && !gS2.initialScanSent) {
 					gS2.initialScanSent = true;
 					setStage("S2a-READY", 0);
