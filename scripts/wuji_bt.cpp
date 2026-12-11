@@ -53,6 +53,7 @@
 
 extern "C" {
 __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+extern volatile uint32_t pagani_screen_state;
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
@@ -168,6 +169,11 @@ struct WujiBtState {
 
 	/* Kernel-only `bt scan` results */
 	struct wuji_bt_scan_ring scanRing;
+
+	/* Bounded auto-retry / fault latch & log suppression (0 B static __DATA) */
+	uint32_t consecBootFails;
+	uint64_t faultLatchUntilNs;
+	uint32_t quietLog; /* non-zero on automatic retries (attempt > 1): IOLog only */
 };
 
 /* Tiny static __DATA footprint (~24 bytes total; WujiBtState is heap-allocated lazily). */
@@ -177,12 +183,17 @@ static uint32_t     gBtBootSched = 0U;
 
 void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void wlog(const char *fmt, ...) {
-	char buf[256];
+	char buf[320];
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	wuji_boot_log("%s", buf);
+	WujiBtState *st = __atomic_load_n(&gBt, __ATOMIC_ACQUIRE);
+	if (st && __atomic_load_n(&st->quietLog, __ATOMIC_ACQUIRE) != 0U) {
+		IOLog("%s", buf);
+	} else {
+		wuji_boot_log("%s", buf);
+	}
 }
 
 inline void barrier() {
@@ -746,7 +757,8 @@ int programUartBaud(WujiBtState *st, uint32_t baud) {
 	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_M,        plan.m_reg);
 	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_N,        plan.n_reg);
 	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_D,        plan.d_reg);
-	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_CFG_RCGR, plan.cfg_rcgr);
+	uint32_t oldCfg = rd32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_CFG_RCGR);
+	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_CFG_RCGR, (oldCfg & 0xFFFF0000U) | (plan.cfg_rcgr & 0xFFFFU));
 	uint32_t cmd = rd32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_CMD_RCGR);
 	wr32(st->gcc.va, WUJI_BT_GCC_QUP3_S5_CMD_RCGR, cmd | 1U);
 	bool updated = false;
@@ -947,16 +959,68 @@ int stopEngine(WujiBtState *st) {
 	wr32(st->uart.va, 0x614U, 0U);
 	wr32(st->uart.va, 0x644U, 0U);
 	if ((rd32(st->uart.va, 0x40U) & 0x1001U) != 0U || (rd32(st->uart.va, 0xE40U) & 3U) != 0U) {
-		wr32(st->uart.va, 0x604U, 2U);
-		wr32(st->uart.va, 0x634U, 2U);
+		/* Step 1: Graceful cancel (0x604=4 / 0x634=4) -> wait up to 1 ms */
+		if (rd32(st->uart.va, 0x40U) & 0x0001U) wr32(st->uart.va, 0x604U, 4U);
+		if (rd32(st->uart.va, 0x40U) & 0x1000U) wr32(st->uart.va, 0x634U, 4U);
 		unsigned i = 0U;
 		for (; i < 1000U && (rd32(st->uart.va, 0x40U) & 0x1001U); ++i) IODelay(1);
-		if (i == 1000U) return -ETIMEDOUT;
+
+		/* Step 2: Force abort (0x604=2 / 0x634=2) if cancel timed out -> wait up to 1 ms */
+		if ((rd32(st->uart.va, 0x40U) & 0x1001U) != 0U) {
+			if (rd32(st->uart.va, 0x40U) & 0x0001U) wr32(st->uart.va, 0x604U, 2U);
+			if (rd32(st->uart.va, 0x40U) & 0x1000U) wr32(st->uart.va, 0x634U, 2U);
+			for (i = 0U; i < 1000U && (rd32(st->uart.va, 0x40U) & 0x1001U); ++i) IODelay(1);
+			if (i == 1000U) return -ETIMEDOUT;
+		}
+
+		/* Step 3: Reset TX & RX DMA FSMs (0xC58=1, 0xD58=1) -> wait up to 1 ms */
 		wr32(st->uart.va, 0xC58U, 1U);
 		wr32(st->uart.va, 0xD58U, 1U);
 		for (i = 0U; i < 1000U && (rd32(st->uart.va, 0xE40U) & 3U); ++i) IODelay(1);
 		if (i == 1000U) return -ETIMEDOUT;
 	}
+
+	/* Step 4: Flush any residual GENI TX FIFO words (0x800 != 0) left stranded by an aborted TX.
+	 * Without this, Attempt #2+ sees qbt_geni_drained()==false and never starts TX DMA (irq=0).
+	 * Ensure UART pins are GPIO func=0 first so zero dummy bytes reach WCN7860. */
+	if (rd32(st->uart.va, 0x800U) != 0U) {
+		setUartPins(st, false);
+		const uint32_t oldTxCfg   = rd32(st->uart.va, 0x25CU);
+		const uint32_t oldDmaMode = rd32(st->uart.va, 0x258U);
+		wr32(st->uart.va, 0x25CU, oldTxCfg | 2U); /* ignore CTS while flushing */
+		wr32(st->uart.va, 0x258U, 0U);            /* FIFO mode: drain pre-loaded words only */
+
+		const uint64_t flushEnd = nowNs(nullptr) + 50000000ULL; /* 50 ms bounded */
+		while (rd32(st->uart.va, 0x800U) != 0U && nowNs(nullptr) < flushEnd) {
+			uint32_t wc = rd32(st->uart.va, 0x800U) & 0x0FFFFFFFU;
+			uint32_t drainBytes = (wc == 0U) ? 4U : ((wc > 16U) ? 64U : (wc * 4U));
+			wr32(st->uart.va, 0x618U, UINT32_MAX);
+			wr32(st->uart.va, 0x270U, drainBytes);
+			wr32(st->uart.va, 0x600U, 1U << 27); /* UART_START_TX */
+			for (unsigned k = 0U; k < 2000U; ++k) {
+				if ((rd32(st->uart.va, 0x40U) & 1U) == 0U || rd32(st->uart.va, 0x800U) == 0U) {
+					break;
+				}
+				IODelay(5);
+			}
+			if ((rd32(st->uart.va, 0x40U) & 1U) != 0U) {
+				wr32(st->uart.va, 0x604U, 4U); /* cancel partial-word remainder */
+				for (unsigned k = 0U; k < 500U && (rd32(st->uart.va, 0x40U) & 1U); ++k) IODelay(2);
+				if ((rd32(st->uart.va, 0x40U) & 1U) != 0U) {
+					wr32(st->uart.va, 0x604U, 2U); /* force abort */
+					for (unsigned k = 0U; k < 500U && (rd32(st->uart.va, 0x40U) & 1U); ++k) IODelay(2);
+				}
+			}
+		}
+		wr32(st->uart.va, 0x258U, oldDmaMode);
+		wr32(st->uart.va, 0x25CU, oldTxCfg);
+		const uint32_t rem = rd32(st->uart.va, 0x800U);
+		if (rem != 0U) {
+			wlog("wuji: bt: stopEngine TX FIFO flush residual=0x%x g_st=0x%x\r\n",
+			     rem, rd32(st->uart.va, 0x40U));
+		}
+	}
+
 	wr32(st->uart.va, 0x618U, UINT32_MAX);
 	wr32(st->uart.va, 0x648U, UINT32_MAX);
 	wr32(st->uart.va, 0xC44U, UINT32_MAX);
@@ -1190,9 +1254,46 @@ void waitForWifiCoexSettle(WujiBtState *st) {
 	     wifiMode, nwStage, terminal ? 1U : 0U, waitedMs);
 }
 
+/* ---- Failure Telemetry & Bounded Auto-Bringup Helpers ---- */
+
+void logBootFailureTelemetry(WujiBtState *st, const char *tag, int rc,
+                             uint32_t targetBaud, const struct qbt_info &info) {
+	struct qbt_stats stats;
+	memset(&stats, 0, sizeof(stats));
+	if (st->core) {
+		qbt_get_stats(st->core, &stats);
+	}
+	uint32_t gStatus = (st->uart.va && st->clocked) ? rd32(st->uart.va, 0x40U) : 0U;
+	uint32_t gTxFifo = (st->uart.va && st->clocked) ? rd32(st->uart.va, 0x800U) : 0U;
+	uint32_t ctsIn = st->tlmm.va ? (rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_CTS) + WUJI_TLMM_PIN_IN_OUT_OFF) & 1U) : 0U;
+	uint32_t rtsIn = st->tlmm.va ? (rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_RTS) + WUJI_TLMM_PIN_IN_OUT_OFF) & 1U) : 0U;
+	uint32_t txIn  = st->tlmm.va ? (rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_TX)  + WUJI_TLMM_PIN_IN_OUT_OFF) & 1U) : 0U;
+	uint32_t rxIn  = st->tlmm.va ? (rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_RX)  + WUJI_TLMM_PIN_IN_OUT_OFF) & 1U) : 0U;
+
+	wlog("wuji: bt: %s rc=%d target=%u baud=%u prod=0x%x rom=0x%x geni_err=%d "
+	     "g_st=0x%x tx_fifo=0x%x pins(cts=%u rts=%u tx=%u rx=%u)\r\n",
+	     tag ? tag : "fail", rc, targetBaud, info.baud, info.product, info.rom, st->geni.error,
+	     gStatus, gTxFifo, ctsIn, rtsIn, txIn, rxIn);
+	wlog("wuji: bt: diag fault_irq=[%08x,%08x,%08x,%08x] tlv(sent=%llu ack=%llu final=%llu) "
+	     "hw_err=%llu(last=0x%llx) tx=%llu rx=%llu irq=%llu line_e=%llu dma_e=%llu\r\n",
+	     st->geni.fault_irq[0], st->geni.fault_irq[1],
+	     st->geni.fault_irq[2], st->geni.fault_irq[3],
+	     static_cast<unsigned long long>(stats.tlv_sent),
+	     static_cast<unsigned long long>(stats.tlv_acks),
+	     static_cast<unsigned long long>(stats.tlv_final_status),
+	     static_cast<unsigned long long>(stats.hardware_errors),
+	     static_cast<unsigned long long>(stats.last_hardware_error),
+	     static_cast<unsigned long long>(stats.tx_bytes),
+	     static_cast<unsigned long long>(stats.rx_bytes),
+	     static_cast<unsigned long long>(st->geni.stats.interrupts),
+	     static_cast<unsigned long long>(st->geni.stats.line_errors),
+	     static_cast<unsigned long long>(st->geni.stats.dma_errors));
+}
+
 /* ---- Hardware Bring-Up (Stage 1 or Full Stage 2/3) ---- */
 
-int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
+int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
+                    uint32_t targetBaud = WUJI_BT_OPER_BAUD) {
 	if (st->powered) {
 		if (st->stage1Only == stage1Only) return 0;
 		(void)powerOffInternal(st, "mode-switch");
@@ -1326,22 +1427,89 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 	}
 
 	setStage(st, "qbt-boot", -9);
-	rc = qbt_boot(st->core, WUJI_BT_OPER_BAUD, st->mac);
+	rc = qbt_boot(st->core, targetBaud, st->mac);
 	struct qbt_info info;
 	qbt_get_info(st->core, &info);
 	if (rc != 0) {
-		wlog("wuji: bt: qbt_boot failed rc=%d baud=%u prod=0x%x rom=0x%x geni_err=%d\r\n",
-		     rc, info.baud, info.product, info.rom, st->geni.error);
+		logBootFailureTelemetry(st, "qbt_boot failed", rc, targetBaud, info);
 		setStage(st, "qbt-boot-fail", rc);
 		(void)powerOffInternal(st, "qbt-boot-fail");
 		return rc;
 	}
 
+	__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
 	qbt_transport_power_result(true, 0, info.firmware, info.baud);
 	setStage(st, "READY", 0);
 	wlog("wuji: bt: qbt-boot-ok READY baud=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
 	     info.baud, info.product, info.soc, info.rom, info.patch, info.firmware, wuji_wcn_power_owners());
 	return 0;
+}
+
+int autoBringupWithFallback(WujiBtState *st) {
+	if (!st) return -EINVAL;
+	if (st->powered && !st->stage1Only) return 0;
+	if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+		return -EIO;
+	}
+
+	const uint64_t now = nowNs(nullptr);
+	const uint64_t latch = __atomic_load_n(&st->faultLatchUntilNs, __ATOMIC_ACQUIRE);
+	if (latch != 0ULL) {
+		if (now < latch) {
+			return -EIO;
+		}
+		__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
+	}
+
+	int lastRc = -EIO;
+	for (;;) {
+		const uint32_t fails = __atomic_load_n(&st->consecBootFails, __ATOMIC_ACQUIRE);
+		uint32_t targetBaud = 0U;
+		uint32_t backoffMs  = 0U;
+		if (!wuji_bt_auto_retry_plan(fails, &targetBaud, &backoffMs)) {
+			return lastRc;
+		}
+
+		/* Stepped backoff between attempts (abort immediately if screen turns off or manual cmd arrives) */
+		for (uint32_t slept = 0U; slept < backoffMs; slept += 100U) {
+			if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U ||
+			    __atomic_load_n(&st->cmdReq, __ATOMIC_ACQUIRE) != kReqNone) {
+				return -EIO;
+			}
+			uint32_t step = (backoffMs - slept > 100U) ? 100U : (backoffMs - slept);
+			IOSleep(step);
+		}
+		if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+			return -EIO;
+		}
+
+		/* On retries (attempt > 1), route logs to IOLog ONLY (never spam gBootLogBuf[8192]) */
+		__atomic_store_n(&st->quietLog, (fails > 0U) ? 1U : 0U, __ATOMIC_RELEASE);
+		if (fails > 0U) {
+			IOLog("wuji: bt: retry attempt=%u/%u baud=%u\r\n",
+			      fails + 1U, WUJI_BT_AUTO_MAX_ATTEMPTS, targetBaud);
+		}
+		int rc = powerOnInternal(st, false, false, targetBaud);
+		__atomic_store_n(&st->quietLog, 0U, __ATOMIC_RELEASE);
+
+		if (rc == 0) {
+			return 0;
+		}
+
+		lastRc = rc;
+		const uint32_t nextFails = fails + 1U;
+		__atomic_store_n(&st->consecBootFails, nextFails, __ATOMIC_RELEASE);
+		if (nextFails >= WUJI_BT_AUTO_MAX_ATTEMPTS) {
+			const uint64_t until = nowNs(nullptr) +
+			    static_cast<uint64_t>(WUJI_BT_FAULT_LATCH_SEC) * 1000000000ULL;
+			__atomic_store_n(&st->faultLatchUntilNs, until, __ATOMIC_RELEASE);
+			IOLog("wuji: bt: %u consecutive bring-up failures (last=%d); latching fault for %us\r\n",
+			      nextFails, lastRc, WUJI_BT_FAULT_LATCH_SEC);
+			return lastRc;
+		}
+	}
 }
 
 int runKernelScan(WujiBtState *st) {
@@ -1405,6 +1573,17 @@ int runKernelScan(WujiBtState *st) {
 int transportPowerCb(void *ctx, bool enabled) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return EINVAL;
+	if (enabled) {
+		/* Reject automatic power-on while screen is OFF or fault latch is active
+		 * without waking the worker or toggling BT_EN / L6K_E1 (protects Wi-Fi & battery). */
+		if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+			return EIO;
+		}
+		const uint64_t latch = __atomic_load_n(&st->faultLatchUntilNs, __ATOMIC_ACQUIRE);
+		if (latch != 0ULL && nowNs(nullptr) < latch) {
+			return EIO;
+		}
+	}
 	uint32_t expected = 0U;
 	if (!__atomic_compare_exchange_n(&st->transportPowerReq, &expected,
 	                                 enabled ? 1U : 2U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -1460,7 +1639,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 			(void)publishDtAndService(st);
 		}
 		IOSleep(4500);
-		int brc = powerOnInternal(st, false, false);
+		int brc = autoBringupWithFallback(st);
 		if (brc != 0 && st->core) {
 			struct qbt_info info;
 			qbt_get_info(st->core, &info);
@@ -1474,6 +1653,12 @@ void btWorkerThread(void *arg, wait_result_t) {
 		uint32_t req = __atomic_exchange_n(&st->cmdReq, kReqNone, __ATOMIC_ACQ_REL);
 		if (req != kReqNone) {
 			int rc = 0;
+			if (req == kReqStage1 || req == kReqStage2 || req == kReqStage3) {
+				/* Manual console bring-up explicitly clears fault latch & retry counter */
+				__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
+				__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
+				__atomic_store_n(&st->quietLog, 0U, __ATOMIC_RELEASE);
+			}
 			if (req == kReqStage1) {
 				rc = powerOnInternal(st, true, true);
 			} else if (req == kReqStage2) {
@@ -1498,11 +1683,12 @@ void btWorkerThread(void *arg, wait_result_t) {
 		/* 2. Service userland BlueTool / UART.SK power requests */
 		uint32_t tp = __atomic_exchange_n(&st->transportPowerReq, 0U, __ATOMIC_ACQ_REL);
 		if (tp == 1U) {
-			int rc = powerOnInternal(st, false, false);
-			if (rc != 0) {
+			const bool alreadyReady = st->powered && !st->stage1Only;
+			int rc = alreadyReady ? 0 : autoBringupWithFallback(st);
+			if (rc != 0 || alreadyReady) {
 				struct qbt_info info;
 				qbt_get_info(st->core, &info);
-				qbt_transport_power_result(false, rc < 0 ? -rc : rc, info.firmware, info.baud);
+				qbt_transport_power_result(rc == 0, rc < 0 ? -rc : rc, info.firmware, info.baud);
 			}
 			closeAt = 0ULL;
 		} else if (tp == 2U) {
@@ -1535,6 +1721,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 			qbt_get_info(st->core, &info);
 			if (info.state == 3U || st->geni.state == QBT_GENI_FAILED) {
 				int err = (info.state == 3U) ? info.error : st->geni.error;
+				logBootFailureTelemetry(st, "runtime fault", err, st->baud, info);
 				(void)powerOffInternal(st, "fault");
 				qbt_transport_power_result(false, err < 0 ? -err : err, info.firmware, info.baud);
 				closeAt = 0ULL;
@@ -1669,9 +1856,16 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 		qbt_get_stats(st->core, &stats);
 	}
 
+	const uint32_t fails = __atomic_load_n(&st->consecBootFails, __ATOMIC_ACQUIRE);
+	const uint64_t latchUntil = __atomic_load_n(&st->faultLatchUntilNs, __ATOMIC_ACQUIRE);
+	const uint64_t now = nowNs(nullptr);
+	const uint32_t latchRemS = (latchUntil > now)
+	    ? static_cast<uint32_t>((latchUntil - now + 999999999ULL) / 1000000000ULL)
+	    : 0U;
+
 	int r = snprintf(buf, len,
 	    "\r\n[wuji-bt] stage=%s err=%d pwr=%u gate=%u clk=%u baud=%u dfs=%u(slot=%u,se=%ukHz) "
-	    "owners=0x%x rails=0x%02x smmu=%u/%u loop=%u(%uB) sw=%u\r\n"
+	    "owners=0x%x rails=0x%02x smmu=%u/%u loop=%u(%uB) sw=%u fails=%u latch=%us\r\n"
 	    "          edl(prod=0x%08x soc=0x%08x rom=0x%04x patch=0x%04x bid=0x%04x) "
 	    "qbt(st=%u fw=%s tx=%llu rx=%llu irq=%llu dma_e=%llu line_e=%llu sleep=%llu wake=%llu) "
 	    "lun4=%s(fw=%u)\r\n",
@@ -1680,7 +1874,7 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    st->baud, st->dfsEn, st->dfsSlot, st->activeSeHz / 1000U,
 	    wuji_wcn_power_owners(), wuji_wcn_power_rail_mask(),
 	    st->smmuPlan.slot, st->smmuPlan.bank, st->loopOk ? 1U : 0U, st->loopRxLen,
-	    st->swCtrlIo & 1U,
+	    st->swCtrlIo & 1U, fails, latchRemS,
 	    info.product ? info.product : st->edlVer.product_id,
 	    info.soc ? info.soc : st->edlVer.soc_id,
 	    info.rom ? info.rom : st->edlVer.rom_ver,

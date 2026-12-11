@@ -923,7 +923,7 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		static const uint32_t kAttrs[2] = { 1U /* COUPLE_NO */, WUJI_AR_CLK_ATTR_NO_COUPLE };
 		bool prmOk = false;
 		for (unsigned ai = 0U; ai < 2U && !prmOk; ++ai) {
-			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
 			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT,
 			                                WUJI_AR_PRI_MI2S_IBIT_HZ, kAttrs[ai]);
 			if (pn > 0U && send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_REQUEST)) {
@@ -944,7 +944,7 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 		if (st->prmClkHeld) {
 			uint8_t pkt[WUJI_GPR_MAX_PACKET];
-			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
 			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
 			if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
 			st->prmClkHeld = false;
@@ -978,7 +978,7 @@ stop_output_path(WujiAudioState *st)
 	(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 	if (st->prmClkHeld) {
 		uint8_t pkt[WUJI_GPR_MAX_PACKET];
-		uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_AR_PRM_IID, ++st->gprToken,
+		uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
 		                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
 		if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
 		st->prmClkHeld = false;

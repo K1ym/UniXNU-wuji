@@ -36,6 +36,7 @@ extern "C" void wuji_usb_cdc_schedule_probe(void);
 extern "C" void wuji_usb_xdci_schedule_probe(void);
 extern "C" void wuji_gpu_boot_autostart(void);
 extern "C" void wuji_cpufreq_schedule_start(void);
+extern "C" void wuji_cpufreq_wake_now(void);
 extern "C" void wuji_backlight_schedule_start(void);
 extern "C" void wuji_battery_schedule_start(void);
 extern "C" void adreno830_dcvs_vsync(void);
@@ -519,6 +520,7 @@ wuji_display_set_screen_off(bool off)
 	} else {
 		__atomic_fetch_add(&gDispPwrOns, 1U, __ATOMIC_RELAXED);
 		__atomic_and_fetch(&pagani_screen_state, ~1U, __ATOMIC_RELEASE);
+		wuji_cpufreq_wake_now();
 	}
 }
 

@@ -49,6 +49,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
 int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
+bool wuji_wifi_pcie_link_live(uint16_t *lnksta_out, uint8_t *ltssm_out);
 extern kmod_info_t g_kernel_kmod_info;
 void wuji_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_wuji_wifi_net.cpp");
 }
@@ -85,6 +86,7 @@ struct Stage2State {
 	bool     busMasterOn;
 	bool     diagLog;
 	bool     stormLogged;
+	bool     linkLost;
 
 	int      lastErr;
 	char     stageStr[24];
@@ -915,6 +917,20 @@ void stage2Worker(void *, wait_result_t) {
 		}
 	}
 
+	/* Verify PCIe0 link is still live in L0 before touching EP CFG0 / BAR0 */
+	{
+		uint16_t lnksta = 0U;
+		uint8_t  ltssm  = 0U;
+		if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
+			gS2.linkLost = true;
+			wuji_wifi_stage2_logf(3, "[wuji-wifi] PCIe0 link lost (ltssm=0x%02x lnk=0x%04x)",
+			                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+			setStage("s2-link-lost", -ENODEV);
+			__atomic_store_n(&gS2.stopReq, true, __ATOMIC_RELEASE);
+			goto exit_worker;
+		}
+	}
+
 	/* Enable RP + EP Bus Master ONLY after SMMU, Normal-NC DMA arena, and iMSI are ready */
 	setStage("s2-bm", -23);
 	if (gS2.handoff.enable_bus_master) {
@@ -958,12 +974,29 @@ void stage2Worker(void *, wait_result_t) {
 	{
 		uint64_t sliceStart      = nowNs();
 		uint64_t nextLogMs       = nowMs() + 15000ULL;
+		uint64_t nextLinkChkMs   = nowMs() + 2000ULL;
 		uint32_t lastLoggedStage = nw_wifi_stats.stage;
 		uint32_t lastLoggedMsi   = 0U;
 		uint32_t lastLoggedScans = 0U;
 		uint32_t lastLoggedBss   = 0U;
 
 		while (!__atomic_load_n(&gS2.stopReq, __ATOMIC_ACQUIRE)) {
+			uint64_t loopMs = nowMs();
+			if (loopMs >= nextLinkChkMs) {
+				nextLinkChkMs = loopMs + 2000ULL;
+				uint16_t lnksta = 0U;
+				uint8_t  ltssm  = 0U;
+				if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
+					if (!gS2.linkLost) {
+						gS2.linkLost = true;
+						wuji_wifi_stage2_logf(3, "[wuji-wifi] PCIe0 link lost (ltssm=0x%02x lnk=0x%04x)",
+						                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+					}
+					setStage("s2-link-lost", -ENODEV);
+					__atomic_store_n(&gS2.stopReq, true, __ATOMIC_RELEASE);
+					break;
+				}
+			}
 			pPoll();
 			int busy = nw_wifi_step();
 
@@ -1048,8 +1081,20 @@ void stage2Worker(void *, wait_result_t) {
 		wuji_wifi_net_stop();
 		gS2.netStarted = false;
 	}
-	nw_wifi_stop();
-	setStage("stopped", 0);
+	if (!gS2.linkLost) {
+		uint16_t lnksta = 0U;
+		uint8_t  ltssm  = 0U;
+		if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
+			gS2.linkLost = true;
+			wuji_wifi_stage2_logf(3, "[wuji-wifi] PCIe0 link lost (ltssm=0x%02x lnk=0x%04x)",
+			                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+			setStage("s2-link-lost", -ENODEV);
+		}
+	}
+	if (!gS2.linkLost) {
+		nw_wifi_stop();
+		setStage("stopped", 0);
+	}
 
 exit_worker:
 	unregisterControlSocket();
@@ -1107,6 +1152,7 @@ int wuji_wifi_stage2_start(unsigned mode, const struct wuji_wifi_pcie_handoff *h
 	gS2.handoff         = *handoff;
 	gS2.diagLog         = logWifi != 0U;
 	gS2.stormLogged     = false;
+	gS2.linkLost        = false;
 	gS2.initialScanSent = false;
 	gS2.scanCompletions = 0U;
 	wuji_wifi_scan_ring_reset(&gS2.scanRing);
@@ -1148,6 +1194,13 @@ void wuji_wifi_stage2_stop(const char *reason) {
 }
 
 int wuji_wifi_stage2_scan(void) {
+	uint16_t lnksta = 0U;
+	uint8_t  ltssm  = 0U;
+	if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
+		wuji_wifi_stage2_logf(3, "[wuji-wifi] scan blocked: PCIe0 link down (ltssm=0x%02x lnk=0x%04x)",
+		                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+		return -ENODEV;
+	}
 	if (!__atomic_load_n(&gS2.running, __ATOMIC_ACQUIRE)) {
 		return -ENODEV;
 	}

@@ -498,10 +498,11 @@ test_sensors_smmu(void)
 	m.regs[WUJI_SMMU_GR0_S2CR(16) >> 2] = 76U;
 	m.regs[WUJI_SMMU_GR0_SMR(17) >> 2]  = (1U << 31) | 0x0800U;
 	m.regs[WUJI_SMMU_GR0_S2CR(17) >> 2] = 78U;
-	/* Active SCTLR on CB0, CB78, CBAR on CB76 */
+	/* Active SCTLR on CB0, CB78, CBAR on CB76; stale non-zero CBAR on UNUSED CB77 must NOT block allocation! */
 	m.regs[((64U + 0U) * 4096U) >> 2]  = 1U;
 	m.regs[((64U + 78U) * 4096U) >> 2] = 1U;
 	m.regs[(4096U + WUJI_SMMU_GR1_CBAR(76)) >> 2] = 0x10000U;
+	m.regs[(4096U + WUJI_SMMU_GR1_CBAR(77)) >> 2] = 0x10000U;
 
 	struct wuji_sns_smmu_io io = { &m, msmmu_rd, msmmu_wr, NULL };
 	struct wuji_sns_smmu_plan plan;
@@ -523,6 +524,9 @@ test_sensors_smmu(void)
 	assert((l3[511] & 0x0000FFFFFFFFF000ULL) == 0x901FF000ULL);
 
 	assert(wuji_sns_smmu_commit(&io, &plan, 0x88000000ULL) == WUJI_SNS_SMMU_OK);
+	assert(m.regs[(plan.gr1_off + WUJI_SMMU_GR1_CBAR(plan.cb)) >> 2] ==
+	       ((1U << 16) | (0xFU << 12) | (3U << 8) | ((plan.cb + 1U) & 0xFFU)));
+	assert(m.regs[(plan.cb_off + WUJI_SMMU_CB_TCR2) >> 2] == ((2U << 0) | (7U << 15)));
 	assert(m.tlbiasid_writes == 1U && m.tlbsync_writes == 1U);
 	assert(m.tlbiall_writes == 0U); /* STRICT SM8850 QSMMU-v500 INVARIANT! */
 	assert(m.s2cr_before_smr_ok == 4U);

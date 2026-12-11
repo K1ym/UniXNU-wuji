@@ -417,31 +417,42 @@ rscSendPolledTcs1(AdspRuntime *rt, const uint32_t *addrs, const uint32_t *vals, 
 	int rc = 0;
 	if (!idle) {
 		rc = -EBUSY;
+		wr32(rt->rscW, tcsOff + 0x00U, (rd32(rt->rscW, tcsOff + 0x00U) & ~tcsBit) | (oldIrqEn & tcsBit));
 	} else {
 		for (unsigned i = 0U; i < nw; ++i) {
 			wr32(rt->rscW, tcsOff + writes[i].offset, writes[i].value);
 		}
 		bool done = false;
-		IODelay(10);
+		/* Poll TCS controller idle (status & 1) AND every enabled command's CMD_STATUS
+		 * (issued | completed = 0x00010100, matching Sm8750Rpmh.c). Never poll masked
+		 * RSC_DRV_IRQ_STATUS which stays 0 while TCS 1 IRQ is masked in RSC_DRV_IRQ_ENABLE! */
 		for (unsigned i = 0U; i < 10000U; ++i) {
-			if ((rd32(rt->rscW, tcsOff + rt->rscLayout.irq_status) & tcsBit) &&
-			    (rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U)) {
+			IODelay(5);
+			bool ok = (rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U) == 1U;
+			for (unsigned c = 0U; ok && c < count; ++c) {
+				const uint32_t v = rd32(rt->rscW,
+				                        tcsBase + rt->rscLayout.cmd_msgid + 12U + c * rt->rscLayout.cmd_stride);
+				ok = (v != 0xFFFFFFFFU) && ((v & 0x00010100U) == 0x00010100U);
+			}
+			if (ok) {
 				done = true;
 				break;
 			}
-			IODelay(5);
 		}
-		QcomRpmhWrite fin[8];
-		const unsigned nf = qcom_rpmh_finish(&rt->rscLayout, WUJI_RSC_ADSP_TCS, fin, 8U);
-		for (unsigned i = 0U; i < nf; ++i) {
-			wr32(rt->rscW, tcsOff + fin[i].offset, fin[i].value);
+		if (done) {
+			/* Clean up TCS 1 ONLY on verified completion so an active timed-out TCS is never clobbered. */
+			wr32(rt->rscW, tcsBase + rt->rscLayout.control, 1U << 16); /* ACTIVE_MODE */
+			wr32(rt->rscW, tcsBase + rt->rscLayout.control, 0U);
+			wr32(rt->rscW, tcsBase + rt->rscLayout.cmd_enable, 0U);
+			wr32(rt->rscW, tcsBase + rt->rscLayout.wait_for_cmpl, 0U);
+			wr32(rt->rscW, tcsOff + rt->rscLayout.irq_clear, tcsBit);
+			wr32(rt->rscW, tcsOff + 0x00U, (rd32(rt->rscW, tcsOff + 0x00U) & ~tcsBit) | (oldIrqEn & tcsBit));
+		} else {
+			/* Keep timed-out TCS triggered with its IRQ masked (matches Sm8750Rpmh.c). */
+			rc = -ETIMEDOUT;
 		}
-		/* Leave WAIT_FOR_CMPL=0 so Sm8750Rpmh (GPU) sees TCS 1 as completely idle */
-		wr32(rt->rscW, tcsBase + rt->rscLayout.wait_for_cmpl, 0U);
-		if (!done) rc = -ETIMEDOUT;
 	}
 
-	wr32(rt->rscW, tcsOff + 0x00U, (rd32(rt->rscW, tcsOff + 0x00U) & ~tcsBit) | (oldIrqEn & tcsBit));
 	releaseSharedLock(&sm8750_rpmh_drv2_owner);
 	return rc;
 }

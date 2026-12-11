@@ -183,6 +183,10 @@ int      gRxLastError = 0;
 uint32_t gRxNoBuffer = 0U;
 uint32_t gTxFrames = 0U;
 uint32_t gTxRefused = 0U;
+uint32_t gScanReqs = 0U;
+uint32_t gScanDones = 0U;
+uint32_t gScanStaleDrops = 0U;
+uint32_t gBpfInTaps = 0U;
 wuji_wifi_pkt_stats gPktsIn{};
 wuji_wifi_pkt_stats gPktsOut{};
 uint32_t gLoggedMask[8];
@@ -323,6 +327,7 @@ void visibleStatus(nw_wifi_status &st) {
 /* ---- Station Callbacks From Ath12kWifi Worker ---- */
 
 void onScanDone() {
+	__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
 	__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
 	gScanCursor = 0U;
 	postEvent(kEvScanDone, nullptr, 0U);
@@ -577,6 +582,7 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 	noteMbuf(m, length, false);
 	/* Tap BPF with full Ethernet header intact (configd DHCP client + ARP monitor read /dev/bpf0). */
 	bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0U);
+	__atomic_fetch_add(&gBpfInTaps, 1U, __ATOMIC_RELAXED);
 	/* XNU dlil_input / ether_demux expect pkt_hdr -> 14-byte Ethernet header and m_data -> payload. */
 	mbuf_pkthdr_setheader(m, mbuf_data(m));
 	mbuf_adj(m, 14);
@@ -797,6 +803,7 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		}
 		case kScanReq:
 		case kScanReqMultiple: {
+			__atomic_fetch_add(&gScanReqs, 1U, __ATOMIC_RELAXED);
 			if (!gPower) return ENETDOWN;
 			if (gLinkSuppressed) {
 				nw_wifi_status cur{};
@@ -1047,14 +1054,19 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 	case kScanResult: {
 		nw_bss_info b{};
 		int count = nw_wifi_bss_count();
-		do {
+		for (;;) {
 			if (gScanCursor >= static_cast<uint32_t>(count) ||
 			    nw_wifi_bss_get(static_cast<int>(gScanCursor), &b) != 0) {
 				gScanCursor = 0U;
 				return EIO;
 			}
 			gScanCursor++;
-		} while (b.age_ms > WUJI_WIFI_HELD_STALE_MS);
+			if (b.age_ms > WUJI_WIFI_HELD_STALE_MS) {
+				__atomic_fetch_add(&gScanStaleDrops, 1U, __ATOMIC_RELAXED);
+				continue;
+			}
+			break;
+		}
 		fillScanResult(out.res, b, rq.req_len);
 		return copyOut(rq, &out.res, sizeof(out.res));
 	}
@@ -1697,7 +1709,7 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 		}
 	}
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u)\r\n"
+	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u st=%u bpf=%u\r\n"
 	    "  rx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u] tx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u]\r\n",
 	    gStarted ? 1 : 0, st.state, ipStr, st.signal_dbm, st.freq_mhz,
 	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
@@ -1705,6 +1717,10 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 	    __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gTxRefused, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanReqs, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanDones, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanStaleDrops, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBpfInTaps, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPktsIn.arp, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPktsIn.dhcp, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPktsIn.eapol, __ATOMIC_RELAXED),

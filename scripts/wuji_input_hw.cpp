@@ -31,6 +31,8 @@ extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t repo
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
 extern "C" volatile uint32_t pagani_screen_state;
+extern "C" bool wuji_dpu_vsync_irq_active(void);
+extern "C" void wuji_cpufreq_kick_touch(void);
 extern "C" void wuji_hid_get_edge_stats(uint32_t *calls, uint32_t *marked);
 extern "C" uint32_t wuji_hid_get_last_edge_px(void);
 extern "C" void wuji_hid_get_edge_install(uint32_t *outcome, uint32_t *copied, uint32_t *bad_slot);
@@ -1079,11 +1081,13 @@ sample_raw_buttons(void)
 }
 
 
-/* --- r62: Low-overhead 120 Hz hardware TE re-locker & phase delay calculator --- */
+/* --- r62/fix22: Low-overhead 120 Hz hardware TE re-locker & phase delay calculator --- */
 static void
 wuji_te_relock_cb(thread_call_param_t, thread_call_param_t)
 {
-	if (gIn.tlmm && __atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE) != 0ULL) {
+	bool screen_off = ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+	bool skip_spin  = screen_off || wuji_dpu_vsync_irq_active();
+	if (!skip_spin && gIn.tlmm && __atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE) != 0ULL) {
 		uint64_t t0 = mach_absolute_time(), l_ns = 0;
 		bool prev = tlmm_get_in(kGpioPanelTe);
 		while (l_ns < 10000000ULL) {
@@ -1100,7 +1104,8 @@ wuji_te_relock_cb(thread_call_param_t, thread_call_param_t)
 	}
 	if (gIn.teRelockCall) {
 		uint64_t dl = 0;
-		clock_interval_to_deadline(500U, NSEC_PER_MSEC, &dl);
+		uint32_t next_ms = skip_spin ? 1000U : 500U;
+		clock_interval_to_deadline(next_ms, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gIn.teRelockCall, dl);
 	}
 }
@@ -1214,44 +1219,69 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	}
 
 	bool screen_off = ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
-	if (screen_off) {
-		gIn.activeTailUntilNs = 0ULL;
-	}
-	bool irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
-	bool irq_falling = (irq_low && !gIn.prevIrqLow);
-	if (irq_falling) {
-		__atomic_fetch_add(&gIn.irqEdgeCount, 1U, __ATOMIC_RELAXED);
-	}
-	gIn.prevIrqLow = irq_low;
 	gIn.pollTicks++;
 
-	/* fix21: Synchronize DMA reads to GPIO 158 falling edges and use a ~30 us 16-byte header probe
-	 * on held-low / fallback polls so we capture every 8.33 ms (120 Hz) frame with zero wasted 1.1 ms
-	 * empty DMA bursts and zero premature 8.0 ms collisions! */
+	/* fix21/fix22: While screen_off is true, skip Goodix SPI DMA polling completely (leave GT9976N
+	 * untouched so wake is instant, cleanly lift any active contact once, and poll physical buttons
+	 * only at 20 Hz / 50 ms). While screen is ON, synchronize DMA reads to GPIO 158 falling edges
+	 * and use a ~30 us 16-byte header probe on held-low / fallback polls. */
 	bool fast_bus = (gIn.busMode == kBusGeniDma || gIn.busMode == kBusGeniFifo);
-	bool active_tail = (!screen_off && poll_now_ns < gIn.activeTailUntilNs);
+	bool irq_low = false;
 	bool poll_now = false;
 	bool probe_hdr_first = false;
-	if (fast_bus) {
-		uint64_t since_valid_ns = (gIn.lastValidFrameNs != 0ULL && poll_now_ns >= gIn.lastValidFrameNs)
-		    ? (poll_now_ns - gIn.lastValidFrameNs) : 100000000ULL;
+	if (screen_off) {
+		gIn.activeTailUntilNs = 0ULL;
+		gIn.prevIrqLow = false;
+		if (gIn.hadTouch && hid) {
+			struct wuji_touch_frame empty_frame;
+			memset(&empty_frame, 0, sizeof(empty_frame));
+			uint16_t st = (uint16_t)((poll_now_ns / 100000ULL) & 0xFFFFU);
+			if (gIn.hasScanTime && st == gIn.scanTime) {
+				st = (uint16_t)(st + 1U);
+			}
+			gIn.scanTime = st;
+			gIn.hasScanTime = true;
+			gIn.lastHidSendNs = poll_now_ns;
+			uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
+			wuji_hid_encode_touch_report_ex(&empty_frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
+			(void)wuji_hid_input_send_touch(hid, rpt);
+			__atomic_fetch_add(&gIn.tchFrames, 1U, __ATOMIC_RELAXED);
+			__atomic_store_n(&gIn.tchActive, 0U, __ATOMIC_RELAXED);
+			gIn.lastSentFrame = empty_frame;
+			gIn.prevSlotMask = 0U;
+			gIn.hadTouch = false;
+			gIn.prevTouchCnt = 0U;
+			gIn.homeSwipeArmed = false;
+		}
+	} else {
+		irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
+		bool irq_falling = (irq_low && !gIn.prevIrqLow);
 		if (irq_falling) {
-			gIn.irqHighStreak = 0U;
-			poll_now = true;
-		} else if (irq_low && since_valid_ns >= 7000000ULL) {
-			gIn.irqHighStreak = 0U;
-			poll_now = true;
-			probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
-		} else {
-			uint64_t fb_ns = screen_off ? 48000000ULL : ((gIn.hadTouch || active_tail) ? 8000000ULL : 16000000ULL);
-			if (since_valid_ns >= fb_ns) {
+			__atomic_fetch_add(&gIn.irqEdgeCount, 1U, __ATOMIC_RELAXED);
+		}
+		gIn.prevIrqLow = irq_low;
+		bool active_tail = (poll_now_ns < gIn.activeTailUntilNs);
+		if (fast_bus) {
+			uint64_t since_valid_ns = (gIn.lastValidFrameNs != 0ULL && poll_now_ns >= gIn.lastValidFrameNs)
+			    ? (poll_now_ns - gIn.lastValidFrameNs) : 100000000ULL;
+			if (irq_falling) {
+				gIn.irqHighStreak = 0U;
+				poll_now = true;
+			} else if (irq_low && since_valid_ns >= 7000000ULL) {
 				gIn.irqHighStreak = 0U;
 				poll_now = true;
 				probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
+			} else {
+				uint64_t fb_ns = (gIn.hadTouch || active_tail) ? 8000000ULL : 16000000ULL;
+				if (since_valid_ns >= fb_ns) {
+					gIn.irqHighStreak = 0U;
+					poll_now = true;
+					probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
+				}
 			}
+		} else {
+			poll_now = irq_low || gIn.hadTouch || ((gIn.pollTicks & 1U) == 0U);
 		}
-	} else {
-		poll_now = irq_low || gIn.hadTouch || ((gIn.pollTicks & 1U) == 0U);
 	}
 
 	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && poll_now) {
@@ -1406,7 +1436,10 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
 					(void)wuji_hid_input_send_touch(hid, rpt);
 					if (frame.count > 0U) {
-						__atomic_fetch_add(&pagani_input_touch_events, 1U, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&pagani_input_touch_events, 1U, __ATOMIC_RELEASE);
+						if (!gIn.hadTouch) {
+							wuji_cpufreq_kick_touch();
+						}
 					}
 					/* r60: Bottom Home-Bar swipe-up recognizer:
 					 * - Quick swipe up from bottom edge (y>=2420, dy>=150) -> 1x Menu(0x40) (Home / Unlock)
@@ -1472,7 +1505,8 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		bool keep_fast = (!screen_off && (gIn.hadTouch || poll_now_ns < gIn.activeTailUntilNs ||
 		                  (gIn.thpMode && !gIn.thp.base_ready)));
 		if (screen_off) {
-			clock_interval_to_deadline(16U, NSEC_PER_MSEC, &dl);
+			/* fix22: Screen-OFF standby — no SPI DMA, physical button polling only at 20 Hz (50 ms). */
+			clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
 			thread_call_enter_delayed(gIn.pollCall, dl);
 		} else if (fast_bus && keep_fast) {
 			/* fix20/fix21: 1 ms zero-leeway SYS_CRITICAL cadence during active touch AND 2.5 s
@@ -2011,9 +2045,9 @@ wuji_input_probe(void)
 							mmio_wr32(gIn.se19, 0x278U /* SE_SPI_PRE_POST_CMD_DLY */, 0U);
 							gIn.s5bRc = 3U; /* link_fail unless one speed passes */
 							struct wuji_spi_clk_cand cands[WUJI_SPI_CAND_MAX];
-							/* Verified from TB324ZC dtbo_35_wuji.dts: spi-max-frequency = <0x1c9c380> (30 MHz).
-							 * On se=100M selects 100M/4 = 25 MHz (50% duty cycle, ~1.14 ms/frame), falling back cleanly to 20 MHz. */
-							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 30000000U, cands, WUJI_SPI_CAND_MAX);
+							/* fix22: Cap Goodix GT9976N SPI at 20 MHz (sel=5 se=100M div=5 = 20 MHz): proven fix20
+							 * stability (torn=0, fail=0, idle_maxd=12, ~1.43 ms/frame) without 25/30 MHz torn frames. */
+							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 20000000U, cands, WUJI_SPI_CAND_MAX);
 							if (ncands == 0U) {
 								cands[0].clk_sel = 0U; cands[0].div = 1U;
 								cands[0].se_hz = gIn.seClkHz ? gIn.seClkHz : 19200000U;

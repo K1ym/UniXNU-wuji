@@ -200,7 +200,7 @@ static const struct wuji_rcg2_row kWujiQup3Se5Ftbl[] = {
 	{  115200U,   7372800U, 6U, 1U, 384U, 15625U }, /* 300M * 384 / 15625 = 7.3728 MHz (div=4) */
 	{ 2000000U,  32000000U, 6U, 1U,   8U,    75U }, /* 300M * 8 / 75 = 32 MHz (div=1) */
 	{ 3000000U,  96000000U, 6U, 1U,   8U,    25U }, /* 300M * 8 / 25 = 96 MHz (div=2) */
-	{ 3200000U,  51200000U, 6U, 1U,  64U,   375U }, /* 300M * 64 / 375 = 51.2 MHz (div=1) */
+	{ 3200000U, 102400000U, 6U, 1U, 128U,   375U }, /* 300M * 128 / 375 = 102.4 MHz (div=2) */
 	{ 4000000U,  64000000U, 6U, 1U,  16U,    75U }, /* 300M * 16 / 75 = 64 MHz (div=1) */
 };
 
@@ -261,11 +261,11 @@ wuji_bt_plan_direct_rcg2(uint32_t baud,
 uint32_t
 wuji_bt_tlmm_uart_cfg(uint32_t pin, uint32_t old_cfg, bool active)
 {
-	uint32_t pull = 0U; /* CTS (24) & RX (27): no pull */
-	if (pin == WUJI_BT_GPIO_RTS) {
-		pull = 1U;      /* RTS (25): pull-down */
-	} else if (pin == WUJI_BT_GPIO_TX) {
-		pull = 3U;      /* TX (26): pull-up */
+	uint32_t pull = 0U;
+	if (pin == WUJI_BT_GPIO_CTS || pin == WUJI_BT_GPIO_RTS) {
+		pull = 1U;      /* CTS (24) & RTS (25): pull-down (matches Sheng BluetoothProbe) */
+	} else if (pin == WUJI_BT_GPIO_TX || pin == WUJI_BT_GPIO_RX) {
+		pull = 3U;      /* TX (26) & RX (27): pull-up (matches Sheng BluetoothProbe) */
 	}
 	uint32_t func = active ? 1U : 0U; /* func 1 = qup3_se5_l0..l3 */
 	return wuji_tlmm_build_func_cfg(old_cfg, func, pull, 0U /* 2 mA */);
@@ -738,4 +738,29 @@ wuji_bt_wifi_status_is_terminal(const char *status_line)
 		p++;
 	}
 	return false;
+}
+
+bool
+wuji_bt_auto_retry_plan(uint32_t consec_fails,
+                        uint32_t *baud_out,
+                        uint32_t *backoff_ms_out)
+{
+	static const uint32_t kBauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
+		WUJI_BT_OPER_BAUD, /* 3200000 */
+		3000000U,
+		WUJI_BT_BOOT_BAUD, /* 115200 */
+	};
+	static const uint32_t kBackoffMs[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
+		0U,
+		2000U,
+		5000U,
+	};
+	if (consec_fails >= WUJI_BT_AUTO_MAX_ATTEMPTS) {
+		if (baud_out) *baud_out = 0U;
+		if (backoff_ms_out) *backoff_ms_out = 0U;
+		return false;
+	}
+	if (baud_out) *baud_out = kBauds[consec_fails];
+	if (backoff_ms_out) *backoff_ms_out = kBackoffMs[consec_fails];
+	return true;
 }

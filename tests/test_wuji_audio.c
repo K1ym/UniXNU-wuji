@@ -830,14 +830,16 @@ test_gpr_and_audioreach(void)
 	CHECK(n == 24U + 4U + 16U && rd_le32(buf + 24U) == 0x42U);
 	n = wuji_ar_write(buf, sizeof(buf), WUJI_GPR_CLIENT_PORT, 9U, dsp_pa + 1920U, 0x42U, 1920U);
 	CHECK(n == 24U + 44U && rd_le32(buf + 24U) == 0xD0000780U && rd_le32(buf + 28U) == 1U && rd_le32(buf + 36U) == 1920U);
-	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_AR_PRM_IID, 10U,
+	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_GPR_CLIENT_PORT, 10U,
 	                      WUJI_AR_CLK_ID_PRI_MI2S_IBIT, WUJI_AR_PRI_MI2S_IBIT_HZ, 1U /* COUPLE_NO */);
 	CHECK(n > 0U && wuji_gpr_decode(buf, n, &d) == WUJI_GPR_OK);
-	CHECK(d.src_port == WUJI_AR_PRM_IID && d.dst_port == WUJI_AR_PRM_IID && d.opcode == WUJI_AR_OP_PRM_REQUEST);
+	CHECK(d.src_port == WUJI_GPR_CLIENT_PORT && d.dst_port == WUJI_AR_PRM_IID && d.opcode == WUJI_AR_OP_PRM_REQUEST);
 	CHECK(rd_le32(buf + 60U) == 0x1000U && rd_le32(buf + 64U) == 3072000U && rd_le32(buf + 68U) == 1U);
-	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_AR_PRM_IID, 11U,
+	n = wuji_ar_prm_clock(buf, sizeof(buf), WUJI_GPR_CLIENT_PORT, 11U,
 	                      WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
-	CHECK(n > 0U && wuji_gpr_decode(buf, n, &d) == WUJI_GPR_OK && d.opcode == WUJI_AR_OP_PRM_RELEASE);
+	CHECK(n > 0U && wuji_gpr_decode(buf, n, &d) == WUJI_GPR_OK &&
+	      d.src_port == WUJI_GPR_CLIENT_PORT && d.dst_port == WUJI_AR_PRM_IID &&
+	      d.opcode == WUJI_AR_OP_PRM_RELEASE);
 
 	/* Answer parsing */
 	struct wuji_ar_answer a;

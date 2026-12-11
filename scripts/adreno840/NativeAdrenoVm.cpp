@@ -560,6 +560,11 @@ bool NativeAdrenoVm::completed(uint64_t fence) const
 }
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
+    return unmap(handle,nullptr);
+}
+IOReturn NativeAdrenoVm::unmap(uint64_t handle,bool *needs_retire)
+{
+    if(needs_retire)*needs_retire=false;
     native_adreno_trace_stage=10;
     result_={};
     if(!attached_)return kIOReturnNotReady;
@@ -567,7 +572,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
     /* Only this buffer's own last use decides (ARCHITECTURE 4.6.4): the GPU is never idled globally for an unmap. */
-    if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
+    if(record->jobs || !completed(record->last_use)) {
+        if(needs_retire && record->jobs && completed(record->last_use))*needs_retire=true;
+        return kIOReturnBusy;
+    }
     PhaseClock clock;
     native_adreno_trace_stage=11;
     clock.lap(1,1);
@@ -703,6 +711,21 @@ IOReturn NativeAdrenoVm::noteUse(uint64_t handle,uint64_t fence)
     Mapping *record=find(handle);if(!record || !fence)return kIOReturnBadArgument;
     if(!record->last_use || int32_t(uint32_t(fence)-uint32_t(record->last_use))>0)record->last_use=fence;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::noteUseBatch(const uint64_t *handles,size_t count,uint64_t fence)
+{
+    if(!count)return kIOReturnSuccess;
+    if(!handles || !fence)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    IOReturn status=kIOReturnSuccess;
+    for(size_t i=0;i<count;++i) {
+        Mapping *record=find(handles[i]);
+        if(!record) {status=kIOReturnBadArgument;continue;}
+        if(!record->last_use || int32_t(uint32_t(fence)-uint32_t(record->last_use))>0)record->last_use=fence;
+    }
+    return status;
 }
 uint64_t NativeAdrenoVm::lastUse(uint64_t handle) const
 {
@@ -852,6 +875,50 @@ IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
     for(unsigned i=0;i<4;++i)if(io_.read32(io_.cookie,(size_t)context_offset_+regs[i],&out[i]))return kIOReturnIOError;
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoVm::prepareSubmit(const NativeAdrenoVmSubmitCheck *checks,size_t check_count,
+    const uint64_t *unique_handles,size_t unique_count)
+{
+    if(!checks || !check_count || !unique_handles || !unique_count)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    /* 1. Validate every IB range against its live readable mapping. */
+    for(size_t i=0;i<check_count;++i) {
+        const NativeAdrenoVmSubmitCheck &c=checks[i];
+        const Mapping *mapping=find(c.handle);
+        if(!mapping)return kIOReturnBadArgument;
+        if(mapping->mapped_spans!=mapping->spans)return kIOReturnNotReady;
+        const uint64_t iova=mapping->iova;
+        const size_t bytes=mapping->memory->bytes();
+        if(!(mapping->permissions&ArmSmmu4KRead) || c.iova<iova || c.iova-iova>bytes || c.bytes>bytes-(c.iova-iova))
+            return kIOReturnBadArgument;
+    }
+    /* 2. Clean maintained GPU-read-only imports (empty from coherence level 1). */
+    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
+        const Mapping &m=mappings_[slot];
+        if(m.memory->publishForDevice(0,m.memory->bytes(),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
+    }
+    native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(maintained_count_?0:1);
+    /* 3. Hold one job reference per distinct handle, rolling back cleanly on any failure. */
+    for(size_t i=0;i<unique_count;++i) {
+        Mapping *record=find(unique_handles[i]);
+        IOReturn status=kIOReturnSuccess;
+        if(!record)status=kIOReturnBadArgument;
+        else if(record->jobs==UINT32_MAX)status=kIOReturnNoResources;
+        else status=record->memory->holdForDevice();
+        if(status) {
+            while(i) {
+                if(Mapping *prev=find(unique_handles[--i])) {
+                    (void)prev->memory->retireAfterQuiescence();
+                    if(prev->jobs)--prev->jobs;
+                }
+            }
+            return status;
+        }
+        ++record->jobs;
+    }
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
 {
     if(!attached_)return kIOReturnNotReady;
@@ -870,4 +937,25 @@ IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle)
     Mapping *record=find(handle);if(!record || !record->jobs)return kIOReturnBadArgument;
     IOReturn status=record->memory->retireAfterQuiescence();if(status)return status;
     --record->jobs;return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::retireJobsAfterCompletion(const uint64_t *handles,size_t count,size_t *retired_count)
+{
+    if(retired_count)*retired_count=0;
+    if(!count)return kIOReturnSuccess;
+    if(!handles)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    IOReturn status=kIOReturnSuccess;
+    size_t retired=0;
+    for(size_t i=0;i<count;++i) {
+        Mapping *record=find(handles[i]);
+        if(!record || !record->jobs) {status=kIOReturnBadArgument;continue;}
+        const IOReturn r=record->memory->retireAfterQuiescence();
+        if(r) {status=r;continue;}
+        --record->jobs;
+        ++retired;
+    }
+    if(retired_count)*retired_count=retired;
+    return status;
 }

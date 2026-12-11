@@ -7,15 +7,17 @@ for Lenovo Legion Y700 Wuji (TB324ZC / SM8850 qcom,canoe, iPadOS 27.0.1 24A446):
        - 0xA1380000..0xA5A00000: q6_adsp_dtb (512 KiB @ 0xA1380000) + adspslpi (70 MiB @ 0xA1400000)
        - 0xB0000000..0xB8000000: WCN7860 Wi-Fi DMA arena (from 0016)
        - 0xD0000000..0xD0100000: AudioReach GPR DMA ring (64 KiB @ 0xD0000000)
-  2. bsd/kern/kern_exec.c: when boot-arg wuji-audio >= 2, mount /private/var/ngpu/audio
-     onto /System/Library/Audio/Plug-Ins/HAL so coreaudiod/audiomxd loads ShengAudio.driver
-     alongside preserved system plugins (BTAudioHALPlugin.driver).
+  2. bsd/kern/kern_exec.c: when boot-arg wuji-audio >= 2, move any persistent stale
+     /private/var/ngpu/audio/BTAudioHALPlugin.driver aside before mounting
+     /private/var/ngpu/audio onto /System/Library/Audio/Plug-Ins/HAL so
+     coreaudiod/audiomxd loads ShengAudio.driver alongside stock system plugins
+     (BuiltinAudioPlugin.driver + single BTAudioHALPlugin.driver, zero xpc_error=37).
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index dbbced6..c43acf9 100644
+index dbbced6..a146d70 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8744,6 +8744,20 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8744,6 +8744,38 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  		printf("[wuji-wifi] xpc=%d/%d bin=%d/%d\n",
  		    wifi_cache_stage, wifi_cache_status, wifi_bin_stage, wifi_bin_status);
  	}
@@ -23,15 +25,33 @@ index dbbced6..c43acf9 100644
 +	uint32_t wuji_audio_mode = 0;
 +	PE_parse_boot_argn("wuji-audio", &wuji_audio_mode, sizeof(wuji_audio_mode));
 +	if (wuji_audio_mode >= 2) {
++		static const char stale_bta[] = "/private/var/ngpu/audio/BTAudioHALPlugin.driver";
++		static const char stale_dst1[] = "/private/var/ngpu/.stale-BTAudioHALPlugin.driver";
++		static const char stale_dst2[] = "/private/var/ngpu/.stale-BTAudioHALPlugin.driver.2";
 +		static const char audio_source[] = "/private/var/ngpu/audio";
 +		static const char audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
 +		static volatile int wuji_audio_hal_stage, wuji_audio_hal_status;
++		struct rename_args rargs = { .from = scratch + 0xc00, .to = scratch + 0xd00 };
++		int32_t rval = 0;
++		int bta_clean = copyout(stale_bta, rargs.from, sizeof(stale_bta));
++		if (!bta_clean) {
++			bta_clean = copyout(stale_dst1, rargs.to, sizeof(stale_dst1));
++		}
++		if (!bta_clean) {
++			bta_clean = rename(p, &rargs, &rval);
++			if (bta_clean == ENOTEMPTY || bta_clean == EEXIST) {
++				bta_clean = copyout(stale_dst2, rargs.to, sizeof(stale_dst2));
++				if (!bta_clean) {
++					bta_clean = rename(p, &rargs, &rval);
++				}
++			}
++		}
 +		native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source),
 +		    audio_point, sizeof(audio_point),
 +		    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver",
 +		    "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
 +		    &wuji_audio_hal_stage, &wuji_audio_hal_status);
-+		printf("[wuji-audio] hal=%d/%d\n", wuji_audio_hal_stage, wuji_audio_hal_status);
++		printf("[wuji-audio] bta_clean=%d hal=%d/%d\n", bta_clean, wuji_audio_hal_stage, wuji_audio_hal_status);
 +	}
  	/* AppSync uses owner-signed copies at the original service paths. Mount
  	 * the adapter first so a missing library cannot hide a system executable. */

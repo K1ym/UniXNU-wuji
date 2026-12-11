@@ -51,10 +51,10 @@ extern "C" {
 
 /* TLMM Tile Base (0x0F100000; NEVER 0x0F000000!) & QUP3 SE5 GPIOs */
 #define WUJI_BT_TLMM_PA               0x0F100000ULL
-#define WUJI_BT_GPIO_CTS              24U /* func 1 = qup3_se5_l0, pull none */
+#define WUJI_BT_GPIO_CTS              24U /* func 1 = qup3_se5_l0, pull down */
 #define WUJI_BT_GPIO_RTS              25U /* func 1 = qup3_se5_l1, pull down */
 #define WUJI_BT_GPIO_TX               26U /* func 1 = qup3_se5_l2, pull up */
-#define WUJI_BT_GPIO_RX               27U /* func 1 = qup3_se5_l3, pull none / IBS wake */
+#define WUJI_BT_GPIO_RX               27U /* func 1 = qup3_se5_l3, pull up / IBS wake */
 #define WUJI_BT_GPIO_SW_CTRL          18U /* func 1 = wcn_sw_ctrl (shared with Wi-Fi) */
 
 /* TLMM per-pin register offsets (at TLMM_PA + pin * 0x1000) */
@@ -221,6 +221,20 @@ enum wuji_bt_coex_action wuji_bt_wifi_coex_step(unsigned wifi_mode,
 
 /* Inspect wuji_wifi_stage2_format_status() text (`st=<stage>`) for terminal readiness or error. */
 bool wuji_bt_wifi_status_is_terminal(const char *status_line);
+
+/* ---- Bounded Automatic Bring-Up Retry & Baud Fallback Schedule ---- */
+
+#define WUJI_BT_AUTO_MAX_ATTEMPTS     3U
+#define WUJI_BT_FAULT_LATCH_SEC       120U
+
+/* Plan next automatic bring-up attempt for `consec_fails` prior failures:
+ *   0 -> 3200000 baud, 0 ms backoff
+ *   1 -> 3000000 baud, 2000 ms backoff
+ *   2 ->  115200 baud, 5000 ms backoff
+ *   >= 3 -> false (fault latch for 120 s) */
+bool wuji_bt_auto_retry_plan(uint32_t consec_fails,
+                             uint32_t *baud_out,
+                             uint32_t *backoff_ms_out);
 
 #ifdef __cplusplus
 }

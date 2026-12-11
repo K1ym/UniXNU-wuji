@@ -1802,12 +1802,12 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
 struct WujiDispFenceWatch {
     void (*cb)(void *);
     void *ctx;
-    volatile uint32_t lock;
     volatile uint32_t armed;
     volatile uint32_t target;
 };
 static WujiDispFenceWatch gDispFenceWatch = {};
 
+/* 100% ISR-safe and lock-free: atomic loads + IOInterruptEventSource::interruptOccurred() only. */
 static inline void checkDispFenceWatch(void)
 {
     if (!__atomic_load_n(&gDispFenceWatch.armed, __ATOMIC_ACQUIRE)) return;
@@ -1815,20 +1815,18 @@ static inline void checkDispFenceWatch(void)
     const uint32_t done = g830.fence.completed();
     if (int32_t(done - tgt) >= 0) {
         if (__atomic_exchange_n(&gDispFenceWatch.armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            while (__atomic_exchange_n(&gDispFenceWatch.lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
-            void (*fn)(void *) = gDispFenceWatch.cb;
-            void *ctx = gDispFenceWatch.ctx;
-            __atomic_store_n(&gDispFenceWatch.lock, 0u, __ATOMIC_RELEASE);
+            void (*fn)(void *) = __atomic_load_n(&gDispFenceWatch.cb, __ATOMIC_ACQUIRE);
+            void *ctx = __atomic_load_n(&gDispFenceWatch.ctx, __ATOMIC_ACQUIRE);
             if (fn) fn(ctx);
         }
     }
 }
 
 void irqRetire(void *,uint32_t) {
+    checkDispFenceWatch();
 #ifdef WUJI_ENABLE_S9_METAL
     native_adreno_retire_completed();
 #endif
-    checkDispFenceWatch();
 }
 void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
 {
@@ -2529,36 +2527,56 @@ struct WujiSurfaceFenceInfoOut {
     uint32_t flags;
 };
 
+extern "C" void adreno830_check_disp_fence_watch(void)
+{
+    checkDispFenceWatch();
+}
+
 extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *outInfo)
 {
     if (!outInfo) return false;
     auto *info = static_cast<WujiSurfaceFenceInfoOut *>(outInfo);
+    /* Read last RenderServer fence before lastSubmitted() so any RS fence observed is <= s. */
+    const uint32_t rs = g830.submit.lastRsFence();
     uint32_t s = 0u, r = 0u;
     (void)native_adreno_fences(&s, &r);
     info->global_submitted = s;
     info->global_retired   = r;
     info->ring_done[0]     = r;
     info->ring_done[1]     = 0u;
-    info->surf_target[0]   = 0u;
-    info->surf_target[1]   = 0u;
-    info->recovery_epoch   = 0u;
+    if (rs != 0u && int32_t(s - rs) >= 0) {
+        info->surf_target[0] = rs;
+        info->surf_target[1] = 0u;
+        info->flags          = 0u;
+    } else {
+        info->surf_target[0] = 0u;
+        info->surf_target[1] = 0u;
+        info->flags          = 1u;
+    }
+    info->recovery_epoch   = __atomic_load_n(&adreno830_status.recoveries, __ATOMIC_ACQUIRE);
     info->detail_state     = __atomic_load_n(&g830.running, __ATOMIC_ACQUIRE) ? 0u : 4u;
-    info->flags            = 1u;
     return true;
 }
 
 extern "C" void native_adreno_register_display_wake(void (*cb)(void *), void *ctx)
 {
-    while (__atomic_exchange_n(&gDispFenceWatch.lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
-    gDispFenceWatch.ctx = ctx;
-    gDispFenceWatch.cb  = cb;
-    __atomic_store_n(&gDispFenceWatch.lock, 0u, __ATOMIC_RELEASE);
+    if (cb) {
+        __atomic_store_n(&gDispFenceWatch.ctx, ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDispFenceWatch.cb, cb, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gDispFenceWatch.armed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDispFenceWatch.cb, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDispFenceWatch.ctx, nullptr, __ATOMIC_RELEASE);
+    }
 }
 
-extern "C" void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t globalTarget, bool)
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t, uint32_t globalTarget, bool useSurface)
 {
-    __atomic_store_n(&gDispFenceWatch.target, globalTarget, __ATOMIC_RELAXED);
+    const uint32_t target = (useSurface && r0Target != 0u) ? r0Target : globalTarget;
+    __atomic_store_n(&gDispFenceWatch.armed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDispFenceWatch.target, target, __ATOMIC_RELEASE);
     __atomic_store_n(&gDispFenceWatch.armed, 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     checkDispFenceWatch();
 }
 

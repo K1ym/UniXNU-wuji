@@ -20,8 +20,12 @@
 #include "wuji_wcn_power.h"
 
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+/* Shared Apps RSC DRV2 lock owned jointly with adreno840 (Sm8750Rpmh.c) & ADSP (wuji_adsp_pas.cpp). */
+extern "C" volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
 
 namespace {
+
+constexpr uint32_t kWcnDrv2LockOwner = 0x57434E30U; /* 'WCN0' */
 
 constexpr uint64_t kCmdDbBase       = 0x81C60000ULL;
 constexpr uint64_t kCmdDbSize       = 0x00020000ULL;
@@ -156,48 +160,118 @@ uint32_t cmdDbFind(volatile uint8_t *db, const char *name) {
 	return 0U;
 }
 
+bool acquireDrv2Lock(volatile uint32_t *word, uint32_t max_ms) {
+	if (!word) return true;
+	for (uint32_t n = 0U; n < 100U; ++n) {
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(word, &expected, kWcnDrv2LockOwner, false,
+		                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return true;
+		}
+		IODelay(10);
+	}
+	for (uint32_t waited = 0U; waited < max_ms; ++waited) {
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(word, &expected, kWcnDrv2LockOwner, false,
+		                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return true;
+		}
+		IOSleep(1);
+	}
+	return false;
+}
+
+void releaseDrv2Lock(volatile uint32_t *word) {
+	if (!word) return;
+	uint32_t expected = kWcnDrv2LockOwner;
+	(void)__atomic_compare_exchange_n(word, &expected, 0U, false,
+	                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas, uint32_t count) {
 	if (!rsc || count == 0U || count > 4U) return false;
+	volatile uint32_t *const lockWord = &sm8750_rpmh_drv2_owner;
+	if (!acquireDrv2Lock(lockWord, 2000U)) {
+		uint32_t curOwner = lockWord ? __atomic_load_n(lockWord, __ATOMIC_RELAXED) : 0U;
+		wlog("wuji: wcn-pwr: DRV2 lock timeout (owner=0x%08x)\r\n", curOwner);
+		return false;
+	}
+
 	uint32_t rscVer = rd32(rsc, 0x00U);
 	uint32_t maj = (rscVer >> 16) & 0xFFU;
 	bool isV3 = (maj == 0U || maj >= 3U);
 
-	const uint32_t tcs       = kAppsRscTcsOff;
-	const uint32_t offIrqClr = 0x08U;
-	const uint32_t offCtrl   = isV3 ? 0x24U : 0x14U;
-	const uint32_t offStat   = isV3 ? 0x28U : 0x18U;
-	const uint32_t offEnable = isV3 ? 0x2CU : 0x1CU;
-	const uint32_t offMsgId  = isV3 ? 0x34U : 0x30U;
-	const uint32_t offAddr   = isV3 ? 0x38U : 0x34U;
-	const uint32_t offData   = isV3 ? 0x3CU : 0x38U;
-	const uint32_t cmdStride = isV3 ? 0x18U : 0x14U;
+	const uint32_t tcs        = kAppsRscTcsOff;
+	const uint32_t offIrqEn   = 0x00U;
+	const uint32_t offIrqClr  = 0x08U;
+	const uint32_t offWait    = isV3 ? 0x20U : 0x10U;
+	const uint32_t offCtrl    = isV3 ? 0x24U : 0x14U;
+	const uint32_t offStat    = isV3 ? 0x28U : 0x18U;
+	const uint32_t offEnable  = isV3 ? 0x2CU : 0x1CU;
+	const uint32_t offMsgId   = isV3 ? 0x34U : 0x30U;
+	const uint32_t offAddr    = isV3 ? 0x38U : 0x34U;
+	const uint32_t offData    = isV3 ? 0x3CU : 0x38U;
+	const uint32_t offCmdStat = isV3 ? 0x40U : 0x3CU;
+	const uint32_t cmdStride  = isV3 ? 0x18U : 0x14U;
+	const uint32_t cmdMask    = (1U << count) - 1U;
 
 	bool idle = false;
 	for (unsigned i = 0; i < 4000U; ++i) {
-		if (rd32(rsc, tcs + offStat) & 1U) { idle = true; break; }
+		if (rd32(rsc, tcs + offStat) == 1U) { idle = true; break; }
 		IODelay(2);
 	}
-	if (!idle) return false;
+	if (!idle) {
+		releaseDrv2Lock(lockWord);
+		return false;
+	}
 
+	const uint32_t oldIrqEn = rd32(rsc, tcs + offIrqEn);
+	wr32(rsc, tcs + offIrqEn, oldIrqEn & ~1U);
 	wr32(rsc, tcs + offIrqClr, 1U);
+
+	uint32_t ctrl = rd32(rsc, tcs + offCtrl);
+	if (ctrl != 0U) {
+		wr32(rsc, tcs + offCtrl, ctrl & ~0x01000000U);
+		wr32(rsc, tcs + offCtrl, 0U);
+	}
 	for (uint32_t i = 0; i < count; ++i) {
 		wr32(rsc, tcs + offMsgId + i * cmdStride, 0x00010108U);
 		wr32(rsc, tcs + offAddr  + i * cmdStride, addrs[i]);
 		wr32(rsc, tcs + offData  + i * cmdStride, datas[i]);
 	}
-	wr32(rsc, tcs + offEnable, (1U << count) - 1U);
-
-	uint32_t ctrl = rd32(rsc, tcs + offCtrl);
-	wr32(rsc, tcs + offCtrl, ctrl & ~0x01000000U);
-	wr32(rsc, tcs + offCtrl, ctrl & ~0x01010000U);
+	wr32(rsc, tcs + offWait, cmdMask);
+	wr32(rsc, tcs + offEnable, cmdMask);
 	wr32(rsc, tcs + offCtrl, 0x00010000U);
 	wr32(rsc, tcs + offCtrl, 0x01010000U);
 
-	for (unsigned i = 0; i < 8000U; ++i) {
-		if (rd32(rsc, tcs + offStat) & 1U) return true;
-		IODelay(2);
+	bool done = false;
+	for (unsigned i = 0; i < 10000U; ++i) {
+		IODelay(5);
+		bool ok = (rd32(rsc, tcs + offStat) == 1U);
+		for (uint32_t c = 0; ok && c < count; ++c) {
+			uint32_t v = rd32(rsc, tcs + offCmdStat + c * cmdStride);
+			if (v == 0xFFFFFFFFU || (v & 0x00010100U) != 0x00010100U) {
+				ok = false;
+			}
+		}
+		if (ok) {
+			done = true;
+			break;
+		}
 	}
-	return false;
+
+	if (done) {
+		wr32(rsc, tcs + offCtrl, 0x00010000U);
+		wr32(rsc, tcs + offCtrl, 0U);
+		wr32(rsc, tcs + offEnable, 0U);
+		wr32(rsc, tcs + offWait, 0U);
+		wr32(rsc, tcs + offIrqClr, 1U);
+		uint32_t curIrq = rd32(rsc, tcs + offIrqEn);
+		wr32(rsc, tcs + offIrqEn, (curIrq & ~1U) | (oldIrqEn & 1U));
+	}
+
+	releaseDrv2Lock(lockWord);
+	return done;
 }
 
 bool rscVoteVrmEnable(volatile uint8_t *rsc, uint32_t addr, uint32_t mv, uint32_t mode) {
@@ -407,11 +481,21 @@ int executeOpsLocked(const struct wuji_wcn_pwr_ops &ops) {
 	}
 
 	if (ops.disable_bt_ant) {
-		(void)voteOneRail(dbW.va, rscW.va, kBtAntRail, false);
-		gRailMask &= ~(1U << 7);
+		if ((gPwr.owners & WUJI_WCN_OWNER_WLAN) != 0U) {
+			wlog("wuji: wcn-pwr: retaining BT L6K_E1 for WLAN coex (owners=0x%x)\r\n",
+			     gPwr.owners);
+		} else {
+			(void)voteOneRail(dbW.va, rscW.va, kBtAntRail, false);
+			gRailMask &= ~(1U << 7);
+		}
 	}
 
 	if (ops.disable_shared) {
+		if ((gRailMask & (1U << 7)) != 0U) {
+			(void)voteOneRail(dbW.va, rscW.va, kBtAntRail, false);
+			gRailMask &= ~(1U << 7);
+			wlog("wuji: wcn-pwr: deferred BT L6K_E1 OFF (owners=0)\r\n");
+		}
 		static const char *const kRfClks[] = { "C1A_E0", "rfclka1", "rfclkd1", "rfclk1" };
 		for (size_t i = 0; i < sizeof(kRfClks) / sizeof(kRfClks[0]); ++i) {
 			uint32_t rfAddr = cmdDbFind(dbW.va, kRfClks[i]);

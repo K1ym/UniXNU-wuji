@@ -212,64 +212,61 @@ loadSscPackFromVfs(SnsRuntime *rt)
 		"/private/var/ngpu/sensors/pack.bin",
 	};
 	vfs_context_t vctx = vfs_context_kernel();
-	vnode_t vp = NULLVP;
-	size_t fileSize = 0U;
 
-	/* Retry up to 20 s while /private/var & ngpu addon finish unpacking */
-	for (unsigned attempt = 0U; attempt < 20U && vp == NULLVP; ++attempt) {
+	/* Retry up to 45 s (90 x 500 ms) while /private/var & ngpu addon finish unpacking.
+	 * Keep full file read + SSCPACK1 validation inside the retry loop so a non-atomic
+	 * mid-write pack.bin is freed and retried cleanly until complete. */
+	for (unsigned attempt = 0U; attempt < 90U; ++attempt) {
 		for (unsigned p = 0U; p < 2U; ++p) {
-			vnode_t cand = NULLVP;
-			if (vnode_open(kPaths[p], FREAD, 0, 0, &cand, vctx) == 0) {
-				struct vnode_attr va;
-				VATTR_INIT(&va);
-				VATTR_WANTED(&va, va_data_size);
-				if (vnode_getattr(cand, &va, vctx) == 0 &&
-				    VATTR_IS_SUPPORTED(&va, va_data_size) &&
-				    va.va_data_size >= WUJI_SSCPACK_HEADER_BYTES &&
-				    va.va_data_size <= kMaxPackBytes) {
-					vp = cand;
-					fileSize = (size_t)va.va_data_size;
+			vnode_t vp = NULLVP;
+			if (vnode_open(kPaths[p], FREAD, 0, 0, &vp, vctx) != 0) {
+				continue;
+			}
+			struct vnode_attr va;
+			VATTR_INIT(&va);
+			VATTR_WANTED(&va, va_data_size);
+			size_t fileSize = 0U;
+			bool sizeOk = (vnode_getattr(vp, &va, vctx) == 0 &&
+			               VATTR_IS_SUPPORTED(&va, va_data_size) &&
+			               va.va_data_size >= WUJI_SSCPACK_HEADER_BYTES &&
+			               va.va_data_size <= kMaxPackBytes);
+			if (sizeOk) {
+				fileSize = (size_t)va.va_data_size;
+			}
+			uint8_t *buf = sizeOk ? static_cast<uint8_t *>(IOMallocData(fileSize)) : nullptr;
+			if (!buf) {
+				vnode_close(vp, FREAD, vctx);
+				continue;
+			}
+
+			size_t done = 0U;
+			bool ok = true;
+			while (done < fileSize) {
+				const int want = (fileSize - done > (1U << 20)) ? (1 << 20) : (int)(fileSize - done);
+				int resid = want;
+				int err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf + done), want, (off_t)done,
+				                  UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+				if (err != 0 || resid == want) {
+					ok = false;
 					break;
 				}
-				vnode_close(cand, FREAD, vctx);
+				done += (size_t)(want - resid);
 			}
-		}
-		if (vp == NULLVP) {
-			IOSleep(1000);
-		}
-	}
-	if (vp == NULLVP) {
-		return false;
-	}
+			vnode_close(vp, FREAD, vctx);
 
-	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(fileSize));
-	if (!buf) {
-		vnode_close(vp, FREAD, vctx);
-		return false;
-	}
-
-	size_t done = 0U;
-	bool ok = true;
-	while (done < fileSize) {
-		const int want = (fileSize - done > (1U << 20)) ? (1 << 20) : (int)(fileSize - done);
-		int resid = want;
-		int err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf + done), want, (off_t)done,
-		                  UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
-		if (err != 0 || resid == want) {
-			ok = false;
-			break;
+			if (ok && done == fileSize &&
+			    wuji_sscfs_init(&rt->sscfs, buf, fileSize, rt->overlayPool, WUJI_SSCPACK_OVERLAY_POOL_SZ) == 0) {
+				rt->packBuf  = buf;
+				rt->packSize = fileSize;
+				return true;
+			}
+			IOFreeData(buf, fileSize);
 		}
-		done += (size_t)(want - resid);
+		if (attempt + 1U < 90U) {
+			IOSleep(500);
+		}
 	}
-	vnode_close(vp, FREAD, vctx);
-
-	if (!ok || wuji_sscfs_init(&rt->sscfs, buf, fileSize, rt->overlayPool, WUJI_SSCPACK_OVERLAY_POOL_SZ) != 0) {
-		IOFreeData(buf, fileSize);
-		return false;
-	}
-	rt->packBuf  = buf;
-	rt->packSize = fileSize;
-	return true;
+	return false;
 }
 
 /* --- APPS SMMU 0x15000000 Setup for compute-cb@4 SIDs {0x1006, 0x1046, 0x1066, 0x1086} --- */

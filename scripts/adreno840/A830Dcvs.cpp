@@ -15,6 +15,7 @@ volatile uint32_t pagani_screen_state = 0;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
+bool gScreenDark=false;
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
 /* 19.2 MHz XO ticks to ns: 1e9 / 19.2e6 = 625 / 12. */
@@ -64,7 +65,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     filtered16_=trendRef16_=0;filterValid_=emergency_=false;trend_=0;trendAt_=coolSince_=recoverAt_=0;
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
-    haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
+    haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;gScreenDark=false;
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=lateMaxUs_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
@@ -239,12 +240,14 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         knobCeiling_=1;floor_=1;
         updateWakeTargets();
     }
-    /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
+    /* 2. The display's power: always track pagani_screen_state bit 0 so screen-OFF drops GPU to Level 1 via normal HFI
+     * perfVote even when screenSlumber == Off (zero GMU/RSCC sleep risk), and arm touch boost immediately on wake. */
+    const bool dark=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
+    if(!dark && gScreenDark)touchUntil_=now+ms(config_.touchHoldMs);
+    gScreenDark=dark;
     if(power_->config().screenSlumber!=A830SlumberOff) {
-        const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
-        /* The display back: its first frames get the touch boost (a GPU woken for them starts at that level and keeps it). */
-        if(!off && power_->screenOff())touchUntil_=now+ms(config_.touchHoldMs);
-        power_->setScreenOff(off,now);
+        if(!dark && power_->screenOff())touchUntil_=now+ms(config_.touchHoldMs);
+        power_->setScreenOff(dark,now);
     }
     sampleTouch(now);
     /* 3. Slumber, pre-wake, IFPC switch. */
@@ -312,8 +315,9 @@ void A830Dcvs::sampleTouch(uint64_t now)
     if(!touchPrimed_) {touchSeen_=touches;touchPrimed_=true;return;}
     if(touches==touchSeen_)return;
     touchSeen_=touches;
-    /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
-    if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    /* Touches on a dark display neither boost nor pre-wake. */
+    if((__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0 ||
+       (power_->config().screenSlumber!=A830SlumberOff && power_->screenOff()))return;
     ++stats_.touches;
     if(now>=touchUntil_)++stats_.touchBoosts;
     touchUntil_=now+ms(config_.touchHoldMs);   /* held until 300 ms after the last touch */
@@ -444,11 +448,12 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
 
 void A830Dcvs::steer(uint64_t now)
 {
-    /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
+    const bool dark=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
+    /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms (ignored while screen is dark). */
     const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
     if(submits!=seenSubmits_) {
         seenSubmits_=submits;
-        if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+        if(!dark && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
             wakeUntil_=now+ms(config_.wakeBoostMs);
             ++stats_.wakeBoosts;
@@ -458,7 +463,12 @@ void A830Dcvs::steer(uint64_t now)
      * without waiting up to 8-16 ms for the next window() boundary. Mild late signals
      * (< 5.5 ms) remain queued for window() where GPU busy is measured. */
     const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
-    if(late!=seenLate_ && __atomic_load_n(&lateMaxUs_,__ATOMIC_ACQUIRE)>=5500u) {
+    if(dark) {
+        if(late!=seenLate_) {
+            (void)__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
+            seenLate_=late;
+        }
+    } else if(late!=seenLate_ && __atomic_load_n(&lateMaxUs_,__ATOMIC_ACQUIRE)>=5500u) {
         (void)__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
@@ -475,6 +485,8 @@ void A830Dcvs::steer(uint64_t now)
 uint8_t A830Dcvs::wanted(uint64_t now) const
 {
     if(!config_.governor)return fixedLevel();
+    /* Screen OFF: drop to Level 1 (160 MHz / vlvl=0x32 / bus=1) via normal HFI perfVote and ignore boosts. */
+    if((__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0)return 1;
     uint8_t level=policy_;
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));

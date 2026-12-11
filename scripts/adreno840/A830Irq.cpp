@@ -9,6 +9,11 @@
 /* armcpu_spi_attach / armcpu_spi_count are strongly defined by ArmCpu.cpp (declared in A830Irq.h). */
 extern "C" IOReturn armcpu_spi_disable(uint32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn armcpu_spi_enable(uint32_t) {return kIOReturnUnsupported;}
+#ifdef ADRENO830_HOST_TEST
+extern "C" __attribute__((weak)) void adreno830_check_disp_fence_watch(void) {}
+#else
+extern "C" void adreno830_check_disp_fence_watch(void);
+#endif
 
 extern "C" A830FaultReport a830_fault_last;
 A830FaultReport a830_fault_last;
@@ -299,6 +304,8 @@ void A830Irq::primary()
         adreno830_status_add64(&adreno830_status.fence_irqs,1);
         if(A830Fence *fence=config_.fence) {
             fence->signal();
+            /* Wake display scanout watch directly from fence IRQ top-half (lock-free atomic + interruptOccurred). */
+            adreno830_check_disp_fence_watch();
             if(fence->retirePending()) {bump(stats_.retire_calls);a830CallEnter(retire_call_);}
         }
     }

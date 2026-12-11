@@ -72,7 +72,10 @@ class NativeAdrenoSubmit final {
     NativeAdrenoSubmitLocks locks_{};
     NativeAdrenoSubmitStats stats_{};
     bool attached_=false,poisoned_=false,halted_=false;
-    /* submit()'s distinct buffers and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
+    /* Latest emitted fence seqno from RenderServer (NativeAdrenoRingSourceRender), read lock-free by display scanout. */
+    uint32_t last_rs_fence_=0;
+    /* submit()'s distinct buffers, VM checks and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
+    NativeAdrenoVmSubmitCheck scratch_checks_[NativeAdrenoSubmitMaxBuffers]{};
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     /* The client range of the latest NativeAdrenoSubmitHistory fences this object issued, at fence % NativeAdrenoSubmitHistory:
@@ -139,6 +142,7 @@ public:
     /* Whether the CP has passed the fence (false for a fence never issued). */
     bool completed(uint32_t fence) const;
     uint32_t lastSubmitted() const;
+    uint32_t lastRsFence() const {return __atomic_load_n(&last_rs_fence_,__ATOMIC_ACQUIRE);}
     /* The jobs in flight when a GPU page fault's top half read the completed fence and the last one issued (M14 P0, ARCHITECTURE
      * 4.12.3): *ranges gets bit r for the client range of every fence in (completed, issued] (0 when the interval is empty: nothing
      * was in flight). kIOReturnUnsupported when the interval is longer than NativeAdrenoSubmitHistory or holds a fence this object

@@ -376,7 +376,8 @@ disp_patches = [
         'extern "C" void wuji_dpu_vsync_irq_set_sleep(bool sleeping);\n'
         'extern "C" bool wuji_dpu_vsync_irq_active(void);\n'
         'extern "C" bool wuji_dpu_vsync_irq_snapshot(struct wuji_dpu_vsync_snap *out);\n'
-        'extern "C" volatile uint32_t wuji_display_hw_vsync_diag[4];'
+        'extern "C" volatile uint32_t wuji_display_hw_vsync_diag[4];\n'
+        'extern "C" volatile uint32_t pagani_screen_state;'
     ),
     (
         '    IOMemoryMap *mdpMap=nullptr;\n    volatile uint32_t *mdp=nullptr;\n',
@@ -468,7 +469,19 @@ disp_patches = [
         '        if(state==0)wuji_dpu_vsync_irq_set_sleep(true);\n'
         '        IOReturn st=IOMobileFramebufferLegacy::requestPowerChange(state,arg);\n'
         '        wuji_display_power_changed(state,st);\n'
-        '        if(state!=0)wuji_dpu_vsync_irq_set_sleep(false);\n'
+        '        if(state==0) {\n'
+        '            if(IOWorkLoop *loop=getWorkLoop()) {\n'
+        '                loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {\n'
+        '                    auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '                    if(d->vsyncTimer){d->vsyncTimer->cancelTimeout();d->vsyncArmed=false;}\n'
+        '                    return kIOReturnSuccess;\n'
+        '                },this);\n'
+        '            } else if(vsyncTimer) {\n'
+        '                vsyncTimer->cancelTimeout();vsyncArmed=false;\n'
+        '            }\n'
+        '        } else {\n'
+        '            wuji_dpu_vsync_irq_set_sleep(false);\n'
+        '        }\n'
         '        return st;\n'
         '    }'
     ),
@@ -579,6 +592,7 @@ disp_patches = [
         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;',
         '    void armVsync() {\n'
         '        sampleNotifyQueues();\n'
+        '        if((__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0u)return;\n'
         '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active())return;\n'
         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;'
     ),
@@ -587,6 +601,7 @@ disp_patches = [
         '        vsyncArmed=false;',
         '    void vsyncTick() {\n'
         '        vsyncArmed=false;\n'
+        '        if((__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0u)return;\n'
         '        if(__atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) && wuji_dpu_vsync_irq_active())return;'
     ),
     (

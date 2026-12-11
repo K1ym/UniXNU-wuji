@@ -13,6 +13,11 @@ struct NativeAdrenoVmResult {
     size_t completed_spans;
     bool complete;
 };
+struct NativeAdrenoVmSubmitCheck {
+    uint64_t handle;
+    uint64_t iova;
+    size_t bytes;
+};
 /* Kernel-owned BO mapping transactions of one context bank, not a userspace ABI or GPU scheduler.
  * Attach under the actual bank/ASID/streams of a programmed, routed context (NativeAdrenoSmmuContext::binding) with empty
  * native4K arenas. Attach proves the whole of both regions once (the kit's table audit) and the routes and context through the
@@ -153,15 +158,25 @@ public:
     static unsigned coherence();
     /* Refused (kIOReturnBusy) while a job holds the mapping or the fence of its last use has not completed. */
     IOReturn unmap(uint64_t handle);
+    /* Same as unmap(handle), setting *needs_retire when kIOReturnBusy is caused solely by an unretired job whose fence completed. */
+    IOReturn unmap(uint64_t handle,bool *needs_retire);
+    /* Batched submit preparation under one VM lock: validates every IB range, cleans maintained imports, and holds one job
+     * reference per distinct handle (rolling back all holds on any error). */
+    IOReturn prepareSubmit(const NativeAdrenoVmSubmitCheck *checks,size_t check_count,
+        const uint64_t *unique_handles,size_t unique_count);
     IOReturn holdJob(uint64_t handle);
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
     IOReturn retireJobAfterCompletion(uint64_t handle);
+    /* Batched release of job references under one VM lock. */
+    IOReturn retireJobsAfterCompletion(const uint64_t *handles,size_t count,size_t *retired_count=nullptr);
     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
      * a mapping that was ever used counts as busy. */
     void setFenceSource(const volatile uint32_t *completed);
     /* The submission with this fence reads or writes the mapping (Submit, per buffer, before it is queued). */
     IOReturn noteUse(uint64_t handle,uint64_t fence);
+    /* Batched noteUse under one VM lock. */
+    IOReturn noteUseBatch(const uint64_t *handles,size_t count,uint64_t fence);
     /* The fence of the last use (0: never used) and whether it completed. */
     uint64_t lastUse(uint64_t handle) const;
     bool idle(uint64_t handle) const;

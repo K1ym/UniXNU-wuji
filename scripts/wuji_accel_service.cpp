@@ -59,6 +59,7 @@ public:
 static_assert(sizeof(IOHIDEventService) == 0xC8, "24A446 IOHIDEventService instance size must be 0xc8");
 
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+extern "C" volatile uint32_t pagani_screen_state;
 
 class WujiAccelService;
 class WujiGyroService;
@@ -131,6 +132,14 @@ class WujiAccelService : public IOHIDEventService {
 		if (__atomic_load_n(&gStage, __ATOMIC_ACQUIRE) < 2) {
 			if (tickTimer) {
 				tickTimer->setTimeoutMS(100);
+			}
+			return;
+		}
+
+		/* Screen-OFF power saving: skip synthetic IOHIDEvent dispatch to backboardd */
+		if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+			if (tickTimer) {
+				tickTimer->setTimeoutMS(500);
 			}
 			return;
 		}
@@ -259,6 +268,7 @@ public:
 			if (ri) {
 				uint32_t clamped = wuji_accel_clamp_interval_us(ri->unsigned32BitValue());
 				__atomic_store_n(&gReportIntervalUs, clamped, __ATOMIC_RELEASE);
+				__atomic_thread_fence(__ATOMIC_SEQ_CST);
 				setProperty("ReportInterval", (unsigned long long)clamped, 32U);
 				if (tickTimer) {
 					if (clamped == 0U) tickTimer->setTimeoutMS(1000);
@@ -362,6 +372,7 @@ public:
 			if (ri) {
 				uint32_t clamped = wuji_accel_clamp_interval_us(ri->unsigned32BitValue());
 				__atomic_store_n(&gGyroIntervalUs, clamped, __ATOMIC_RELEASE);
+				__atomic_thread_fence(__ATOMIC_SEQ_CST);
 				setProperty("ReportInterval", (unsigned long long)clamped, 32U);
 				WujiSensorRateCb cb = __atomic_load_n(&gGyroRateCb, __ATOMIC_ACQUIRE);
 				if (cb) {
@@ -550,6 +561,13 @@ wuji_accel_set_rate_cb(WujiSensorRateCb cb, void *ctx)
 {
 	__atomic_store_n(&gAccelRateCtx, ctx, __ATOMIC_RELAXED);
 	__atomic_store_n(&gAccelRateCb, cb, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (cb != nullptr) {
+		const uint32_t curInterval = __atomic_load_n(&gReportIntervalUs, __ATOMIC_ACQUIRE);
+		if (curInterval > 0U) {
+			cb(ctx, curInterval);
+		}
+	}
 }
 
 extern "C" void
@@ -572,6 +590,13 @@ wuji_gyro_set_rate_cb(WujiSensorRateCb cb, void *ctx)
 {
 	__atomic_store_n(&gGyroRateCtx, ctx, __ATOMIC_RELAXED);
 	__atomic_store_n(&gGyroRateCb, cb, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (cb != nullptr) {
+		const uint32_t curInterval = __atomic_load_n(&gGyroIntervalUs, __ATOMIC_ACQUIRE);
+		if (curInterval > 0U) {
+			cb(ctx, curInterval);
+		}
+	}
 }
 
 extern "C" size_t

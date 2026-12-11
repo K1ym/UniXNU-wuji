@@ -470,10 +470,14 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(!entry)return kIOReturnBadArgument;
     if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     if(entry->mapped_state) {
-        /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides (one fence read; a
-         * poisoned execbuf refuses and the unmap below stays refused too). */
-        submit_->retireCompleted();
-        const IOReturn unmap=vm_->unmap(entry->mapped);   /* refused while a job holds it or its last use is not complete */
+        /* Fast-path unmap without taking Ring lock: non-IB BOs and already-retired IBs unmap directly.
+         * Only take Ring lock via retireCompleted() if unmap reports an unretired job whose fence already completed. */
+        bool needs_retire=false;
+        IOReturn unmap=vm_->unmap(entry->mapped,&needs_retire);
+        if(unmap==kIOReturnBusy && needs_retire) {
+            submit_->retireCompleted();
+            unmap=vm_->unmap(entry->mapped);
+        }
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }

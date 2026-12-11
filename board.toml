@@ -80,7 +80,7 @@ kernel_args = [
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3",
-  "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=422", "pagani-gpu-dcvs-max=1050", "ci-mps=0", "fb-gpu=1", "fb-bgra=1", "dpu-scanout=2", "dpu-vsync-irq=1", "wuji-te-phase-us=20000",
+  "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=222", "pagani-gpu-dcvs-max=1050", "pagani-gpu-ddr-floor=3", "ci-mps=0", "fb-gpu=1", "fb-bgra=1", "dpu-scanout=2", "dpu-vsync-irq=1",
   "backlight=1", "battery=1", "wuji-haptics=1", "wuji-rot=1",
   # fix12: patch 0015 writes launchd's disabled.plist from these (before fix12 nothing read disable-watchdogd).
   "disable-watchdogd=1", "lite=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1",

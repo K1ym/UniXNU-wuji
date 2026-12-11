@@ -44,6 +44,7 @@
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 extern "C" int wuji_wifi_stage1_probe(void);
 extern "C" int wuji_wifi_stage2_bringup(unsigned mode);
+extern "C" bool wuji_wifi_pcie_link_live(uint16_t *lnksta_out, uint8_t *ltssm_out);
 
 namespace {
 
@@ -189,6 +190,7 @@ struct WifiState {
 	uint32_t      smmuPages;
 	uint32_t      ufsCbOff;
 	uint32_t      done;
+	uint32_t      rpReady;
 	uint32_t      railMask;
 	uint32_t      phyRailMask;
 	uint32_t      lnkSta;
@@ -370,21 +372,29 @@ bool smmuProgramBypass() {
 int pcieEnableBusMaster(bool enable) {
 	if (!gWifi.dmCore.va || !gWifi.epCfg.va) return -ENODEV;
 	uint32_t rp = rd32(gWifi.dmCore.va, 0x0004U);
-	uint32_t ep = rd32(gWifi.epCfg.va,  0x0004U);
 	if (enable) {
+		if (!wuji_wifi_pcie_link_live(nullptr, nullptr)) return -ENODEV;
+		uint32_t ep = rd32(gWifi.epCfg.va, 0x0004U);
 		rp |= 0x0006U; /* MEM + Bus Master */
 		ep |= 0x0006U;
+		wr32(gWifi.dmCore.va, 0x0004U, rp);
+		wr32(gWifi.epCfg.va,  0x0004U, ep);
 	} else {
 		rp &= ~0x0004U;
-		ep &= ~0x0004U;
+		wr32(gWifi.dmCore.va, 0x0004U, rp);
+		if (wuji_wifi_pcie_link_live(nullptr, nullptr)) {
+			uint32_t ep = rd32(gWifi.epCfg.va, 0x0004U);
+			ep &= ~0x0004U;
+			wr32(gWifi.epCfg.va, 0x0004U, ep);
+		}
 	}
-	wr32(gWifi.dmCore.va, 0x0004U, rp);
-	wr32(gWifi.epCfg.va,  0x0004U, ep);
 	return 0;
 }
 
 void quiesceLocked(const char *reason) {
 	wuji_wifi_stage2_stop(reason);
+	bool epLive = wuji_wifi_pcie_link_live(nullptr, nullptr);
+	__atomic_store_n(&gWifi.rpReady, 0U, __ATOMIC_RELEASE);
 	uint32_t d = gWifi.done;
 	if (d == 0U) return;
 	wlog("wuji: wifi: quiesce(%s) done=0x%x\r\n", reason ? reason : "?", d);
@@ -398,12 +408,16 @@ void quiesceLocked(const char *reason) {
 		}
 	}
 	if ((d & kDoneBar0) && gWifi.epCfg.va && gWifi.dmCore.va && gWifi.iatu.va) {
-		wr32(gWifi.epCfg.va, 0x0004U, (rd32(gWifi.epCfg.va, 0x0004U) & 0xFFFF0000U) | gWifi.saved.epCmd);
+		if (epLive) {
+			wr32(gWifi.epCfg.va, 0x0004U, (rd32(gWifi.epCfg.va, 0x0004U) & 0xFFFF0000U) | gWifi.saved.epCmd);
+		}
 		wr32(gWifi.iatu.va, 0x0204U, 0U);
 		wr32(gWifi.dmCore.va, 0x0004U, gWifi.saved.rpCmd);
 		wr32(gWifi.dmCore.va, 0x0020U, gWifi.saved.rpWin);
-		wr32(gWifi.epCfg.va, 0x0010U, gWifi.saved.bar0);
-		if (gWifi.saved.bar64) wr32(gWifi.epCfg.va, 0x0014U, gWifi.saved.bar1);
+		if (epLive) {
+			wr32(gWifi.epCfg.va, 0x0010U, gWifi.saved.bar0);
+			if (gWifi.saved.bar64) wr32(gWifi.epCfg.va, 0x0014U, gWifi.saved.bar1);
+		}
 	}
 	if ((d & kDoneAtu0) && gWifi.iatu.va) wr32(gWifi.iatu.va, 0x0004U, 0U);
 	if ((d & kDoneSid) && gWifi.parf.va) {
@@ -653,6 +667,7 @@ int bringUpLocked() {
 		quiesceLocked("ltssm-timeout");
 		return -8;
 	}
+	__atomic_store_n(&gWifi.rpReady, 1U, __ATOMIC_RELEASE);
 
 	/* 6. PARF BDF->SID table + iATU CFG0 -> read EP ID 17cb:110e + BAR0 @ 0x40400000 */
 	setStage("enum", -9);
@@ -809,14 +824,37 @@ extern "C" void wuji_wifi_stage1_quiesce(const char *reason) {
 	IOLockUnlock(l);
 }
 
+extern "C" bool wuji_wifi_pcie_link_live(uint16_t *lnksta_out, uint8_t *ltssm_out) {
+	if (lnksta_out) *lnksta_out = 0U;
+	if (ltssm_out)  *ltssm_out  = 0U;
+	if (__atomic_load_n(&gWifi.rpReady, __ATOMIC_ACQUIRE) == 0U) {
+		return false;
+	}
+	volatile uint8_t *dm = __atomic_load_n(&gWifi.dmCore.va, __ATOMIC_ACQUIRE);
+	if (!dm) {
+		return false;
+	}
+	/* Read ONLY SoC-side PCIe0 Root Port DBI registers (never EP BAR0). */
+	uint32_t xcap   = gWifi.saved.rpXcap;
+	uint8_t  ltssm  = static_cast<uint8_t>(rd32(dm, kDbiDebug0) & 0x3FU);
+	uint16_t lnksta = xcap ? static_cast<uint16_t>(rd32(dm, xcap + 0x10U) >> 16) : 0U;
+	if (lnksta_out) *lnksta_out = lnksta;
+	if (ltssm_out)  *ltssm_out  = ltssm;
+	return (ltssm == 0x11U) && (lnksta != 0xFFFFU) && ((lnksta & 0x03F0U) != 0U);
+}
+
 extern "C" size_t wuji_wifi_format_status(char *buf, size_t len) {
 	if (!buf || len == 0U) return 0U;
 	const char *st = gWifi.lastStage[0] ? gWifi.lastStage : "idle";
+	uint16_t liveLnk = 0U;
+	uint8_t  liveLtssm = 0U;
+	(void)wuji_wifi_pcie_link_live(&liveLnk, &liveLtssm);
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi] stage=%s err=%d done=0x%x rails=0x%02x/0x%02x link=Gen%ux%u(%ums) ep=0x%08x bar0=0x%08x(0x%x,w0=0x%08x) smmu=%u/%u\r\n",
+	    "\r\n[wuji-wifi] stage=%s err=%d done=0x%x rails=0x%02x/0x%02x link=Gen%ux%u(%ums) ltssm=0x%02x lnk=0x%04x ep=0x%08x bar0=0x%08x(0x%x,w0=0x%08x) smmu=%u/%u\r\n",
 	    st, (int)gWifi.lastErr, gWifi.done,
 	    gWifi.railMask, gWifi.phyRailMask,
 	    gWifi.lnkSta & 0xFU, (gWifi.lnkSta >> 4) & 0x3FU, gWifi.linkMs,
+	    static_cast<unsigned>(liveLtssm), static_cast<unsigned>(liveLnk),
 	    gWifi.epId, gWifi.bar0Addr, gWifi.bar0Size, gWifi.bar0Word0,
 	    gWifi.smmuPlan.slot, gWifi.smmuPlan.bank);
 	size_t used = (r > 0) ? ((size_t)r < len ? (size_t)r : len - 1U) : 0U;

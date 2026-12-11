@@ -486,6 +486,11 @@ static void test_qup3_se5_clocks(void) {
 		uint32_t decoded = wuji_gcc_rcg2_dfs_calc_hz(p.cfg_rcgr, p.m_reg, p.n_reg);
 		assert(decoded == p.se_hz);
 		assert(p.se_hz / (p.geni_div * 16U) == kBauds[i]);
+		if (kBauds[i] == 3000000U) {
+			assert(p.se_hz == 96000000U && p.m_reg == 8U && p.geni_div == 2U);
+		} else if (kBauds[i] == 3200000U) {
+			assert(p.se_hz == 102400000U && p.m_reg == 128U && p.geni_div == 2U);
+		}
 	}
 	struct wuji_bt_clk_plan bad;
 	assert(!wuji_bt_plan_direct_rcg2(123456U, 16U, &bad));
@@ -515,15 +520,15 @@ static void test_qup3_se5_clocks(void) {
 /* ---- 5. TLMM, MAC, EDL & HCI Scan Ring Tests ---- */
 
 static void test_tlmm_mac_edl_and_scan(void) {
-	/* Verified TLMM active & idle configs */
-	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_CTS, 0U, true)  == 0x004U);
+	/* Verified TLMM active & idle configs (CTS/RTS pull-down=1, TX/RX pull-up=3) */
+	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_CTS, 0U, true)  == 0x005U);
 	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RTS, 0U, true)  == 0x005U);
 	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_TX,  0U, true)  == 0x007U);
-	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX,  0U, true)  == 0x004U);
-	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_CTS, 0U, false) == 0x000U);
+	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX,  0U, true)  == 0x007U);
+	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_CTS, 0U, false) == 0x001U);
 	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RTS, 0U, false) == 0x001U);
 	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_TX,  0U, false) == 0x003U);
-	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX,  0U, false) == 0x000U);
+	assert(wuji_bt_tlmm_uart_cfg(WUJI_BT_GPIO_RX,  0U, false) == 0x003U);
 	assert(WUJI_BT_TLMM_RX_WAKE_INTR_CFG == 0x79U);
 
 	/* MAC derivation */
@@ -688,6 +693,14 @@ static void test_wifi_coex_wait_fsm(void) {
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-fw-fail err=-5 nw_stage=0(err=0)\r\n"));
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-start-fail err=-5 nw_stage=0(err=0)\r\n"));
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-imsi-arm err=-5 nw_stage=0(err=0)\r\n"));
+
+	/* Bounded automatic retry & baud fallback schedule */
+	uint32_t rb = 0U, rbo = 999U;
+	assert(wuji_bt_auto_retry_plan(0U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, &rb, &rbo) && rb == 115200U  && rbo == 5000U);
+	assert(!wuji_bt_auto_retry_plan(3U, &rb, &rbo) && rb == 0U && rbo == 0U);
+	assert(!wuji_bt_auto_retry_plan(99U, NULL, NULL));
 
 	printf("[PASS] test_wifi_coex_wait_fsm\n");
 }

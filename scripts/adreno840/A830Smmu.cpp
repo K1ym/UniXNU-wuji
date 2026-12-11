@@ -4,6 +4,9 @@
 #include <string.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#ifndef ADRENO830_HOST_TEST
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+#endif
 
 /* ARCHITECTURE 4.5 (survey, take-over, LPAC, aperture, release), 4.6.4 (TLB maintenance budget), 4.12 (context-fault
  * interrupts, storm guard, polling), 4.17 (restore after a CX collapse). Every register access goes through io_; nothing here
@@ -91,9 +94,16 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
         banks_[i]=Bank{};banks_[i].owner=this;banks_[i].cb=uint8_t(i);banks_[i].intid=i<4?config.irq_cb[i]:0;
     }
     table_io_={this,io_.register_bytes,tableRead32,tableRead64,tableWrite32,tableWrite64,tableBarrier};
-    /* annibale: the VM also synchronizes the bank after each map (TLBIASID + TLBSYNC = 1 through table_io_, section 14 row 12). */
+    /* Default sync_after_map = false (invalid->valid PTE install needs no TLBIASID+TLBSYNC; unmap TLBI stays intact).
+     * Overridable via boot-arg pagani-smmu-sync-map=1 for safety/bisection. */
+    bool sync_after_map=false;
+#ifndef ADRENO830_HOST_TEST
+    uint32_t smmu_sync_map=0;
+    if(PE_parse_boot_argn("pagani-smmu-sync-map",&smmu_sync_map,sizeof(smmu_sync_map)))
+        sync_after_map=(smmu_sync_map!=0);
+#endif
     programmer_={this,&table_io_,0,0,0,programmerClaim,programmerProgram,programmerRoute,programmerVerify,programmerFault,
-                 programmerDisable,annibale_};
+                 programmerDisable,sync_after_map};
     initialized_=true;
     return kIOReturnSuccess;
 }

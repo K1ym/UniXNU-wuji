@@ -49,6 +49,9 @@ struct WujiCpuFreqState {
 
 	volatile uint32_t   started;
 	volatile uint32_t   ready;
+	volatile uint32_t   govRunning;
+	volatile uint32_t   govRerun;
+	uint64_t            lastTouchKickAbs;
 	int32_t             probeRc;
 	int32_t             lastScmiSt;
 	uint32_t            protoVer;
@@ -202,6 +205,11 @@ now_ms(void)
 static void
 wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 {
+	if (__atomic_exchange_n(&gCf.govRunning, 1U, __ATOMIC_ACQ_REL) != 0U) {
+		__atomic_store_n(&gCf.govRerun, 1U, __ATOMIC_SEQ_CST);
+		return;
+	}
+	__atomic_store_n(&gCf.govRerun, 0U, __ATOMIC_RELAXED);
 	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE)) {
 		/* One-time hardware probe + init */
 		uint32_t mode = 2U; /* default: automatic governor with touch-boost + GPU hint + thermal safety */
@@ -213,12 +221,14 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		    (IOPhysicalAddress)WUJI_PDP_SRAM_BASE, WUJI_PDP_SRAM_SIZE, kIODirectionInOut);
 		if (!gCf.txDesc || !gCf.shmDesc) {
 			gCf.probeRc = -100;
+			__atomic_store_n(&gCf.govRunning, 0U, __ATOMIC_RELEASE);
 			return;
 		}
 		gCf.txMap  = gCf.txDesc->map(kIOMapInhibitCache);
 		gCf.shmMap = gCf.shmDesc->map(kIOMapInhibitCache);
 		if (!gCf.txMap || !gCf.shmMap) {
 			gCf.probeRc = -101;
+			__atomic_store_n(&gCf.govRunning, 0U, __ATOMIC_RELEASE);
 			return;
 		}
 		gCf.txBase = reinterpret_cast<volatile uint32_t *>(gCf.txMap->getVirtualAddress());
@@ -234,6 +244,7 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 			              gCf.probeRc, gCf.lastScmiSt, gCf.initShmStat);
 			printf("wuji: cpufreq: SCMI probe failed rc=%d st=%d shm=0x%x\n",
 			       gCf.probeRc, gCf.lastScmiSt, gCf.initShmStat);
+			__atomic_store_n(&gCf.govRunning, 0U, __ATOMIC_RELEASE);
 			return;
 		}
 
@@ -367,7 +378,7 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 
 	/* Periodic 20 ms governor step */
 	struct wuji_scmi_transport tr = { &gCf, sm8850_pdp_scmi_xfer };
-	uint32_t touch_ev = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
+	uint32_t touch_ev = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_ACQUIRE);
 	uint32_t gpu_hint = adreno830_cpu_hint();
 	uint32_t tflags = 0U;
 	int32_t  gpu_temp_dc = adreno830_thermal_state(&tflags);
@@ -387,7 +398,8 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		gCf.cpuTempDc[td] = hottest;
 		if (hottest > max_temp_dc) max_temp_dc = hottest;
 	}
-	if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+	const bool screen_off = ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+	if (screen_off) {
 		tflags |= WUJI_THERM_SCREEN_OFF;
 	}
 
@@ -416,12 +428,23 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
-	/* Re-arm in 20 ms (mode 1: 1000 ms, mode 0: stop) */
+	/* Re-arm in 20 ms (mode 1: 1000 ms, screen-OFF at min OPP: 250 ms, mode 0: stop) */
 	if (gCf.govCall && gCf.gov.mode != 0U) {
-		uint32_t period_ms = (gCf.gov.mode == 1U) ? 1000U : 20U;
+		uint32_t period_ms = 20U;
+		if (gCf.gov.mode == 1U) {
+			period_ms = 1000U;
+		} else if (screen_off && gCf.gov.cur_idx[0] == 0U &&
+		           (gCf.numDomains < 2U || gCf.gov.cur_idx[1] == 0U)) {
+			period_ms = 250U;
+		}
 		uint64_t dl = 0ULL;
 		clock_interval_to_deadline(period_ms, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gCf.govCall, dl);
+	}
+	__atomic_store_n(&gCf.govRunning, 0U, __ATOMIC_SEQ_CST);
+	if (__atomic_exchange_n(&gCf.govRerun, 0U, __ATOMIC_SEQ_CST) != 0U &&
+	    gCf.govCall && gCf.gov.mode != 0U) {
+		(void)thread_call_enter(gCf.govCall);
 	}
 }
 
@@ -437,6 +460,41 @@ wuji_cpufreq_schedule_start(void)
 		clock_interval_to_deadline(1200U, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gCf.govCall, dl);
 	}
+}
+
+extern "C" void
+wuji_cpufreq_kick_touch(void)
+{
+	if (!__atomic_load_n(&gCf.started, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE) ||
+	    !gCf.govCall || gCf.gov.mode == 0U) {
+		return;
+	}
+	uint64_t now_abs = 0ULL;
+	clock_get_uptime(&now_abs);
+	uint64_t last_abs = __atomic_load_n(&gCf.lastTouchKickAbs, __ATOMIC_RELAXED);
+	if (last_abs != 0ULL && now_abs >= last_abs) {
+		uint64_t dt_ns = 0ULL;
+		absolutetime_to_nanoseconds(now_abs - last_abs, &dt_ns);
+		if (dt_ns < 50000000ULL) {
+			return;
+		}
+	}
+	__atomic_store_n(&gCf.lastTouchKickAbs, now_abs, __ATOMIC_RELAXED);
+	__atomic_store_n(&gCf.govRerun, 1U, __ATOMIC_SEQ_CST);
+	(void)thread_call_enter(gCf.govCall);
+}
+
+extern "C" void
+wuji_cpufreq_wake_now(void)
+{
+	if (!__atomic_load_n(&gCf.started, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE) ||
+	    !gCf.govCall || gCf.gov.mode == 0U) {
+		return;
+	}
+	__atomic_store_n(&gCf.govRerun, 1U, __ATOMIC_SEQ_CST);
+	(void)thread_call_enter(gCf.govCall);
 }
 
 extern "C" void

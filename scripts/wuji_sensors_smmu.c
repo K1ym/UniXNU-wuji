@@ -98,14 +98,10 @@ wuji_sns_smmu_plan(const struct wuji_sns_smmu_io *io, struct wuji_sns_smmu_plan 
 	for (uint32_t b = 0U; b < num_cb; ++b) {
 		const uint32_t cb_off = (num_pages + b) * pg_size;
 		const uint32_t sctlr  = io->rd32(io->ctx, cb_off + WUJI_SMMU_CB_SCTLR);
-		const uint32_t cbar   = io->rd32(io->ctx, out->gr1_off + WUJI_SMMU_GR1_CBAR(b));
 		if ((sctlr & 1U) != 0U) {
 			const uint32_t ttbr_hi = io->rd32(io->ctx, cb_off + WUJI_SMMU_CB_TTBR0_HI);
 			const uint32_t asid    = (ttbr_hi >> 16) & 0xFFU;
 			asid_used[asid] = 1U;
-			cb_used[b] = 1U;
-		}
-		if (cbar != 0U) {
 			cb_used[b] = 1U;
 		}
 	}
@@ -200,8 +196,9 @@ wuji_sns_smmu_commit(const struct wuji_sns_smmu_io *io,
 	/* Phase 1: Program context bank completely offline before wiring any SMR */
 	io->wr32(io->ctx, cboff + WUJI_SMMU_CB_SCTLR, 0U);
 	io->wr32(io->ctx, plan->gr1_off + WUJI_SMMU_GR1_CBA2R(cb), 1U); /* VA64 = 1 */
-	/* CBAR: TYPE=0x01 (Stage-1 with Stage-2 bypass), VMID = cb + 1 (non-zero) */
-	io->wr32(io->ctx, plan->gr1_off + WUJI_SMMU_GR1_CBAR(cb), (1U << 16) | ((cb + 1U) & 0xFFU));
+	/* CBAR: TYPE=0x01 (Stage-1 with Stage-2 bypass), MEMATTR=0xF, BPSHCFG=3, VMID = cb + 1 (non-zero) */
+	io->wr32(io->ctx, plan->gr1_off + WUJI_SMMU_GR1_CBAR(cb),
+	         (1U << 16) | (0xFU << 12) | (3U << 8) | ((cb + 1U) & 0xFFU));
 
 	/* Clear any stale faults */
 	io->wr32(io->ctx, cboff + WUJI_SMMU_CB_FSR, 0xFFFFFFFFU);
@@ -214,8 +211,8 @@ wuji_sns_smmu_commit(const struct wuji_sns_smmu_io *io,
 
 	/* TCR: T0SZ = 25 (39-bit 3-level L1->L2->L3), TG0=4K (0), SH0=IS (3), ORGN0=WBWA (1), IRGN0=WBWA (1), EPD1=1 */
 	const uint32_t tcr = 25U | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);
-	/* TCR2: SEP=3 (36-bit), PASize=1 (36-bit), AS=0 (8-bit ASID) */
-	const uint32_t tcr2 = (3U << 0) | (1U << 5);
+	/* TCR2: PASize=2 (40-bit), SEP=7 (upstream), TBI0=0, AS=0 (8-bit ASID) */
+	const uint32_t tcr2 = (2U << 0) | (7U << 15);
 	io->wr32(io->ctx, cboff + WUJI_SMMU_CB_TCR, tcr);
 	io->wr32(io->ctx, cboff + WUJI_SMMU_CB_TCR2, tcr2);
 	io->wr32(io->ctx, cboff + WUJI_SMMU_CB_MAIR0, WUJI_SMMU_MAIR0_NC);
