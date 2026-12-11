@@ -1,0 +1,1453 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Lenovo Legion Y700 Wuji (TB324ZC / SM8850 qcom,canoe) Hexagon ADSP PAS Cold-Boot
+// and SMEM GLINK Multiplexer Driver.
+//
+// Verified hardware parameters (canoe_v2.dts + stock modem_a.img):
+//   - PAS_ID_ADSP_DTB = 36 @ 0xA1380000, size 0x00080000 (512 KiB)
+//   - PAS_ID_ADSP     =  1 @ 0xA1400000, size 0x04600000 (EXACT 70.00 MiB)
+//   - SMEM 0x81D00000 (2 MiB), TCSR Mutex #3 0x01F43000, cmd-db 0x81C60000 (128 KiB)
+//   - IPCC 0x01106000 (SPI 246 / INTID 278, CLIENT_CONFIG[0x08] |= 1)
+//   - AOSS QMP 0x0C300000 (locked via sm8750_aoss_qmp_owner, tag 'ADSP')
+//   - Apps RSC DRV2 0x18920000 (locked via sm8750_rpmh_drv2_owner, polled TCS 1 +0xFA0)
+//   - Firmware: strictly read-only UFS LUN 4 modem_a FAT16 (wuji_ufs_lun4_read + wuji_ufs_fat16)
+//
+// Zero static C++ constructors; all large runtime structures are heap-allocated
+// only when wuji-adsp >= 1 (100% inert when wuji-adsp=0 or unset).
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+
+extern "C" {
+#include "wuji_adsp_pas.h"
+#include "wuji_adsp_pas_proto.h"
+#include "wuji_qcom_glink.h"
+#include "wuji_qcom_mdt.h"
+#include "wuji_qcom_qmp.h"
+#include "wuji_qcom_rpmh.h"
+#include "wuji_qcom_scm.h"
+#include "wuji_qcom_smem.h"
+#include "wuji_qcom_smp2p.h"
+#include "wuji_ufs_fat16.h"
+}
+
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+                                      void *context, uint32_t *readback, uint64_t *router)
+    __attribute__((weak_import));
+extern "C" int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
+extern "C" int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
+extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
+
+/* Shared CAS lock words owned jointly with adreno840 (Sm8750Rpmh.c & Adreno830Start.cpp) */
+extern "C" volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
+extern "C" volatile uint32_t sm8750_aoss_qmp_owner __attribute__((weak_import));
+
+namespace {
+
+constexpr uint32_t kEvSmp2p = 1U << 0;
+constexpr uint32_t kEvGlink = 1U << 1;
+constexpr uint32_t kEvAop   = 1U << 2;
+constexpr uint32_t kEvSend  = 1U << 3;
+constexpr unsigned kQueueSlots = 12U;
+
+struct Window {
+	IOMemoryMap      *map;
+	volatile uint8_t *va;
+};
+
+struct QueuedMsg {
+	uint32_t length;
+	uint8_t  data[WUJI_ADSP_MAX_MESSAGE];
+};
+
+struct ModemSplitImage {
+	QcomMdtSplit          split;
+	QcomMdtImage          mdt;
+	struct wuji_fat16_file piece[QCOM_MDT_MAX_SEGMENTS];
+	uint64_t              total_size;
+	IOBufferMemoryDescriptor *meta;
+};
+
+struct Lun4ReadCtx {
+	uint64_t blocks;
+	uint32_t block_bytes;
+};
+
+struct AdspRuntime {
+	Window            smemW;
+	Window            mutexW;
+	Window            ipccW;
+	Window            aossW;
+	Window            rscW;
+
+	QcomSmem          smem;
+	QcomSmemPartition part;
+	QcomSmp2p         p2p;
+	int               stopEntry;
+	QcomQmp           qmp;
+	QcomGlink         glink;
+	bool              glinkStarted;
+	QcomRscLayout     rscLayout;
+	struct wuji_adsp_rpmh_plan rpmhPlan;
+
+	uint32_t          slaveBits;
+	bool              handedOver;
+	volatile uint32_t pendingEv;
+	volatile uint32_t readySignal;
+
+	struct wuji_adsp_boot_policy policy;
+	struct wuji_adsp_diag        diag;
+
+	uint32_t          clientCount;
+	WujiAdspChannel  *clients[WUJI_ADSP_MAX_CHANNELS];
+};
+
+} /* namespace */
+
+struct WujiAdspChannel {
+	char              name[QCOM_GLINK_NAME];
+	uint32_t          intent_size;
+	uint32_t          intent_count;
+	int               initiator;
+	WujiAdspClient    client;
+	void             *context;
+	uint8_t          *storage;
+	QcomGlinkChannel *glink;
+	QueuedMsg        *queue;
+	uint32_t          head;
+	uint32_t          count;
+	volatile uint32_t up;
+};
+
+namespace {
+
+/* Tiny static footprint (< 64 bytes in __DATA) */
+volatile uint32_t gInitState = 0U; /* 0=uninit, 1=initing, 2=ready */
+volatile uint32_t gStartOnce = 0U;
+IOLock           *gLock      = nullptr;
+AdspRuntime      *gRt        = nullptr;
+
+AdspRuntime *
+ensureRuntime(void)
+{
+	uint32_t st = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
+	if (st == 2U) {
+		return gRt;
+	}
+	uint32_t expected = 0U;
+	if (__atomic_compare_exchange_n(&gInitState, &expected, 1U, false,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOLock *lck = IOLockAlloc();
+		AdspRuntime *rt = static_cast<AdspRuntime *>(IOMallocData(sizeof(AdspRuntime)));
+		if (!lck || !rt) {
+			if (rt) IOFreeData(rt, sizeof(AdspRuntime));
+			if (lck) IOLockFree(lck);
+			__atomic_store_n(&gInitState, 0U, __ATOMIC_RELEASE);
+			return nullptr;
+		}
+		bzero(rt, sizeof(*rt));
+		rt->stopEntry = -1;
+		rt->diag.slave_bits = -1;
+		gLock = lck;
+		gRt   = rt;
+		__atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+		return rt;
+	}
+	while (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) == 1U) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+	return gRt;
+}
+
+bool
+mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache)
+{
+	IODeviceMemory *mem = IODeviceMemory::withRange((IOPhysicalAddress)base, (IOByteCount)size);
+	w.map = mem ? mem->map(kIOMapAnywhere | cache) : nullptr;
+	if (mem) mem->release();
+	w.va = w.map ? reinterpret_cast<volatile uint8_t *>(w.map->getVirtualAddress()) : nullptr;
+	return w.va != nullptr;
+}
+
+void
+unmapWindow(Window &w)
+{
+	if (w.map) w.map->release();
+	w.map = nullptr;
+	w.va  = nullptr;
+}
+
+inline uint32_t
+rd32(const Window &w, uint64_t off)
+{
+	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(w.va + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+inline void
+wr32(const Window &w, uint64_t off, uint32_t val)
+{
+	*reinterpret_cast<volatile uint32_t *>(w.va + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+void
+setNote(AdspRuntime *rt, const char *prefix, const char *text)
+{
+	if (!rt) return;
+	size_t at = 0U;
+	for (; prefix && prefix[at] && at + 1U < sizeof(rt->diag.note); ++at) {
+		rt->diag.note[at] = prefix[at];
+	}
+	for (size_t i = 0U; text && text[i] && at + 1U < sizeof(rt->diag.note); ++i) {
+		rt->diag.note[at++] = text[i];
+	}
+	rt->diag.note[at] = '\0';
+}
+
+void
+setStage(AdspRuntime *rt, int32_t st)
+{
+	__atomic_store_n(&rt->diag.stage, st, __ATOMIC_RELEASE);
+	if (st >= WUJI_ADSP_STATE_GLINK || st < 0) {
+		__atomic_store_n(&rt->readySignal, 1U, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&rt->readySignal);
+	}
+}
+
+void
+setFail(AdspRuntime *rt, int32_t step, int32_t err)
+{
+	rt->diag.last_err = err;
+	setStage(rt, -step);
+}
+
+void
+wakeThread(AdspRuntime *rt, uint32_t bits)
+{
+	if (!rt) return;
+	__atomic_fetch_or(&rt->pendingEv, bits, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&rt->pendingEv);
+}
+
+uint32_t
+waitEvents(AdspRuntime *rt, uint32_t ms)
+{
+	uint32_t bits = __atomic_exchange_n(&rt->pendingEv, 0U, __ATOMIC_ACQ_REL);
+	if (bits) return bits;
+	assert_wait_timeout((event_t)&rt->pendingEv, THREAD_UNINT, ms, kMillisecondScale);
+	bits = __atomic_exchange_n(&rt->pendingEv, 0U, __ATOMIC_ACQ_REL);
+	if (bits) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return bits;
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+	return __atomic_exchange_n(&rt->pendingEv, 0U, __ATOMIC_ACQ_REL);
+}
+
+void
+ringIpcc(AdspRuntime *rt, uint32_t client, uint32_t sig)
+{
+	wr32(rt->ipccW, QCOM_IPCC_SEND, qcom_ipcc_id(client, sig));
+}
+
+void kickAop(void *ctx)   { ringIpcc(static_cast<AdspRuntime *>(ctx), QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP); }
+void kickGlink(void *ctx) { ringIpcc(static_cast<AdspRuntime *>(ctx), QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP); }
+void kickSmp2p(AdspRuntime *rt) { ringIpcc(rt, QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P); }
+
+void
+ipccIrq(void *ctx)
+{
+	AdspRuntime *rt = static_cast<AdspRuntime *>(ctx);
+	if (!rt || !rt->ipccW.va) return;
+	uint32_t bits = 0U;
+	for (unsigned n = 0U; n < 32U; ++n) {
+		const uint32_t id = rd32(rt->ipccW, QCOM_IPCC_RECV_ID);
+		if (id == QCOM_IPCC_NONE) break;
+		wr32(rt->ipccW, QCOM_IPCC_RECV_CLEAR, id);
+		if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) {
+			bits |= kEvSmp2p;
+		} else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
+			bits |= kEvGlink;
+		} else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
+			bits |= kEvAop;
+		}
+	}
+	__atomic_fetch_add(&rt->diag.ipcc_irqs, 1U, __ATOMIC_RELAXED);
+	if (bits) wakeThread(rt, bits);
+}
+
+/* --- Shared CAS lock helpers for GPU-safe AOSS QMP & RPMh DRV2 --- */
+bool
+acquireSharedLock(volatile uint32_t *word, uint32_t max_ms)
+{
+	if (!word) return true;
+	for (uint32_t waited = 0U; waited < max_ms; ++waited) {
+		uint32_t exp = 0U;
+		if (__atomic_compare_exchange_n(word, &exp, WUJI_ADSP_LOCK_OWNER, false,
+		                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return true;
+		}
+		IOSleep(1);
+	}
+	return false;
+}
+
+void
+releaseSharedLock(volatile uint32_t *word)
+{
+	if (!word) return;
+	uint32_t exp = WUJI_ADSP_LOCK_OWNER;
+	(void)__atomic_compare_exchange_n(word, &exp, 0U, false,
+	                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+/* --- SMEM + TCSR Hardware Mutex #3 --- */
+bool
+lockSmem(AdspRuntime *rt)
+{
+	for (unsigned i = 0U; i < 1000U; ++i) {
+		wr32(rt->mutexW, 0U, 1U);
+		if (rd32(rt->mutexW, 0U) == 1U) return true;
+		IODelay(10);
+	}
+	return false;
+}
+
+void
+unlockSmem(AdspRuntime *rt)
+{
+	wr32(rt->mutexW, 0U, 0U);
+}
+
+int
+allocSmemItem(AdspRuntime *rt, uint16_t itemId, uint32_t size)
+{
+	if (!lockSmem(rt)) return -EBUSY;
+	const int rc = qcom_smem_alloc(&rt->smem, &rt->part, itemId, size);
+	unlockSmem(rt);
+	return (rc == QcomSmemExists) ? 0 : rc;
+}
+
+volatile uint8_t *
+findSmemItem(AdspRuntime *rt, uint16_t itemId, uint32_t *sizeOut)
+{
+	uint32_t at = 0U, bytes = 0U;
+	if (qcom_smem_find(&rt->smem, &rt->part, itemId, &at, &bytes) != QcomSmemOk) {
+		return nullptr;
+	}
+	if (sizeOut) *sizeOut = bytes;
+	return rt->smemW.va + at;
+}
+
+void
+readCrashReason(AdspRuntime *rt)
+{
+	QcomSmemPartition global;
+	uint32_t at = 0U, size = 0U;
+	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) != QcomSmemOk ||
+	    qcom_smem_find(&rt->smem, &global, WUJI_ADSP_ITEM_CRASH, &at, &size) != QcomSmemOk || size == 0U) {
+		return;
+	}
+	char text[80];
+	size_t n = 0U;
+	for (; n + 1U < sizeof(text) && n < size; ++n) {
+		const char c = (char)rt->smemW.va[at + n];
+		if (c == '\0') break;
+		text[n] = (c >= 32 && c < 127) ? c : '.';
+	}
+	text[n] = '\0';
+	if (n > 0U) setNote(rt, "crash: ", text);
+}
+
+/* --- Polled RPMh Active Votes on TCS 1 (GPU + Wi-Fi Safe) --- */
+int
+rscSendPolledTcs1(AdspRuntime *rt, const uint32_t *addrs, const uint32_t *vals, unsigned count)
+{
+	if (!addrs || !vals || count == 0U || count > 4U) return -EINVAL;
+	const uint32_t tcsOff = WUJI_RSC_TCS_OFFSET;
+	const uint32_t tcsBase = tcsOff + rt->rscLayout.tcs_stride * WUJI_RSC_ADSP_TCS;
+	const uint32_t tcsBit = 1U << WUJI_RSC_ADSP_TCS;
+
+	QcomRpmhWrite writes[20];
+	const unsigned nw = qcom_rpmh_active_request(&rt->rscLayout, WUJI_RSC_ADSP_TCS,
+	                                             addrs, vals, count, writes, 20U);
+	if (nw == 0U) return -EINVAL;
+
+	bool locked = acquireSharedLock(&sm8750_rpmh_drv2_owner, 2000U);
+	if (!locked) return -EBUSY;
+
+	/* Mask TCS 1 IRQ during polled active transaction so we never collide with any IRQ handler */
+	const uint32_t oldIrqEn = rd32(rt->rscW, tcsOff + 0x00U);
+	wr32(rt->rscW, tcsOff + 0x00U, oldIrqEn & ~tcsBit);
+
+	bool idle = false;
+	for (unsigned i = 0U; i < 4000U; ++i) {
+		if (rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U) {
+			idle = true;
+			break;
+		}
+		IODelay(5);
+	}
+	int rc = 0;
+	if (!idle) {
+		rc = -EBUSY;
+	} else {
+		for (unsigned i = 0U; i < nw; ++i) {
+			wr32(rt->rscW, tcsOff + writes[i].offset, writes[i].value);
+		}
+		bool done = false;
+		for (unsigned i = 0U; i < 10000U; ++i) {
+			if ((rd32(rt->rscW, tcsBase + rt->rscLayout.status) & 1U) ||
+			    (rd32(rt->rscW, tcsOff + rt->rscLayout.irq_status) & tcsBit)) {
+				done = true;
+				break;
+			}
+			IODelay(5);
+		}
+		QcomRpmhWrite fin[8];
+		const unsigned nf = qcom_rpmh_finish(&rt->rscLayout, WUJI_RSC_ADSP_TCS, fin, 8U);
+		for (unsigned i = 0U; i < nf; ++i) {
+			wr32(rt->rscW, tcsOff + fin[i].offset, fin[i].value);
+		}
+		if (!done) rc = -ETIMEDOUT;
+	}
+
+	wr32(rt->rscW, tcsOff + 0x00U, (rd32(rt->rscW, tcsOff + 0x00U) & ~tcsBit) | (oldIrqEn & tcsBit));
+	releaseSharedLock(&sm8750_rpmh_drv2_owner);
+	return rc;
+}
+
+int
+voteProxyRails(AdspRuntime *rt, uint32_t lcxIdx, uint32_t lmxIdx, bool enableBcm)
+{
+	uint32_t addrs[4];
+	uint32_t vals[4];
+	unsigned n = 0U;
+	addrs[n] = rt->rpmhPlan.lcx.address; vals[n++] = lcxIdx;
+	addrs[n] = rt->rpmhPlan.lmx.address; vals[n++] = lmxIdx;
+	if (rt->rpmhPlan.has_xo) {
+		addrs[n] = rt->rpmhPlan.xo.address;
+		vals[n++] = (lcxIdx || lmxIdx) ? rt->rpmhPlan.xo_max_idx : 0U;
+	}
+	int rc = rscSendPolledTcs1(rt, addrs, vals, n);
+	if (rc != 0) return rc;
+
+	if (enableBcm && rt->rpmhPlan.bcm_count > 0U) {
+		unsigned bn = rt->rpmhPlan.bcm_count;
+		if (bn > 4U) bn = 4U;
+		for (unsigned i = 0U; i < bn; ++i) {
+			addrs[i] = rt->rpmhPlan.bcm[i].address;
+			vals[i]  = WUJI_ADSP_BCM_VOTE_ON;
+		}
+		/* Best-effort BCM interconnect vote (non-fatal if a board omits one) */
+		(void)rscSendPolledTcs1(rt, addrs, vals, bn);
+	}
+	rt->diag.rpmh_votes = (lcxIdx & 0xFFU) | ((lmxIdx & 0xFFU) << 8) |
+	                      ((uint32_t)rt->rpmhPlan.bcm_count << 16);
+	return 0;
+}
+
+/* --- SMCCC64 SCM PAS Calls --- */
+struct ScmResult {
+	int64_t  x0;
+	uint64_t x1;
+};
+
+ScmResult
+scmPas(AdspRuntime *rt, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c)
+{
+	ScmResult res = { -1, 0ULL };
+	for (unsigned busy = 0U; busy < 20U; ++busy) {
+		const uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, cmd);
+		uint64_t session = 0ULL;
+		for (unsigned resumes = 0U; resumes < 200U; ++resumes) {
+			register uint64_t x0 __asm__("x0") = fn;
+			register uint64_t x1 __asm__("x1") = arginfo;
+			register uint64_t x2 __asm__("x2") = a;
+			register uint64_t x3 __asm__("x3") = b;
+			register uint64_t x4 __asm__("x4") = c;
+			register uint64_t x5 __asm__("x5") = 0ULL;
+			register uint64_t x6 __asm__("x6") = session;
+			register uint64_t x7 __asm__("x7") = 0ULL;
+			__asm__ volatile("smc #0"
+			                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+			                   "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+			                 :
+			                 : "x8", "x9", "x10", "x11", "x12", "x13",
+			                   "x14", "x15", "x16", "x17", "memory");
+			res.x0 = (int64_t)x0;
+			res.x1 = x1;
+			if ((int64_t)x0 != QCOM_SCM_INTERRUPTED) {
+				break;
+			}
+			session = x6;
+		}
+		if (res.x0 != QCOM_SCM_V2_EBUSY) {
+			break;
+		}
+		IOSleep(30);
+	}
+	rt->diag.last_scm_x0 = res.x0;
+	rt->diag.last_scm_x1 = res.x1;
+	return res;
+}
+
+bool
+scmOk(const ScmResult &r)
+{
+	return r.x0 == 0 && r.x1 == 0ULL;
+}
+
+void
+cleanToPoc(const void *va, size_t bytes)
+{
+	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~(uintptr_t)63U;
+	const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
+	for (; p < end; p += 64U) {
+		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* --- Read-Only UFS LUN 4 modem_a FAT16 Firmware Loader --- */
+int
+lun4BlockRead(void *ctx, uint64_t lba, uint32_t count, void *dst)
+{
+	(void)ctx;
+	return wuji_ufs_lun4_read(lba, count, dst);
+}
+
+struct SplitReadCtx {
+	struct wuji_fat16_vol *vol;
+	ModemSplitImage       *img;
+};
+
+int
+splitPieceRead(void *ctx, unsigned piece, uint64_t offset, void *to, size_t length)
+{
+	SplitReadCtx *sc = static_cast<SplitReadCtx *>(ctx);
+	if (!sc || piece >= sc->img->split.count) return -1;
+	return wuji_fat16_read(sc->vol, &sc->img->piece[piece], offset, to, length) == WUJI_FAT16_OK ? 0 : -1;
+}
+
+int
+mdtVirtualRead(void *ctx, uint64_t offset, void *to, size_t length)
+{
+	SplitReadCtx *sc = static_cast<SplitReadCtx *>(ctx);
+	return qcom_mdt_split_read(&sc->img->split, splitPieceRead, sc, offset, to, length);
+}
+
+int
+mountModemFat16(struct wuji_fat16_vol *vol)
+{
+	static const uint32_t kPausesMs[] = { 250U, 500U, 1000U, 2000U, 3000U, 5000U, 5000U, 5000U };
+	uint64_t blocks = 0ULL;
+	uint32_t blkBytes = 0U;
+	int rc = ENXIO;
+	for (unsigned attempt = 0U; attempt <= (sizeof(kPausesMs) / sizeof(kPausesMs[0])); ++attempt) {
+		rc = wuji_ufs_lun4_capacity(&blocks, &blkBytes);
+		if (rc == 0 && blocks > 0ULL && blkBytes == WUJI_UFS_BLOCK_BYTES) {
+			break;
+		}
+		if (attempt == (sizeof(kPausesMs) / sizeof(kPausesMs[0]))) {
+			return (rc != 0) ? rc : ENXIO;
+		}
+		IOSleep(kPausesMs[attempt]);
+	}
+
+	Lun4ReadCtx rctx = { blocks, blkBytes };
+	struct wuji_gpt_part part;
+	int grc = wuji_gpt_find_part(lun4BlockRead, &rctx, blkBytes, blocks, "modem_a", &part);
+	if (grc != WUJI_FAT16_OK) {
+		grc = wuji_gpt_find_part(lun4BlockRead, &rctx, blkBytes, blocks, "modem_b", &part);
+		if (grc != WUJI_FAT16_OK) return ENOENT;
+	}
+	int mrc = wuji_fat16_mount(vol, lun4BlockRead, &rctx, blkBytes, part.first_lba, part.num_blocks);
+	return (mrc == WUJI_FAT16_OK) ? 0 : EIO;
+}
+
+int
+openSplitModemImage(struct wuji_fat16_vol *vol, const char *baseName, ModemSplitImage *out)
+{
+	bzero(out, sizeof(*out));
+	char path[64];
+	snprintf(path, sizeof(path), "image/%s.b00", baseName);
+	if (!wuji_fat16_path_allowed(path)) return EACCES;
+
+	struct wuji_fat16_file hdrFile;
+	int rc = wuji_fat16_open(vol, path, &hdrFile);
+	if (rc != WUJI_FAT16_OK) return ENOENT;
+	if (hdrFile.size < 52U || hdrFile.size > 65536U) return EFTYPE;
+
+	uint8_t *hdrBuf = static_cast<uint8_t *>(IOMallocData(hdrFile.size));
+	if (!hdrBuf) return ENOMEM;
+	rc = wuji_fat16_read(vol, &hdrFile, 0ULL, hdrBuf, hdrFile.size);
+	int src = (rc == WUJI_FAT16_OK) ? qcom_mdt_split(&out->split, hdrBuf, hdrFile.size) : QcomMdtReadError;
+	IOFreeData(hdrBuf, hdrFile.size);
+	if (src != QcomMdtOk) return EFTYPE;
+
+	for (unsigned i = 0U; i < out->split.count; ++i) {
+		if (out->split.piece[i].size == 0ULL) continue;
+		snprintf(path, sizeof(path), "image/%s.b%02u", baseName, i);
+		if (!wuji_fat16_path_allowed(path)) return EACCES;
+		if (wuji_fat16_open(vol, path, &out->piece[i]) != WUJI_FAT16_OK) return ENOENT;
+		if (out->piece[i].size < out->split.piece[i].size) return EFTYPE;
+	}
+
+	SplitReadCtx sctx = { vol, out };
+	if (qcom_mdt_parse(&out->mdt, out->split.size, mdtVirtualRead, &sctx) != QcomMdtOk) {
+		return EFTYPE;
+	}
+	out->total_size = out->split.size;
+	return 0;
+}
+
+void
+releaseSplitImage(ModemSplitImage *img)
+{
+	if (img && img->meta) {
+		img->meta->complete();
+		img->meta->release();
+		img->meta = nullptr;
+	}
+}
+
+int
+authenticateHeader(AdspRuntime *rt, struct wuji_fat16_vol *vol, ModemSplitImage *img,
+                   uint32_t pasId, uint64_t regionBase, uint64_t regionSize)
+{
+	/* Strict bounds validation BEFORE touching TrustZone or carveout RAM! */
+	if (qcom_mdt_validate_region(&img->mdt, regionBase, regionSize) != QcomMdtOk) {
+		return -ERANGE;
+	}
+
+	const uint64_t metaBytes = qcom_mdt_metadata_size(&img->mdt);
+	img->meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task,
+		(IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+		(mach_vm_size_t)metaBytes,
+		0xFFFFFFFFFFFFF000ULL);
+	if (!img->meta || img->meta->prepare() != kIOReturnSuccess) {
+		return -ENOMEM;
+	}
+
+	uint8_t *va = static_cast<uint8_t *>(img->meta->getBytesNoCopy());
+	SplitReadCtx sctx = { vol, img };
+	if (qcom_mdt_metadata(&img->mdt, mdtVirtualRead, &sctx, va, metaBytes) != QcomMdtOk) {
+		return -EIO;
+	}
+	cleanToPoc(va, (size_t)metaBytes);
+
+	const uint64_t phys = img->meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+	if (!scmOk(scmPas(rt, QCOM_SCM_PAS_INIT_IMAGE,
+	                  qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0),
+	                  pasId, phys, 0ULL))) {
+		return -1;
+	}
+	if (img->mdt.relocatable) {
+		const uint64_t span = qcom_mdt_span(&img->mdt);
+		if (span > regionSize) return -ERANGE;
+		if (!scmOk(scmPas(rt, QCOM_SCM_PAS_MEM_SETUP,
+		                  qcom_scm_args(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL),
+		                  pasId, regionBase, span))) {
+			return -2;
+		}
+	}
+	return 0;
+}
+
+int
+loadSegments(struct wuji_fat16_vol *vol, ModemSplitImage *img,
+             uint64_t regionBase, uint64_t regionSize)
+{
+	if (qcom_mdt_validate_region(&img->mdt, regionBase, regionSize) != QcomMdtOk) {
+		return -ERANGE;
+	}
+
+	Window region = {};
+	if (!mapWindow(region, regionBase, regionSize, kIOMapWriteCombineCache)) {
+		return -ENOMEM;
+	}
+
+	constexpr size_t kChunk = 256U * 1024U;
+	uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
+	int rc = bounce ? 0 : -ENOMEM;
+	SplitReadCtx sctx = { vol, img };
+
+	for (unsigned i = 0U; rc == 0 && i < img->mdt.count; ++i) {
+		const QcomMdtSegment &seg = img->mdt.segment[i];
+		if (!seg.load) continue;
+		uint64_t at = 0ULL;
+		if (qcom_mdt_place(&img->mdt, i, regionBase, regionSize, &at) != QcomMdtOk) {
+			rc = -ERANGE;
+			break;
+		}
+		uint8_t *dst = const_cast<uint8_t *>(region.va) + at;
+		for (uint64_t done = 0ULL; rc == 0 && done < seg.file_size;) {
+			const size_t n = (seg.file_size - done < kChunk) ? (size_t)(seg.file_size - done) : kChunk;
+			if (mdtVirtualRead(&sctx, seg.file_offset + done, bounce, n) != QcomMdtOk) {
+				rc = -EIO;
+				break;
+			}
+			memcpy(dst + done, bounce, n);
+			done += n;
+		}
+		if (rc == 0 && seg.memory_size > seg.file_size) {
+			bzero(dst + seg.file_size, (size_t)(seg.memory_size - seg.file_size));
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (bounce) IOFreeData(bounce, kChunk);
+	unmapWindow(region);
+	return rc;
+}
+
+/* --- GLINK Client Multiplexer Callbacks (ADSP thread) --- */
+void
+clientStateCb(void *ctx, QcomGlinkChannel *ch, int up)
+{
+	(void)ch;
+	WujiAdspChannel *c = static_cast<WujiAdspChannel *>(ctx);
+	__atomic_store_n(&c->up, up ? 1U : 0U, __ATOMIC_RELEASE);
+	if (c->client.state) {
+		c->client.state(c->context, up);
+	}
+}
+
+void
+clientReceiveCb(void *ctx, QcomGlinkChannel *ch, const uint8_t *data, uint32_t length)
+{
+	(void)ch;
+	WujiAdspChannel *c = static_cast<WujiAdspChannel *>(ctx);
+	if (c->client.receive) {
+		c->client.receive(c->context, data, length);
+	}
+}
+
+void
+applyClients(AdspRuntime *rt)
+{
+	if (!rt->glinkStarted) return;
+	const uint32_t count = __atomic_load_n(&rt->clientCount, __ATOMIC_ACQUIRE);
+	static const QcomGlinkClient kGlinkCli = { clientStateCb, clientReceiveCb };
+	for (uint32_t i = 0U; i < count; ++i) {
+		WujiAdspChannel *c = rt->clients[i];
+		if (c && !c->glink) {
+			c->glink = qcom_glink_channel(&rt->glink, c->name, c->intent_size, c->intent_count,
+			                              c->storage, &kGlinkCli, c, c->initiator);
+		}
+	}
+}
+
+void
+pumpSends(AdspRuntime *rt)
+{
+	if (!rt->glinkStarted || !gLock) return;
+	const uint32_t count = __atomic_load_n(&rt->clientCount, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0U; i < count; ++i) {
+		WujiAdspChannel *c = rt->clients[i];
+		if (!c || !c->glink || !c->glink->up) continue;
+		for (;;) {
+			QueuedMsg msg;
+			bool have = false;
+			IOLockLock(gLock);
+			if (c->count > 0U) {
+				msg = c->queue[c->head];
+				have = true;
+			}
+			IOLockUnlock(gLock);
+			if (!have) break;
+			const int rc = qcom_glink_send(&rt->glink, c->glink, msg.data, msg.length);
+			if (rc == QcomGlinkAgain) break;
+			IOLockLock(gLock);
+			if (c->count > 0U) {
+				c->head = (c->head + 1U) % kQueueSlots;
+				c->count--;
+			}
+			IOLockUnlock(gLock);
+		}
+	}
+}
+
+void
+serviceSmp2p(AdspRuntime *rt)
+{
+	if (!rt->p2p.in) {
+		volatile uint8_t *in = findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_IN, nullptr);
+		if (!in) return;
+		rt->p2p.in = reinterpret_cast<volatile uint32_t *>(in);
+	}
+	uint32_t value = 0U, changed = 0U;
+	if (qcom_smp2p_service(&rt->p2p, "slave-kernel", &value, &changed)) {
+		kickSmp2p(rt);
+	}
+	rt->slaveBits = value;
+	rt->diag.slave_bits = (int32_t)value;
+	if (changed & value & WUJI_ADSP_SMP2P_FATAL) {
+		readCrashReason(rt);
+	}
+	if ((value & WUJI_ADSP_SMP2P_HANDOVER) && !rt->handedOver) {
+		rt->handedOver = true;
+		(void)voteProxyRails(rt, 0U, 0U, false);
+	}
+}
+
+void
+serviceGlink(AdspRuntime *rt)
+{
+	if (!rt->glinkStarted) return;
+	if (!rt->glink.rx.data) {
+		uint32_t rxSize = 0U;
+		volatile uint8_t *rx = findSmemItem(rt, WUJI_ADSP_ITEM_GLINK_RX, &rxSize);
+		if (rx && rxSize > 0U) {
+			qcom_glink_set_rx(&rt->glink, rx, rxSize);
+			rt->diag.smem_items |= (1U << 4);
+		}
+	}
+	qcom_glink_poll(&rt->glink);
+	pumpSends(rt);
+
+	uint32_t upMask = 0U;
+	const uint32_t count = __atomic_load_n(&rt->clientCount, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0U; i < count; ++i) {
+		if (rt->clients[i] && rt->clients[i]->glink && rt->clients[i]->glink->up) {
+			upMask |= (1U << i);
+		}
+	}
+	rt->diag.glink_rx      = rt->glink.rx_messages;
+	rt->diag.glink_tx      = rt->glink.tx_messages;
+	rt->diag.glink_flags   = upMask |
+	                         ((uint32_t)rt->glink.version_agreed << 14) |
+	                         ((uint32_t)rt->glink.broken << 15);
+	rt->diag.unknown_opens = rt->glink.unknown_opens;
+	if (rt->glink.unknown_opens && strncmp(rt->diag.note, "crash: ", 7U) != 0) {
+		setNote(rt, "open: ", rt->glink.unknown_names);
+	}
+	const int32_t cur = __atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE);
+	if (rt->glink.version_agreed && cur >= WUJI_ADSP_STATE_READY && cur < WUJI_ADSP_STATE_GLINK) {
+		setStage(rt, WUJI_ADSP_STATE_GLINK);
+	}
+	if (upMask && cur >= WUJI_ADSP_STATE_GLINK && cur < WUJI_ADSP_STATE_ACTIVE) {
+		setStage(rt, WUJI_ADSP_STATE_ACTIVE);
+	}
+}
+
+void
+serviceEvents(AdspRuntime *rt, uint32_t bits)
+{
+	if (bits & kEvAop) {
+		qcom_qmp_step(&rt->qmp);
+	}
+	if (bits & (kEvSmp2p | kEvGlink)) {
+		serviceSmp2p(rt);
+	}
+	if (bits & (kEvGlink | kEvSend)) {
+		applyClients(rt);
+		serviceGlink(rt);
+	}
+}
+
+template <typename Pred>
+bool
+waitUntil(AdspRuntime *rt, uint32_t ms, Pred done)
+{
+	uint64_t deadline = 0ULL;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	while (!done()) {
+		const uint64_t now = mach_absolute_time();
+		if (now >= deadline) return done();
+		uint64_t leftNs = 0ULL;
+		absolutetime_to_nanoseconds(deadline - now, &leftNs);
+		uint32_t waitMs = (uint32_t)(leftNs / 1000000ULL) + 1U;
+		if (waitMs > 50U) waitMs = 50U;
+		serviceEvents(rt, waitEvents(rt, waitMs));
+	}
+	return true;
+}
+
+/* --- Phase 1: Strictly Read-Only Hardware Survey --- */
+void
+surveyHardware(AdspRuntime *rt)
+{
+	uint32_t bits = 0U;
+	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_APPS, WUJI_ADSP_REMOTE_PID, &rt->part) == QcomSmemOk) {
+		bits |= (1U << 8);
+		static const uint16_t kIds[5] = {
+			WUJI_ADSP_ITEM_SMP2P_IN, WUJI_ADSP_ITEM_SMP2P_OUT,
+			WUJI_ADSP_ITEM_GLINK_DSC, WUJI_ADSP_ITEM_GLINK_TX, WUJI_ADSP_ITEM_GLINK_RX
+		};
+		for (unsigned i = 0U; i < 5U; ++i) {
+			if (findSmemItem(rt, kIds[i], nullptr)) bits |= (1U << i);
+		}
+	}
+	QcomSmemPartition global;
+	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) == QcomSmemOk) {
+		bits |= (1U << 9);
+	}
+	rt->diag.smem_items = bits;
+	rt->diag.slave_bits = -1;
+
+	if (volatile uint8_t *in = findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_IN, nullptr)) {
+		QcomSmp2p view = {};
+		view.in = reinterpret_cast<volatile uint32_t *>(in);
+		view.local_pid  = QCOM_SMEM_HOST_APPS;
+		view.remote_pid = WUJI_ADSP_REMOTE_PID;
+		if (qcom_smp2p_check_in(view.in, QCOM_SMEM_HOST_APPS, WUJI_ADSP_REMOTE_PID) == 0) {
+			const int idx = qcom_smp2p_find_in(&view, "slave-kernel");
+			if (idx >= 0) {
+				rt->slaveBits = qcom_smp2p_in_value(&view, idx);
+				rt->diag.slave_bits = (int32_t)rt->slaveBits;
+			}
+		}
+	}
+
+	const uint32_t up = 0xFFFFU;
+	rt->diag.qmp_status =
+		((rd32(rt->aossW, 0x00U) == 0x4D41494CU) ? (1U << 12) : 0U) |
+		((rd32(rt->aossW, 0x0CU) == up) ? (1U << 8) : 0U) |
+		((rd32(rt->aossW, 0x24U) == up) ? (1U << 9) : 0U) |
+		((rd32(rt->aossW, 0x14U) == up) ? (1U << 10) : 0U) |
+		((rd32(rt->aossW, 0x2CU) == up) ? (1U << 11) : 0U);
+	rt->diag.rsc_drv_id = rd32(rt->rscW, 0x00U);
+	readCrashReason(rt);
+}
+
+bool
+attachIpccIrq(AdspRuntime *rt)
+{
+	if (!armcpu_spi_attach) {
+		setFail(rt, WUJI_ADSP_STATE_DOORBELLS, -ENOSYS);
+		return false;
+	}
+	/* Critical SM8850 IPCC requirement: enable client output in CLIENT_CONFIG (+0x08) */
+	wr32(rt->ipccW, QCOM_IPCC_CLIENT_CONFIG, rd32(rt->ipccW, QCOM_IPCC_CLIENT_CONFIG) | 1U);
+	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P));
+	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP));
+	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
+
+	uint32_t rb = 0U;
+	uint64_t router = 0ULL;
+	IOReturn ir = armcpu_spi_attach(WUJI_IRQ_IPCC_INTID, false, &ipccIrq, rt, &rb, &router);
+	if (ir != kIOReturnSuccess) {
+		setFail(rt, WUJI_ADSP_STATE_DOORBELLS, (int32_t)ir);
+		return false;
+	}
+	return true;
+}
+
+bool
+readCmdDbAndPlan(AdspRuntime *rt)
+{
+	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(WUJI_SZ_CMD_DB));
+	if (!copy) return false;
+
+	Window dbW = {};
+	bool ok = mapWindow(dbW, WUJI_PA_CMD_DB, WUJI_SZ_CMD_DB, kIOMapWriteCombineCache);
+	if (ok) {
+		for (uint64_t i = 0ULL; i < WUJI_SZ_CMD_DB; i += 4ULL) {
+			const uint32_t w = rd32(dbW, i);
+			memcpy(copy + i, &w, 4U);
+		}
+		unmapWindow(dbW);
+		ok = (wuji_adsp_plan_rpmh(copy, WUJI_SZ_CMD_DB, &rt->rpmhPlan) == QcomRpmhOk);
+	}
+	IOFreeData(copy, WUJI_SZ_CMD_DB);
+	return ok;
+}
+
+bool
+sendAossLoadState(AdspRuntime *rt)
+{
+	bool locked = acquireSharedLock(&sm8750_aoss_qmp_owner, 3000U);
+	if (!locked) {
+		setFail(rt, WUJI_ADSP_STATE_LOADSTATE, -EBUSY);
+		return false;
+	}
+
+	qcom_qmp_init(&rt->qmp, reinterpret_cast<volatile uint32_t *>(rt->aossW.va),
+	              0x400U, kickAop, rt);
+	for (int phase = 0; phase < 4 && qcom_qmp_step(&rt->qmp) > 0 && rt->qmp.state != QcomQmpOpen; ++phase) {
+		(void)waitUntil(rt, 1000U, [rt]() {
+			return qcom_qmp_step(&rt->qmp) == QcomQmpOpen || rt->qmp.state < 0;
+		});
+	}
+	rt->diag.qmp_status = (rt->diag.qmp_status & ~0xFFU) | ((uint32_t)rt->qmp.state & 0xFFU);
+
+	bool ok = false;
+	if (rt->qmp.state == QcomQmpOpen) {
+		if (qcom_qmp_send(&rt->qmp, "{class: image, res: load_state, name: adsp, val: on}") == QcomQmpSending) {
+			ok = waitUntil(rt, 1000U, [rt]() {
+				return qcom_qmp_step(&rt->qmp) == QcomQmpOpen;
+			});
+			if (!ok) {
+				qcom_qmp_abandon(&rt->qmp);
+				setFail(rt, WUJI_ADSP_STATE_LOADSTATE, -ETIMEDOUT);
+			}
+		} else {
+			setFail(rt, WUJI_ADSP_STATE_LOADSTATE, -EBUSY);
+		}
+	} else {
+		setFail(rt, WUJI_ADSP_STATE_LOADSTATE, rt->qmp.state);
+	}
+
+	releaseSharedLock(&sm8750_aoss_qmp_owner);
+	return ok;
+}
+
+bool
+coldBootAdsp(AdspRuntime *rt)
+{
+	/* If ADSP is already READY (e.g. warmed by earlier stage), attach directly to GLINK! */
+	if (rt->diag.slave_bits > 0 && ((uint32_t)rt->diag.slave_bits & WUJI_ADSP_SMP2P_READY)) {
+		if (!attachIpccIrq(rt)) return false;
+		setStage(rt, WUJI_ADSP_STATE_READY);
+		return true;
+	}
+
+	/* Heap-allocate FAT16 volume + split image descriptors (zero static __DATA bloat) */
+	struct wuji_fat16_vol *vol = static_cast<struct wuji_fat16_vol *>(IOMallocData(sizeof(*vol)));
+	ModemSplitImage *dtbImg    = static_cast<ModemSplitImage *>(IOMallocData(sizeof(*dtbImg)));
+	ModemSplitImage *adspImg   = static_cast<ModemSplitImage *>(IOMallocData(sizeof(*adspImg)));
+	if (!vol || !dtbImg || !adspImg) {
+		if (adspImg) IOFreeData(adspImg, sizeof(*adspImg));
+		if (dtbImg)  IOFreeData(dtbImg, sizeof(*dtbImg));
+		if (vol)     IOFreeData(vol, sizeof(*vol));
+		setFail(rt, WUJI_ADSP_STATE_FIRMWARE, -ENOMEM);
+		return false;
+	}
+
+	int rc = mountModemFat16(vol);
+	if (rc == 0) rc = openSplitModemImage(vol, "adsp_dtb", dtbImg);
+	if (rc == 0) rc = openSplitModemImage(vol, "adsp", adspImg);
+	if (rc != 0) {
+		setNote(rt, "fw: ", "lun4 modem_a open failed");
+		setFail(rt, WUJI_ADSP_STATE_FIRMWARE, -rc);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+
+	/* Validate carveout bounds BEFORE touching any hardware registers */
+	if (wuji_adsp_validate_dtb_mdt(&dtbImg->mdt) != QcomMdtOk ||
+	    wuji_adsp_validate_adsp_mdt(&adspImg->mdt) != QcomMdtOk) {
+		setNote(rt, "fw: ", "mdt carveout bounds violation");
+		setFail(rt, WUJI_ADSP_STATE_FIRMWARE, -ERANGE);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	rt->diag.adsp_kib = (uint32_t)(adspImg->total_size >> 10);
+	setStage(rt, WUJI_ADSP_STATE_FIRMWARE);
+
+	/* Step 2: Allocate & initialize outbound SMP2P item 429 */
+	rc = allocSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES);
+	volatile uint8_t *p2pOut = (rc == 0) ? findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, nullptr) : nullptr;
+	if (rc != 0 || !p2pOut) {
+		setFail(rt, WUJI_ADSP_STATE_SMP2P, (rc != 0) ? rc : -ENOENT);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	qcom_smp2p_init_out(&rt->p2p, reinterpret_cast<volatile uint32_t *>(p2pOut),
+	                    QCOM_SMEM_HOST_APPS, WUJI_ADSP_REMOTE_PID);
+	rt->stopEntry = qcom_smp2p_add_entry(&rt->p2p, "master-kernel");
+	(void)qcom_smp2p_add_entry(&rt->p2p, "sleepstate");
+	rt->diag.smem_items |= (1U << 1);
+	setStage(rt, WUJI_ADSP_STATE_SMP2P);
+
+	/* Step 3: Attach IPCC GIC SPI 246 (INTID 278) & ring SMP2P doorbell */
+	if (!attachIpccIrq(rt)) {
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	kickSmp2p(rt);
+	setStage(rt, WUJI_ADSP_STATE_DOORBELLS);
+
+	/* Step 4: AOSS QMP load_state = on (GPU-safe CAS lock) */
+	if (!sendAossLoadState(rt)) {
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	setStage(rt, WUJI_ADSP_STATE_LOADSTATE);
+
+	/* Step 5: RPMh proxy rail + BCM votes via polled TCS 1 (GPU & Wi-Fi safe) */
+	if (!readCmdDbAndPlan(rt)) {
+		setFail(rt, WUJI_ADSP_STATE_RAILS, -ENOENT);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	rc = voteProxyRails(rt, rt->rpmhPlan.lcx_max_idx, rt->rpmhPlan.lmx_max_idx, true);
+	if (rc != 0) {
+		setFail(rt, WUJI_ADSP_STATE_RAILS, rc);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	setStage(rt, WUJI_ADSP_STATE_RAILS);
+
+	/* Step 6a: PAS_ID_ADSP_DTB = 36 @ 0xA1380000 (512 KiB) */
+	rc = authenticateHeader(rt, vol, dtbImg, WUJI_PAS_ID_ADSP_DTB, WUJI_PA_ADSP_DTB, WUJI_SZ_ADSP_DTB);
+	if (rc == 0) rc = loadSegments(vol, dtbImg, WUJI_PA_ADSP_DTB, WUJI_SZ_ADSP_DTB);
+	if (rc == 0 && !scmOk(scmPas(rt, QCOM_SCM_PAS_AUTH_AND_RESET,
+	                             qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+	                             WUJI_PAS_ID_ADSP_DTB, 0ULL, 0ULL))) {
+		rc = -3;
+	}
+	if (rc != 0) {
+		setFail(rt, WUJI_ADSP_STATE_DTB, rc);
+		(void)voteProxyRails(rt, 0U, 0U, false);
+		releaseSplitImage(dtbImg);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	setStage(rt, WUJI_ADSP_STATE_DTB);
+
+	/* Step 6b: PAS_ID_ADSP = 1 @ 0xA1400000 (exact 70.00 MiB = 0x04600000) */
+	rc = authenticateHeader(rt, vol, adspImg, WUJI_PAS_ID_ADSP, WUJI_PA_ADSP, WUJI_SZ_ADSP);
+	if (rc == 0) rc = loadSegments(vol, adspImg, WUJI_PA_ADSP, WUJI_SZ_ADSP);
+	if (rc != 0) {
+		setFail(rt, WUJI_ADSP_STATE_LOADED, rc);
+		(void)voteProxyRails(rt, 0U, 0U, false);
+		releaseSplitImage(dtbImg);
+		releaseSplitImage(adspImg);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	setStage(rt, WUJI_ADSP_STATE_LOADED);
+
+	const uint64_t began = mach_absolute_time();
+	if (!scmOk(scmPas(rt, QCOM_SCM_PAS_AUTH_AND_RESET,
+	                  qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+	                  WUJI_PAS_ID_ADSP, 0ULL, 0ULL))) {
+		setFail(rt, WUJI_ADSP_STATE_STARTED, -3);
+		(void)voteProxyRails(rt, 0U, 0U, false);
+		releaseSplitImage(dtbImg);
+		releaseSplitImage(adspImg);
+		IOFreeData(adspImg, sizeof(*adspImg));
+		IOFreeData(dtbImg, sizeof(*dtbImg));
+		IOFreeData(vol, sizeof(*vol));
+		return false;
+	}
+	setStage(rt, WUJI_ADSP_STATE_STARTED);
+
+	/* Step 6c: Wait up to 6 s for SMP2P slave-kernel READY (bit 1) or FATAL (bit 0) */
+	const bool gotState = waitUntil(rt, 6000U, [rt]() {
+		serviceSmp2p(rt);
+		return (rt->slaveBits & (WUJI_ADSP_SMP2P_READY | WUJI_ADSP_SMP2P_FATAL)) != 0U;
+	});
+	uint64_t elapsedNs = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsedNs);
+	rt->diag.ready_ms = (uint32_t)(elapsedNs / 1000000ULL);
+
+	/* Free firmware buffers immediately once authenticated */
+	releaseSplitImage(dtbImg);
+	releaseSplitImage(adspImg);
+	IOFreeData(adspImg, sizeof(*adspImg));
+	IOFreeData(dtbImg, sizeof(*dtbImg));
+	IOFreeData(vol, sizeof(*vol));
+
+	if (!gotState || (rt->slaveBits & WUJI_ADSP_SMP2P_FATAL)) {
+		readCrashReason(rt);
+		setFail(rt, WUJI_ADSP_STATE_READY, gotState ? -EIO : -ETIMEDOUT);
+		if (!rt->handedOver) {
+			(void)voteProxyRails(rt, 0U, 0U, false);
+		}
+		/* Intentionally skip PAS_SHUTDOWN during bring-up so SMEM crash item stays intact */
+		return false;
+	}
+
+	setStage(rt, WUJI_ADSP_STATE_READY);
+	wuji_boot_log("wuji: adsp: PAS 36+1 booted READY in %u ms (slave=0x%x)\r\n",
+	              rt->diag.ready_ms, rt->slaveBits);
+	return true;
+}
+
+bool
+startGlink(AdspRuntime *rt)
+{
+	int rc = allocSmemItem(rt, WUJI_ADSP_ITEM_GLINK_DSC, 32U);
+	if (rc == 0) rc = allocSmemItem(rt, WUJI_ADSP_ITEM_GLINK_TX, WUJI_ADSP_GLINK_FIFO_SZ);
+	uint32_t txSize = 0U;
+	volatile uint8_t *desc = findSmemItem(rt, WUJI_ADSP_ITEM_GLINK_DSC, nullptr);
+	volatile uint8_t *txf  = findSmemItem(rt, WUJI_ADSP_ITEM_GLINK_TX, &txSize);
+	if (rc != 0 || !desc || !txf || txSize == 0U) {
+		setFail(rt, WUJI_ADSP_STATE_GLINK, (rc != 0) ? rc : -ENOENT);
+		return false;
+	}
+	rt->diag.smem_items |= (1U << 2) | (1U << 3);
+
+	volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
+	const QcomGlinkFifo tx = { &d[1], &d[0], txf, txSize };
+	const QcomGlinkFifo rx = { &d[3], &d[2], nullptr, 0U };
+	qcom_glink_init(&rt->glink, tx, rx, kickGlink, rt);
+	rt->glinkStarted = true;
+	applyClients(rt);
+	serviceGlink(rt);
+	return true;
+}
+
+void
+adspThread(void *arg, wait_result_t)
+{
+	AdspRuntime *rt = static_cast<AdspRuntime *>(arg);
+	thread_set_thread_name(current_thread(), "wuji-adsp");
+
+	if (!mapWindow(rt->smemW, WUJI_PA_SMEM, WUJI_SZ_SMEM, kIOMapWriteCombineCache) ||
+	    !mapWindow(rt->mutexW, WUJI_PA_TCSR_MUTEX3, 0x1000ULL) ||
+	    !mapWindow(rt->ipccW, WUJI_PA_IPCC, 0x1000ULL) ||
+	    !mapWindow(rt->aossW, WUJI_PA_AOSS_QMP, 0x1000ULL) ||
+	    !mapWindow(rt->rscW, WUJI_PA_RSC_DRV2, 0x10000ULL)) {
+		setFail(rt, WUJI_ADSP_STATE_MAPPED, -ENOMEM);
+		return;
+	}
+
+	rt->smem.base = rt->smemW.va;
+	rt->smem.size = (uint32_t)WUJI_SZ_SMEM;
+	rt->rscLayout = qcom_rsc_layout(rd32(rt->rscW, 0x00U));
+	setStage(rt, WUJI_ADSP_STATE_MAPPED);
+
+	surveyHardware(rt);
+	setStage(rt, WUJI_ADSP_STATE_SURVEYED);
+
+	if (rt->policy.read_only || !rt->policy.boot_pas) {
+		wuji_boot_log("wuji: adsp: read-only survey done (items=0x%x slave=%d qmp=0x%x rsc=0x%x)\r\n",
+		              rt->diag.smem_items, rt->diag.slave_bits, rt->diag.qmp_status, rt->diag.rsc_drv_id);
+		return;
+	}
+
+	if (!coldBootAdsp(rt) || !startGlink(rt)) {
+		wuji_boot_log("wuji: adsp: boot failed stage=%d err=%d scm=(%lld,0x%llx) %s\r\n",
+		              rt->diag.stage, rt->diag.last_err,
+		              (long long)rt->diag.last_scm_x0,
+		              (unsigned long long)rt->diag.last_scm_x1,
+		              rt->diag.note);
+		return;
+	}
+
+	/* Event-driven GLINK/SMP2P service loop */
+	for (;;) {
+		bool pending = false;
+		const uint32_t count = __atomic_load_n(&rt->clientCount, __ATOMIC_ACQUIRE);
+		for (uint32_t i = 0U; i < count; ++i) {
+			if (rt->clients[i] && rt->clients[i]->count > 0U) {
+				pending = true;
+				break;
+			}
+		}
+		const uint32_t timeoutMs = (!rt->glink.version_agreed || pending) ? 100U : 3600U * 1000U;
+		uint32_t ev = waitEvents(rt, timeoutMs);
+		if (pending || !rt->glink.version_agreed) ev |= kEvSend;
+		serviceEvents(rt, ev);
+	}
+}
+
+} /* namespace */
+
+extern "C" void
+wuji_adsp_start(void)
+{
+	uint32_t adspArg = 0U;
+	if (!PE_parse_boot_argn("wuji-adsp", &adspArg, sizeof(adspArg)) || adspArg == 0U) {
+		return; /* Strictly inert when wuji-adsp=0 or unset */
+	}
+	uint32_t roArg = 0U;
+	bool hasRo = PE_parse_boot_argn("wuji-adsp-ro", &roArg, sizeof(roArg)) != 0;
+	uint32_t snsArg = 0U;
+	bool hasSns = PE_parse_boot_argn("wuji-sns", &snsArg, sizeof(snsArg)) != 0;
+
+	if (__atomic_exchange_n(&gStartOnce, 1U, __ATOMIC_ACQ_REL) != 0U) {
+		return;
+	}
+
+	AdspRuntime *rt = ensureRuntime();
+	if (!rt) return;
+
+	rt->policy = wuji_adsp_resolve_policy(adspArg, hasRo, roArg, hasSns, snsArg);
+	if (!rt->policy.enabled) return;
+
+	thread_t th = nullptr;
+	if (kernel_thread_start(adspThread, rt, &th) != KERN_SUCCESS) {
+		setFail(rt, WUJI_ADSP_STATE_MAPPED, -EAGAIN);
+		return;
+	}
+	thread_deallocate(th);
+}
+
+extern "C" int32_t
+wuji_adsp_state(void)
+{
+	AdspRuntime *rt = (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) == 2U) ? gRt : nullptr;
+	return rt ? __atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE) : (int32_t)WUJI_ADSP_STATE_OFF;
+}
+
+extern "C" bool
+wuji_adsp_is_ready(void)
+{
+	return wuji_adsp_state() >= (int32_t)WUJI_ADSP_STATE_GLINK;
+}
+
+extern "C" int
+wuji_adsp_wait_ready(uint32_t timeout_ms)
+{
+	AdspRuntime *rt = (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) == 2U) ? gRt : nullptr;
+	if (!rt) return -ENODEV;
+
+	uint64_t deadline = 0ULL;
+	clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+	for (;;) {
+		const int32_t st = __atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE);
+		if (st >= (int32_t)WUJI_ADSP_STATE_GLINK) return 0;
+		if (st < 0) return (rt->diag.last_err < 0) ? rt->diag.last_err : -EIO;
+		const uint64_t now = mach_absolute_time();
+		if (now >= deadline) return -ETIMEDOUT;
+		uint64_t leftNs = 0ULL;
+		absolutetime_to_nanoseconds(deadline - now, &leftNs);
+		uint32_t waitMs = (uint32_t)(leftNs / 1000000ULL) + 1U;
+		if (waitMs > 200U) waitMs = 200U;
+		assert_wait_timeout((event_t)&rt->readySignal, THREAD_UNINT, waitMs, kMillisecondScale);
+		if (__atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE) >= (int32_t)WUJI_ADSP_STATE_GLINK ||
+		    __atomic_load_n(&rt->diag.stage, __ATOMIC_ACQUIRE) < 0) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+	}
+}
+
+extern "C" WujiAdspChannel *
+wuji_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count,
+                  int initiator, const WujiAdspClient *client, void *ctx)
+{
+	if (!name || !name[0] || !client || intent_size == 0U ||
+	    intent_count == 0U || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS) {
+		return nullptr;
+	}
+	AdspRuntime *rt = ensureRuntime();
+	if (!rt || !gLock) return nullptr;
+
+	const size_t storageBytes = (size_t)intent_size * (size_t)intent_count;
+	WujiAdspChannel *c = static_cast<WujiAdspChannel *>(IOMallocData(sizeof(WujiAdspChannel)));
+	uint8_t *storage   = static_cast<uint8_t *>(IOMallocData(storageBytes));
+	QueuedMsg *queue   = static_cast<QueuedMsg *>(IOMallocData(sizeof(QueuedMsg) * kQueueSlots));
+	if (!c || !storage || !queue) {
+		if (queue)   IOFreeData(queue, sizeof(QueuedMsg) * kQueueSlots);
+		if (storage) IOFreeData(storage, storageBytes);
+		if (c)       IOFreeData(c, sizeof(WujiAdspChannel));
+		return nullptr;
+	}
+	bzero(c, sizeof(*c));
+	strlcpy(c->name, name, sizeof(c->name));
+	c->intent_size  = intent_size;
+	c->intent_count = intent_count;
+	c->initiator    = initiator ? 1 : 0;
+	c->client       = *client;
+	c->context      = ctx;
+	c->storage      = storage;
+	c->queue        = queue;
+
+	bool ok = false;
+	IOLockLock(gLock);
+	const uint32_t idx = rt->clientCount;
+	if (idx < WUJI_ADSP_MAX_CHANNELS) {
+		rt->clients[idx] = c;
+		__atomic_store_n(&rt->clientCount, idx + 1U, __ATOMIC_RELEASE);
+		ok = true;
+	}
+	IOLockUnlock(gLock);
+
+	if (!ok) {
+		IOFreeData(queue, sizeof(QueuedMsg) * kQueueSlots);
+		IOFreeData(storage, storageBytes);
+		IOFreeData(c, sizeof(WujiAdspChannel));
+		return nullptr;
+	}
+
+	wakeThread(rt, kEvSend);
+	return c;
+}
+
+extern "C" int
+wuji_adsp_send(WujiAdspChannel *channel, const void *data, uint32_t length)
+{
+	if (!channel || !data || length == 0U) return -2;
+	if (length > WUJI_ADSP_MAX_MESSAGE) return -1;
+	AdspRuntime *rt = (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) == 2U) ? gRt : nullptr;
+	if (!rt || !gLock) return -2;
+
+	IOLockLock(gLock);
+	if (channel->count >= kQueueSlots) {
+		IOLockUnlock(gLock);
+		return -1;
+	}
+	QueuedMsg &slot = channel->queue[(channel->head + channel->count) % kQueueSlots];
+	memcpy(slot.data, data, length);
+	slot.length = length;
+	channel->count++;
+	IOLockUnlock(gLock);
+
+	wakeThread(rt, kEvSend);
+	return 0;
+}
+
+extern "C" bool
+wuji_adsp_channel_is_up(const WujiAdspChannel *channel)
+{
+	return channel && (__atomic_load_n(&channel->up, __ATOMIC_ACQUIRE) != 0U);
+}
+
+extern "C" void
+wuji_adsp_get_diag(struct wuji_adsp_diag *out)
+{
+	if (!out) return;
+	bzero(out, sizeof(*out));
+	AdspRuntime *rt = (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) == 2U) ? gRt : nullptr;
+	if (!rt) {
+		out->slave_bits = -1;
+		return;
+	}
+	*out = rt->diag;
+}
+
+extern "C" size_t
+wuji_adsp_format_status(char *buf, size_t cap)
+{
+	if (!buf || cap == 0U) return 0U;
+	struct wuji_adsp_diag d;
+	wuji_adsp_get_diag(&d);
+	int n = snprintf(
+		buf, cap,
+		"ADSP: stage=%d err=%d ipcc=%u slave=0x%x smem=0x%x qmp=0x%x rsc=0x%x "
+		"fw=%uKiB ready=%ums glink=(rx=%u,tx=%u,fl=0x%x,unk=%u) scm=(%lld,0x%llx) votes=0x%x%s%s",
+		(int)d.stage, (int)d.last_err, (unsigned)d.ipcc_irqs, (unsigned)d.slave_bits,
+		(unsigned)d.smem_items, (unsigned)d.qmp_status, (unsigned)d.rsc_drv_id,
+		(unsigned)d.adsp_kib, (unsigned)d.ready_ms,
+		(unsigned)d.glink_rx, (unsigned)d.glink_tx, (unsigned)d.glink_flags, (unsigned)d.unknown_opens,
+		(long long)d.last_scm_x0, (unsigned long long)d.last_scm_x1,
+		(unsigned)d.rpmh_votes,
+		d.note[0] ? " " : "", d.note);
+	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+}

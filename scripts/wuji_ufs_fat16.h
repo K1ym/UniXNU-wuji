@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Legion Y700 Wuji (TB324ZC / SM8850) strictly read-only UFS LUN 4
- * GPT + FAT16 + VFAT LFN firmware loader for WCN7860 (Peach, 17cb:110e).
+ * GPT + FAT12/FAT16 + VFAT LFN firmware loader for WCN7860 (Peach Wi-Fi
+ * modem_a FAT16 & Brahma Bluetooth bluetooth_a FAT12).
  *
  * Pure freestanding C11, zero heap allocations, zero write paths.
  * Host-tested under ASan+UBSan against synthetic edge cases and stock
- * Wuji gpt_main4.bin + modem_a.img.
+ * Wuji gpt_main4.bin + modem_a.img + bluetooth_a.img.
  */
 #ifndef WUJI_UFS_FAT16_H
 #define WUJI_UFS_FAT16_H
@@ -67,7 +68,7 @@ struct wuji_fat16_vol {
 	uint32_t           sector_bytes;     /* FAT16 BPB bytes/sector (512..4096) */
 	uint32_t           cluster_bytes;    /* sector_bytes * sectors_per_cluster */
 	uint32_t           root_entries;
-	uint32_t           clusters;         /* Number of data clusters (4085..65524 for FAT16) */
+	uint32_t           clusters;         /* Data clusters (1..4084 FAT12, 4085..65524 FAT16) */
 	uint64_t           fat_offset;       /* Byte offset from partition start */
 	uint64_t           fat_bytes;
 	uint64_t           root_offset;      /* Byte offset from partition start */
@@ -78,6 +79,7 @@ struct wuji_fat16_vol {
 	uint64_t           cached_fat_lba;   /* Cached FAT backing block LBA (relative to partition) */
 	uint8_t            block_buf[WUJI_FAT16_MAX_SECTOR_BYTES];
 	uint8_t            fat_buf[WUJI_FAT16_MAX_SECTOR_BYTES];
+	bool               is_fat12;
 	bool               mounted;
 };
 
@@ -124,13 +126,36 @@ int wuji_fat16_read(struct wuji_fat16_vol *vol, const struct wuji_fat16_file *fi
                     uint64_t offset, void *dst, size_t len);
 
 /*
- * High-level allowlisted firmware reader: verifies `wuji_fat16_path_allowed(path)`,
+ * High-level allowlisted Wi-Fi firmware reader: verifies `wuji_fat16_path_allowed(path)`,
  * opens the file, writes its exact byte length to `*size_out`, and if `dst != NULL`
  * reads the entire file (failing with WUJI_FAT16_ERR_RANGE if `dst_cap < file.size`).
  * Pass `dst == NULL, dst_cap == 0` to query the exact file size before allocating.
  */
 int wuji_fat16_read_file(struct wuji_fat16_vol *vol, const char *path,
                          void *dst, size_t dst_cap, size_t *size_out);
+
+/*
+ * Strictly allowlist only WCN7860 Brahma Bluetooth firmware paths under
+ * bluetooth_a:/image/:
+ *   - image/brhbtfw<XX>.tlv | image/brhbtfw<XX>.mbn | image/brhbtfw<XX>.ver
+ *   - image/brhbtnv<XX>.bin | image/brhbtnv<XX>.b<hex2..4>
+ */
+bool wuji_fat_bt_path_allowed(const char *path);
+
+/*
+ * Map a QcaBluetooth / Linux btqca.c firmware request (e.g. "qca/hmtbtfw20.tlv",
+ * "qca/hmtnv20.bin", "qca/hmtnv20.b34") to its allowlisted Wuji bluetooth_a
+ * FAT12 path ("image/brhbtfw20.tlv", "image/brhbtnv20.bin", "image/brhbtnv20.b34").
+ * Also accepts already-mapped allowlisted "image/brhbt*" paths.
+ */
+bool wuji_fat_map_qca_bt_fw(const char *req, char *out_path, size_t out_cap);
+
+/*
+ * High-level allowlisted Bluetooth firmware reader for LUN 4 bluetooth_a (FAT12).
+ * Enforces `wuji_fat_bt_path_allowed(path)` and a 4 MiB ceiling.
+ */
+int wuji_fat_bt_read_file(struct wuji_fat16_vol *vol, const char *path,
+                          void *dst, size_t dst_cap, size_t *size_out);
 
 #ifdef __cplusplus
 }

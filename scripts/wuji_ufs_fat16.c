@@ -338,12 +338,15 @@ wuji_fat16_mount(struct wuji_fat16_vol *vol,
 
 	uint64_t data_sectors = (uint64_t)total_sectors - data_sector;
 	uint64_t clusters     = data_sectors / spc;
-	/* FAT specification: FAT16 strictly has 4085 <= clusters < 65525 */
-	if (clusters < 4085ULL || clusters >= 65525ULL) {
+	/* FAT specification: FAT12 has 1 <= clusters < 4085; FAT16 has 4085 <= clusters < 65525 */
+	if (clusters == 0ULL || clusters >= 65525ULL) {
 		return WUJI_FAT16_ERR_BAD_FS;
 	}
+	bool is_fat12 = (clusters < 4085ULL);
 	uint64_t fat_bytes = (uint64_t)fat16_sz * (uint64_t)bps;
-	if ((clusters + 2ULL) * 2ULL > fat_bytes) {
+	uint64_t need_fat_bytes = is_fat12 ? (((clusters + 2ULL) * 3ULL + 1ULL) / 2ULL)
+	                                   : ((clusters + 2ULL) * 2ULL);
+	if (need_fat_bytes > fat_bytes) {
 		return WUJI_FAT16_ERR_BAD_FS;
 	}
 	if ((uint64_t)bps * (uint64_t)spc > (1024ULL * 1024ULL)) {
@@ -359,6 +362,7 @@ wuji_fat16_mount(struct wuji_fat16_vol *vol,
 	vol->root_offset   = ((uint64_t)rsvd + fat_sectors) * (uint64_t)bps;
 	vol->root_bytes    = root_bytes;
 	vol->data_offset   = data_sector * (uint64_t)bps;
+	vol->is_fat12      = is_fat12;
 	vol->mounted       = true;
 	return WUJI_FAT16_OK;
 }
@@ -382,6 +386,24 @@ fat16_next_cluster(struct wuji_fat16_vol *vol, uint32_t c, uint32_t *next_out)
 		return WUJI_FAT16_ERR_DAMAGED;
 	}
 	uint8_t raw[2];
+	if (vol->is_fat12) {
+		uint64_t off = (uint64_t)c + ((uint64_t)c >> 1);
+		if (off + 2ULL > vol->fat_bytes) {
+			return WUJI_FAT16_ERR_DAMAGED;
+		}
+		int rc = part_read_bytes(vol, vol->fat_offset + off, raw, 2U, true);
+		if (rc != WUJI_FAT16_OK) {
+			return rc;
+		}
+		uint16_t raw16 = rd_le16(raw);
+		uint16_t val   = (c & 1U) ? (uint16_t)(raw16 >> 4) : (uint16_t)(raw16 & 0x0FFFU);
+		if (val == 0x0FF7U || val == 0x0000U || val == 0x0001U) {
+			return WUJI_FAT16_ERR_DAMAGED;
+		}
+		/* Normalize FAT12 EOF (0xFF8..0xFFF) to canonical 0xFFF8U sentinel */
+		*next_out = (val >= 0x0FF8U) ? 0xFFF8U : (uint32_t)val;
+		return WUJI_FAT16_OK;
+	}
 	int rc = part_read_bytes(vol, vol->fat_offset + (uint64_t)c * 2ULL, raw, 2U, true);
 	if (rc != WUJI_FAT16_OK) {
 		return rc;
@@ -783,6 +805,8 @@ wuji_fat16_path_allowed(const char *path)
 		"image/peach/regdb.bin",
 		"image/peach/bdwlan.elf",
 		"image/peach/Data20.msc",
+		"image/adsp.mdt",
+		"image/adsp_dtb.mdt",
 	};
 	if (!path || path[0] == '\0' || path[0] == '/' || has_dotdot(path)) {
 		return false;
@@ -795,19 +819,56 @@ wuji_fat16_path_allowed(const char *path)
 	/* Allow image/peach/bdwlan.e01 .. image/peach/bdwlan.eff */
 	static const char kBdfPrefix[] = "image/peach/bdwlan.e";
 	const size_t plen = sizeof(kBdfPrefix) - 1U;
-	if (strlen(path) == plen + 2U) {
+	const size_t path_len = strlen(path);
+	if (path_len == plen + 2U) {
+		bool match = true;
 		for (size_t i = 0; i < plen; ++i) {
 			if (ascii_lower(path[i]) != kBdfPrefix[i]) {
-				return false;
+				match = false;
+				break;
 			}
 		}
-		int hi = hex_digit(path[plen]);
-		int lo = hex_digit(path[plen + 1U]);
-		if (hi < 0 || lo < 0) {
-			return false;
+		if (match) {
+			int hi = hex_digit(path[plen]);
+			int lo = hex_digit(path[plen + 1U]);
+			if (hi >= 0 && lo >= 0) {
+				int val = (hi << 4) | lo;
+				return val >= 0x01 && val <= 0xFF;
+			}
 		}
-		int val = (hi << 4) | lo;
-		return val >= 0x01 && val <= 0xFF;
+	}
+	/* Allow strictly image/adsp.b00 .. image/adsp.b99 (decimal 2-digit split segments) */
+	static const char kAdspSegPrefix[] = "image/adsp.b";
+	const size_t alen = sizeof(kAdspSegPrefix) - 1U;
+	if (path_len == alen + 2U) {
+		bool match = true;
+		for (size_t i = 0; i < alen; ++i) {
+			if (ascii_lower(path[i]) != kAdspSegPrefix[i]) {
+				match = false;
+				break;
+			}
+		}
+		if (match &&
+		    path[alen] >= '0' && path[alen] <= '9' &&
+		    path[alen + 1U] >= '0' && path[alen + 1U] <= '9') {
+			return true;
+		}
+	}
+	/* Allow strictly image/adsp_dtb.b00 .. image/adsp_dtb.b09 */
+	static const char kAdspDtbPrefix[] = "image/adsp_dtb.b";
+	const size_t dlen = sizeof(kAdspDtbPrefix) - 1U;
+	if (path_len == dlen + 2U) {
+		bool match = true;
+		for (size_t i = 0; i < dlen; ++i) {
+			if (ascii_lower(path[i]) != kAdspDtbPrefix[i]) {
+				match = false;
+				break;
+			}
+		}
+		if (match && path[dlen] == '0' &&
+		    path[dlen + 1U] >= '0' && path[dlen + 1U] <= '9') {
+			return true;
+		}
 	}
 	return false;
 }
@@ -904,6 +965,169 @@ wuji_fat16_read_file(struct wuji_fat16_vol *vol, const char *path,
 		return WUJI_FAT16_ERR_IS_DIR;
 	}
 	if (f.size == 0U || f.size > WUJI_FAT16_MAX_FILE_BYTES) {
+		return WUJI_FAT16_ERR_TOO_BIG;
+	}
+	*size_out = f.size;
+	if (dst == NULL) {
+		return dst_cap == 0U ? WUJI_FAT16_OK : WUJI_FAT16_ERR_ARG;
+	}
+	if (dst_cap < f.size) {
+		return WUJI_FAT16_ERR_RANGE;
+	}
+	return wuji_fat16_read(vol, &f, 0ULL, dst, f.size);
+}
+
+/* ---- WCN7860 Brahma Bluetooth Firmware Allowlist & QcaBluetooth Key Mapping ---- */
+
+static bool
+has_prefix_ci(const char *s, const char *prefix, size_t plen)
+{
+	for (size_t i = 0U; i < plen; ++i) {
+		if (s[i] == '\0' || ascii_lower(s[i]) != ascii_lower(prefix[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+bt_ext_hex_ok(const char *ext)
+{
+	/* Matches ".b<hex2..4>" (e.g. .b34, .b2e, .b0234) */
+	if (!ext || ext[0] != '.' || ascii_lower(ext[1]) != 'b') {
+		return false;
+	}
+	size_t n = strlen(ext + 2);
+	if (n < 2U || n > 4U) {
+		return false;
+	}
+	for (size_t i = 0U; i < n; ++i) {
+		if (hex_digit(ext[2U + i]) < 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+wuji_fat_bt_path_allowed(const char *path)
+{
+	static const char kDir[] = "image/";
+	if (!path || path[0] == '\0' || path[0] == '/' || has_dotdot(path)) {
+		return false;
+	}
+	if (!has_prefix_ci(path, kDir, sizeof(kDir) - 1U)) {
+		return false;
+	}
+	const char *base = path + (sizeof(kDir) - 1U);
+	/* Reject nested subdirectories under image/ */
+	for (const char *p = base; *p != '\0'; ++p) {
+		if (*p == '/' || *p == '\\') {
+			return false;
+		}
+	}
+	/* Allow image/brhbtfw<XX>.(tlv|mbn|ver) */
+	if (has_prefix_ci(base, "brhbtfw", 7U) && strlen(base) == 13U &&
+	    hex_digit(base[7]) >= 0 && hex_digit(base[8]) >= 0) {
+		return streq_ci(base + 9, ".tlv") ||
+		       streq_ci(base + 9, ".mbn") ||
+		       streq_ci(base + 9, ".ver");
+	}
+	/* Allow image/brhbtnv<XX>.bin or image/brhbtnv<XX>.b<hex2..4> */
+	if (has_prefix_ci(base, "brhbtnv", 7U) && strlen(base) >= 13U &&
+	    hex_digit(base[7]) >= 0 && hex_digit(base[8]) >= 0) {
+		return streq_ci(base + 9, ".bin") || bt_ext_hex_ok(base + 9);
+	}
+	return false;
+}
+
+bool
+wuji_fat_map_qca_bt_fw(const char *req, char *out_path, size_t out_cap)
+{
+	if (!req || !req[0] || !out_path || out_cap < 24U || has_dotdot(req)) {
+		return false;
+	}
+	/* Direct allowlisted image/brhbt* path: normalize to lowercase */
+	if (wuji_fat_bt_path_allowed(req)) {
+		size_t n = strlen(req);
+		if (n + 1U > out_cap) {
+			return false;
+		}
+		for (size_t i = 0U; i < n; ++i) {
+			out_path[i] = ascii_lower(req[i]);
+		}
+		out_path[n] = '\0';
+		return true;
+	}
+	/* Translate QcaBluetooth / Linux btqca.c WCN7850 paths ("qca/hmt*") -> "image/brh*" */
+	const char *base = req;
+	if (has_prefix_ci(req, "qca/", 4U)) {
+		base = req + 4;
+	}
+	for (const char *p = base; *p != '\0'; ++p) {
+		if (*p == '/' || *p == '\\') {
+			return false;
+		}
+	}
+
+	char buf[32];
+	/* qca/hmtbtfw<XX>.tlv|.mbn -> image/brhbtfw<XX>.tlv|.mbn */
+	if (has_prefix_ci(base, "hmtbtfw", 7U) && strlen(base) == 13U &&
+	    hex_digit(base[7]) >= 0 && hex_digit(base[8]) >= 0 &&
+	    (streq_ci(base + 9, ".tlv") || streq_ci(base + 9, ".mbn"))) {
+		memcpy(buf, "image/brhbtfw", 13U);
+		buf[13] = ascii_lower(base[7]);
+		buf[14] = ascii_lower(base[8]);
+		buf[15] = '.';
+		buf[16] = ascii_lower(base[10]);
+		buf[17] = ascii_lower(base[11]);
+		buf[18] = ascii_lower(base[12]);
+		buf[19] = '\0';
+		return copy_path(buf, out_path, out_cap);
+	}
+	/* qca/hmtnv<XX>.bin|.b<hex2..4> -> image/brhbtnv<XX>.bin|.b<hex2..4> */
+	if (has_prefix_ci(base, "hmtnv", 5U) && strlen(base) >= 11U &&
+	    hex_digit(base[5]) >= 0 && hex_digit(base[6]) >= 0) {
+		const char *ext = base + 7;
+		if (!streq_ci(ext, ".bin") && !bt_ext_hex_ok(ext)) {
+			return false;
+		}
+		size_t ext_len = strlen(ext);
+		if (15U + ext_len + 1U > sizeof(buf)) {
+			return false;
+		}
+		memcpy(buf, "image/brhbtnv", 13U);
+		buf[13] = ascii_lower(base[5]);
+		buf[14] = ascii_lower(base[6]);
+		for (size_t i = 0U; i < ext_len; ++i) {
+			buf[15U + i] = ascii_lower(ext[i]);
+		}
+		buf[15U + ext_len] = '\0';
+		return copy_path(buf, out_path, out_cap);
+	}
+	return false;
+}
+
+int
+wuji_fat_bt_read_file(struct wuji_fat16_vol *vol, const char *path,
+                      void *dst, size_t dst_cap, size_t *size_out)
+{
+	static const uint32_t kMaxBtFwBytes = 4U * 1024U * 1024U;
+	if (!vol || !vol->mounted || !path || !size_out) {
+		return WUJI_FAT16_ERR_ARG;
+	}
+	if (!wuji_fat_bt_path_allowed(path)) {
+		return WUJI_FAT16_ERR_DENIED;
+	}
+	struct wuji_fat16_file f;
+	int rc = wuji_fat16_open(vol, path, &f);
+	if (rc != WUJI_FAT16_OK) {
+		return rc;
+	}
+	if (f.is_dir) {
+		return WUJI_FAT16_ERR_IS_DIR;
+	}
+	if (f.size == 0U || f.size > kMaxBtFwBytes) {
 		return WUJI_FAT16_ERR_TOO_BIG;
 	}
 	*size_out = f.size;

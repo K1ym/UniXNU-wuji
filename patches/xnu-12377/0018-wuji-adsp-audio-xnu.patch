@@ -1,0 +1,72 @@
+Hexagon ADSP + SMEM/cmd-db + AudioReach DMA Normal-NC pmap & CoreAudio HAL overlay
+for Lenovo Legion Y700 Wuji (TB324ZC / SM8850 qcom,canoe, iPadOS 27.0.1 24A446):
+  1. osfmk/arm/pmap/pmap.c: map SM8850 low-4GB carveouts outside gDramBase as
+     Normal Non-Cacheable (CACHE_ATTRINDX_WRITECOMB) instead of Device memory when
+     mapped with PMAP_MAP_BD_WCOMB / VM_WIMG_WCOMB:
+       - 0x81C60000..0x81F00000: AOP cmd-db (128 KiB) + Qualcomm SMEM (2 MiB @ 0x81D00000)
+       - 0xA1380000..0xA5A00000: q6_adsp_dtb (512 KiB @ 0xA1380000) + adspslpi (70 MiB @ 0xA1400000)
+       - 0xB0000000..0xB8000000: WCN7860 Wi-Fi DMA arena (from 0016)
+       - 0xD0000000..0xD0100000: AudioReach GPR DMA ring (64 KiB @ 0xD0000000)
+  2. bsd/kern/kern_exec.c: when boot-arg wuji-audio >= 2, mount /private/var/ngpu/audio
+     onto /System/Library/Audio/Plug-Ins/HAL so coreaudiod/audiomxd loads ShengAudio.driver
+     alongside preserved system plugins (BTAudioHALPlugin.driver).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index dbbced6..c43acf9 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8744,6 +8744,20 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		printf("[wuji-wifi] xpc=%d/%d bin=%d/%d\n",
+ 		    wifi_cache_stage, wifi_cache_status, wifi_bin_stage, wifi_bin_status);
+ 	}
++	/* Wuji Audio CoreAudio HAL (wuji-audio >= 2): mount ShengAudio.driver next to system HAL plugins. */
++	uint32_t wuji_audio_mode = 0;
++	PE_parse_boot_argn("wuji-audio", &wuji_audio_mode, sizeof(wuji_audio_mode));
++	if (wuji_audio_mode >= 2) {
++		static const char audio_source[] = "/private/var/ngpu/audio";
++		static const char audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++		static volatile int wuji_audio_hal_stage, wuji_audio_hal_status;
++		native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source),
++		    audio_point, sizeof(audio_point),
++		    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver",
++		    "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
++		    &wuji_audio_hal_stage, &wuji_audio_hal_status);
++		printf("[wuji-audio] hal=%d/%d\n", wuji_audio_hal_stage, wuji_audio_hal_status);
++	}
+ 	/* AppSync uses owner-signed copies at the original service paths. Mount
+ 	 * the adapter first so a missing library cannot hide a system executable. */
+ 	uint32_t appsync_enabled = 0;
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index b6b495a..8bbf13c 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1999,8 +1999,12 @@ pmap_map_bd_with_options(
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		/* SM8850 Wi-Fi DMA arena (0xB0000000..0xB8000000) is low DDR outside gDramBase: Normal-NC, not Device. */
+-		if (is_dram_addr(start) || (start >= 0xb0000000ULL && end <= 0xb8000000ULL)) {
++		/* SM8850 low-DDR carveouts outside gDramBase (cmd-db/SMEM, ADSP DTB+image, Wi-Fi DMA, AudioReach DMA): Normal-NC, not Device. */
++		if (is_dram_addr(start) ||
++		    (start >= 0x81c60000ULL && end <= 0x81f00000ULL) ||
++		    (start >= 0xa1380000ULL && end <= 0xa5a00000ULL) ||
++		    (start >= 0xb0000000ULL && end <= 0xb8000000ULL) ||
++		    (start >= 0xd0000000ULL && end <= 0xd0100000ULL)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6102,8 +6106,12 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		/* DRAM outside the gDramBase window (more than one physical range, plus SM8850 Wi-Fi DMA 0xB0000000..0xB8000000) is Normal-NC, not Device. */
+-		if (is_dram_addr(pa) || pa_valid(pa) || (pa >= 0xb0000000ULL && pa < 0xb8000000ULL)) {
++		/* DRAM outside gDramBase (managed ranges plus SM8850 cmd-db/SMEM, ADSP DTB+image, Wi-Fi DMA, AudioReach DMA) is Normal-NC, not Device. */
++		if (is_dram_addr(pa) || pa_valid(pa) ||
++		    (pa >= 0x81c60000ULL && pa < 0x81f00000ULL) ||
++		    (pa >= 0xa1380000ULL && pa < 0xa5a00000ULL) ||
++		    (pa >= 0xb0000000ULL && pa < 0xb8000000ULL) ||
++		    (pa >= 0xd0000000ULL && pa < 0xd0100000ULL)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS

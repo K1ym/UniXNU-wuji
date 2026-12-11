@@ -1,0 +1,70 @@
+WCN7860 (Peach/Brahma) Bluetooth native iPadOS 27 (24A446) XNU overlay mounts
+for Lenovo Legion Y700 Wuji:
+  1. Decouple /private/var/ngpu/xpc -> /System/Library/xpc from Wi-Fi-only gating
+     so com.apple.BlueTool launchd overrides load when wuji-bt >= 3 (or bluetooth=1)
+     even when testing Bluetooth standalone with wuji-wifi=0.
+  2. When wuji-bt >= 3 (or bluetooth=1), mount /private/var/ngpu/bluetooth-lib
+     over /usr/lib first (verifying /usr/lib/dyld + /usr/lib/QcaBTType0.dylib),
+     and only if stage == 5 && status == 0 mount /private/var/ngpu/bluetooth-bin
+     over /usr/sbin (verifying /usr/sbin/notifyd + /usr/sbin/QcaBluetooth.runtime),
+     before AppSync.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index c43acf9..40d561d 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8724,17 +8724,26 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
+-	/* WCN7860 Stage 2b (wuji-wifi >= 3): overlay launchd.plist cache and
+-	 * unixnu-wpa_supplicant before AppSync so /usr/libexec union layers stack. */
++	/* WCN7860 Wi-Fi (wuji-wifi >= 3) & Bluetooth (wuji-bt >= 3 || bluetooth == 1):
++	 * overlay shared launchd.plist cache, wifi-bin, and bluetooth-lib/bluetooth-bin
++	 * before AppSync so union layers stack cleanly in standalone or combined boots. */
+ 	uint32_t wuji_wifi_mode = 0;
++	uint32_t wuji_bt_mode = 0;
++	uint32_t wuji_bt_legacy = 0;
+ 	PE_parse_boot_argn("wuji-wifi", &wuji_wifi_mode, sizeof(wuji_wifi_mode));
+-	if (wuji_wifi_mode >= 3) {
++	PE_parse_boot_argn("wuji-bt", &wuji_bt_mode, sizeof(wuji_bt_mode));
++	PE_parse_boot_argn("bluetooth", &wuji_bt_legacy, sizeof(wuji_bt_legacy));
++	bool want_wifi_rt = (wuji_wifi_mode >= 3);
++	bool want_bt_rt = (wuji_bt_mode >= 3 || wuji_bt_legacy == 1);
++	static volatile int wifi_cache_stage, wifi_cache_status;
++	if (want_wifi_rt || want_bt_rt) {
+ 		static const char wifi_xpc_source[] = "/private/var/ngpu/xpc";
+ 		static const char wifi_xpc_point[] = "/System/Library/xpc";
+-		static volatile int wifi_cache_stage, wifi_cache_status;
+ 		native_gpu_addon_mount(p, scratch, 0x600, wifi_xpc_source, sizeof(wifi_xpc_source),
+ 		    wifi_xpc_point, sizeof(wifi_xpc_point), "/System/Library/xpc/foreground_user_endpoints.plist",
+ 		    "/System/Library/xpc/launchd.plist", &wifi_cache_stage, &wifi_cache_status);
++	}
++	if (want_wifi_rt) {
+ 		static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin";
+ 		static const char wifi_bin_point[] = "/usr/libexec";
+ 		static volatile int wifi_bin_stage, wifi_bin_status;
+@@ -8744,6 +8753,23 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		printf("[wuji-wifi] xpc=%d/%d bin=%d/%d\n",
+ 		    wifi_cache_stage, wifi_cache_status, wifi_bin_stage, wifi_bin_status);
+ 	}
++	if (want_bt_rt) {
++		static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib";
++		static const char bt_lib_point[] = "/usr/lib";
++		static volatile int bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source),
++		    bt_lib_point, sizeof(bt_lib_point), "/usr/lib/dyld",
++		    "/usr/lib/QcaBTType0.dylib", &bt_lib_stage, &bt_lib_status);
++		if (bt_lib_stage == 5 && !bt_lib_status) {
++			static const char bt_bin_source[] = "/private/var/ngpu/bluetooth-bin";
++			static const char bt_bin_point[] = "/usr/sbin";
++			native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source),
++			    bt_bin_point, sizeof(bt_bin_point), "/usr/sbin/notifyd",
++			    "/usr/sbin/QcaBluetooth.runtime", &bt_bin_stage, &bt_bin_status);
++		}
++		printf("[wuji-bt] xpc=%d/%d bt_lib=%d/%d bt_bin=%d/%d\n",
++		    wifi_cache_stage, wifi_cache_status, bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
++	}
+ 	/* Wuji Audio CoreAudio HAL (wuji-audio >= 2): mount ShengAudio.driver next to system HAL plugins. */
+ 	uint32_t wuji_audio_mode = 0;
+ 	PE_parse_boot_argn("wuji-audio", &wuji_audio_mode, sizeof(wuji_audio_mode));

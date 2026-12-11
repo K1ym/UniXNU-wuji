@@ -58,6 +58,10 @@ extern "C" void wuji_wifi_stage1_quiesce(const char *reason);
 extern "C" size_t wuji_wifi_format_status(char *buf, size_t len);
 #include "wuji_haptics.h"
 #include "wuji_accel_service.h"
+#include "wuji_bt.h"
+#include "wuji_adsp_iface.h"
+#include "wuji_sns_imu.h"
+#include "wuji_audio.h"
 
 /* --- Verified SM8850 USB High-Speed Physical Hardware Map --- */
 static constexpr uint64_t kGccBase            = 0x00100000ULL;
@@ -865,8 +869,14 @@ usb_handle_console_cmd(char ch)
 		(void)wuji_haptics_cmd(cmd.text);
 		break;
 	}
+	case WUJI_CMD_AUDIO: {
+		(void)wuji_audio_cmd(cmd.text);
+		break;
+	}
 	case WUJI_CMD_ROT: {
-		if (cmd.arg0 >= -1 && cmd.arg0 <= 3) {
+		if (cmd.arg0 == 10) {
+			wuji_accel_set_live_mode(true);
+		} else if (cmd.arg0 >= -1 && cmd.arg0 <= 3) {
 			(void)wuji_accel_set_orientation(cmd.arg0);
 		}
 		char rbuf[192];
@@ -877,8 +887,50 @@ usb_handle_console_cmd(char ch)
 		}
 		break;
 	}
+	case WUJI_CMD_BT: {
+		if (cmd.arg0 == 1) (void)wuji_bt_stage1_probe();
+		else if (cmd.arg0 == 2) (void)wuji_bt_bringup(2U);
+		else if (cmd.arg0 == 3) (void)wuji_bt_bringup(3U);
+		else if (cmd.arg0 == 0) (void)wuji_bt_quiesce("cmd");
+		else if (cmd.arg0 == 10) {
+			(void)wuji_bt_scan();
+			char sbuf[1024];
+			size_t sn = wuji_bt_format_scan(sbuf, sizeof(sbuf));
+			if (sn > 0U) (void)wuji_log_ring_write(&gUsb.ring, sbuf, sn);
+		}
+		char bbuf[512];
+		size_t n = wuji_bt_format_status(bbuf, sizeof(bbuf));
+		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, bbuf, n);
+		break;
+	}
+	case WUJI_CMD_ADSP: {
+		char abuf[320];
+		size_t n = wuji_adsp_format_status(abuf, sizeof(abuf));
+		if (n > 0U) {
+			(void)wuji_log_ring_write(&gUsb.ring, abuf, n);
+			usb_ring_puts("\r\n");
+		}
+		break;
+	}
+	case WUJI_CMD_IMU: {
+		if (cmd.arg0 >= 0) {
+			wuji_sns_imu_set_axis_mask((uint32_t)cmd.arg0);
+		}
+		char ibuf[384];
+		size_t n = wuji_sns_imu_format_status(ibuf, sizeof(ibuf));
+		if (n > 0U) {
+			(void)wuji_log_ring_write(&gUsb.ring, ibuf, n);
+			usb_ring_puts("\r\n");
+		}
+		n = wuji_gyro_format_status(ibuf, sizeof(ibuf));
+		if (n > 0U) {
+			(void)wuji_log_ring_write(&gUsb.ring, ibuf, n);
+			usb_ring_puts("\r\n");
+		}
+		break;
+	}
 	case WUJI_CMD_HELP:
-		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0..3|scan]' 'vib [l|r|lr|test|stop]' 'rot [0..3|off]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
+		usb_ring_puts("\r\n[wuji-usb] cmds: h=hb g=perf f=cpufreq 'f <0..2>' disp=fmt/te log=bootlog 'edge <0..100>' 'wifi [0..3|scan]' 'bt [0..3|scan|status]' 'vib [l|r|lr|test|stop]' 'audio [probe|test|vol <0..100>|stop]' 'rot [0..3|off|live]' adsp 'imu [axis <hex>]' t=touch m=matrix p=<us> bl=<0..4095> probe BOOTFB! BOOTOS!\r\n");
 		break;
 	case WUJI_CMD_INVALID:
 		usb_ring_puts("\r\n[wuji-usb] invalid cmd (send ? for help)\r\n");
@@ -1427,6 +1479,7 @@ void
 wuji_usb_cdc_schedule_probe(void)
 {
 	wuji_wifi_init();
+	wuji_bt_init();
 	unsigned native_usb = 0U;
 	if (PE_parse_boot_argn("usb", &native_usb, sizeof(native_usb)) && native_usb != 0U) {
 		/* AppleUSBXDCI owns the DWC3: serve the same console through usbmux instead (wuji-diag-port). */

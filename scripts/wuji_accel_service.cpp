@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Lenovo Legion Y700 Wuji (TB324ZC / SM8850) Native Immediate Landscape Rotation Driver.
-// Subclasses 24A446 arm64e IOHIDEventService (219 verified PAC slots, sizeof=0xc8),
-// publishing PrimaryUsagePage=0xFF00 / PrimaryUsage=0x0003 / SupportsAccelEvents=true,
-// and dispatches IOHIDEvent::accelerometerEvent() at 25 Hz via an IOTimerEventSource
-// on its own IOWorkLoop. Zero floating-point instructions anywhere.
+// Lenovo Legion Y700 Wuji (TB324ZC / SM8850) Native Accelerometer + Gyroscope
+// IOHIDEventServices (24A446 arm64e PAC ABI, 219 verified PAC slots, sizeof=0xc8).
+//
+// Publishes:
+//   - WujiAccelService (0xFF00 / 0x0003, 'WUJA'): dispatches IOHIDEvent::accelerometerEvent()
+//     from either live ADSP/SSC ST LSM6DSV samples (Q16.16 G or milli-G) or manual
+//     orientation override (rot 0..3 / VolUp+VolDown).
+//   - WujiGyroService  (0xFF00 / 0x0009, 'WUJG'): dispatches IOHIDEvent::gyroEvent()
+//     (binary-verified 24A446 binding 0xfffffe000a1e7054) when live LSM6DSV gyro runs.
+//
+// Zero floating-point instructions anywhere.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,10 +28,10 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 
-/* Public IOHIDFamily-2238.120.5 omits private Apple header IOKit/hid/IOHIDEventTypes.h
- * (included by IOHIDEvent.h). Guard _IOKIT_IOHIDEVENT_H and declare the binary-verified
- * 24A446 IOHIDEvent::accelerometerEvent factory (__ZN10IOHIDEvent18accelerometerEventEyiiijjjj)
- * so IOHIDEventService.h compiles cleanly against standard macOS SDK + refer/IOHIDFamily. */
+/* Public IOHIDFamily-2238.120.5 omits private Apple header IOKit/hid/IOHIDEventTypes.h.
+ * Declare binary-verified 24A446 IOHIDEvent factories from hid-event-service-24A446.json:
+ *   - accelerometerEvent: __ZN10IOHIDEvent18accelerometerEventEyiiijjjj (0xfffffe000a1e6ff4)
+ *   - gyroEvent:          __ZN10IOHIDEvent9gyroEventEyiiijjjj           (0xfffffe000a1e7054) */
 #define _IOKIT_IOHIDEVENT_H
 class IOHIDEvent : public OSObject {
 public:
@@ -37,6 +43,14 @@ public:
 	                                      UInt32 subType = 0,
 	                                      UInt32 sequence = 0,
 	                                      IOOptionBits options = 0);
+	static IOHIDEvent *gyroEvent(UInt64 timeStamp,
+	                             IOFixed x,
+	                             IOFixed y,
+	                             IOFixed z,
+	                             UInt32 type = 0,
+	                             UInt32 subType = 0,
+	                             UInt32 sequence = 0,
+	                             IOOptionBits options = 0);
 };
 #include <IOKit/hid/IOHIDEventService.h>
 
@@ -47,9 +61,11 @@ static_assert(sizeof(IOHIDEventService) == 0xC8, "24A446 IOHIDEventService insta
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
 class WujiAccelService;
+class WujiGyroService;
 
 namespace {
 
+/* Accelerometer runtime state */
 volatile int32_t  gStage            = 0; /* 0=off, 1=starting, 2=published, <0=fail */
 volatile int32_t  gOrient           = WUJI_ORIENT_PORTRAIT;
 volatile uint32_t gReportIntervalUs = WUJI_ACCEL_DEFAULT_INTERVAL_US;
@@ -57,12 +73,29 @@ volatile uint32_t gOkEvents         = 0U;
 volatile uint32_t gFailedEvents     = 0U;
 volatile uint32_t gSeq              = 0U;
 volatile uint32_t gLiveActive       = 0U;
-volatile int32_t  gLiveXMg          = 0;
-volatile int32_t  gLiveYMg          = -WUJI_ACCEL_ONE_G_MG;
-volatile int32_t  gLiveZMg          = 0;
+volatile uint32_t gManualOverride   = 0U;
+volatile int32_t  gLiveFx           = 0;
+volatile int32_t  gLiveFy           = -WUJI_ACCEL_ONE_G_FIXED16;
+volatile int32_t  gLiveFz           = 0;
 volatile uint32_t gStartOnce        = 0U;
 
+WujiSensorRateCb  gAccelRateCb      = nullptr;
+void             *gAccelRateCtx     = nullptr;
 WujiAccelService *volatile gService = nullptr;
+
+/* Gyroscope runtime state */
+volatile int32_t  gGyroStage        = 0;
+volatile uint32_t gGyroIntervalUs   = 0U; /* Paused at idle until CoreMotion requests rate */
+volatile uint32_t gGyroOkEvents     = 0U;
+volatile uint32_t gGyroFailedEvents = 0U;
+volatile uint32_t gGyroSeq          = 0U;
+volatile int32_t  gGyroLastX        = 0;
+volatile int32_t  gGyroLastY        = 0;
+volatile int32_t  gGyroLastZ        = 0;
+
+WujiSensorRateCb  gGyroRateCb       = nullptr;
+void             *gGyroRateCtx      = nullptr;
+WujiGyroService  *volatile gGyroSvc = nullptr;
 
 } /* namespace */
 
@@ -107,7 +140,6 @@ class WujiAccelService : public IOHIDEventService {
 		const bool live  = __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) != 0U;
 
 		if (intervalUs == 0U || (!live && orient == WUJI_ORIENT_DISABLED)) {
-			/* Paused: low-frequency wake check until re-enabled or kicked by kickNow() */
 			if (tickTimer) {
 				tickTimer->setTimeoutMS(1000);
 			}
@@ -117,9 +149,9 @@ class WujiAccelService : public IOHIDEventService {
 		int32_t fx = 0, fy = 0, fz = 0;
 		bool valid = false;
 		if (live) {
-			fx = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveXMg, __ATOMIC_RELAXED));
-			fy = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveYMg, __ATOMIC_RELAXED));
-			fz = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveZMg, __ATOMIC_RELAXED));
+			fx = __atomic_load_n(&gLiveFx, __ATOMIC_RELAXED);
+			fy = __atomic_load_n(&gLiveFy, __ATOMIC_RELAXED);
+			fz = __atomic_load_n(&gLiveFz, __ATOMIC_RELAXED);
 			valid = true;
 		} else {
 			valid = wuji_accel_orient_to_fixed16(orient, &fx, &fy, &fz);
@@ -175,8 +207,8 @@ protected:
 			return false;
 		}
 
-		transportStr = OSString::withCString("Virtual");
-		productStr   = OSString::withCString("Wuji Accelerometer");
+		transportStr = OSString::withCString("SPI");
+		productStr   = OSString::withCString("Wuji LSM6DSV Accelerometer");
 		buildUsagePairs();
 
 		myWorkLoop = IOWorkLoop::workLoop();
@@ -186,8 +218,6 @@ protected:
 			return false;
 		}
 
-		/* Publish exact AppleVendor Accelerometer properties BEFORE returning from handleStart(),
-		 * so IOHIDEventService::start() sees Built-In=true (HIDRM="Allowed") and matches backboardd. */
 		setProperty("PrimaryUsagePage", (unsigned long long)WUJI_ACCEL_USAGE_PAGE, 32U);
 		setProperty("PrimaryUsage", (unsigned long long)WUJI_ACCEL_USAGE, 32U);
 		setProperty("HIDDeviceUsagePairs", usagePairs);
@@ -201,7 +231,6 @@ protected:
 		setProperty("Product", productStr);
 		setProperty("LocationID", (unsigned long long)WUJI_ACCEL_LOCATION_ID, 32U);
 
-		/* Delay first tick slightly so IOHIDEventService::start() finishes setting _readyForInputReports. */
 		tickTimer->setTimeoutMS(100);
 		return true;
 	}
@@ -213,42 +242,15 @@ protected:
 		super::handleStop(provider);
 	}
 
-	OSString *getTransport() override {
-		return transportStr;
-	}
-
-	UInt32 getLocationID() override {
-		return (UInt32)WUJI_ACCEL_LOCATION_ID;
-	}
-
-	OSString *getProduct() override {
-		return productStr;
-	}
-
-	OSArray *getReportElements() override {
-		return nullptr;
-	}
-
-	OSArray *getDeviceUsagePairs() override {
-		return usagePairs;
-	}
-
-	UInt32 getReportInterval() override {
-		return (UInt32)__atomic_load_n(&gReportIntervalUs, __ATOMIC_ACQUIRE);
-	}
-
-	UInt32 getPrimaryUsagePage() override {
-		return (UInt32)WUJI_ACCEL_USAGE_PAGE;
-	}
-
-	UInt32 getPrimaryUsage() override {
-		return (UInt32)WUJI_ACCEL_USAGE;
-	}
+	OSString *getTransport() override { return transportStr; }
+	UInt32    getLocationID() override { return (UInt32)WUJI_ACCEL_LOCATION_ID; }
+	OSString *getProduct() override { return productStr; }
+	OSArray  *getReportElements() override { return nullptr; }
+	UInt32    getPrimaryUsagePage() override { return (UInt32)WUJI_ACCEL_USAGE_PAGE; }
+	UInt32    getPrimaryUsage() override { return (UInt32)WUJI_ACCEL_USAGE; }
 
 public:
-	IOWorkLoop *getWorkLoop() const override {
-		return myWorkLoop;
-	}
+	IOWorkLoop *getWorkLoop() const override { return myWorkLoop; }
 
 	IOReturn setProperties(OSObject *properties) override {
 		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
@@ -259,11 +261,12 @@ public:
 				__atomic_store_n(&gReportIntervalUs, clamped, __ATOMIC_RELEASE);
 				setProperty("ReportInterval", (unsigned long long)clamped, 32U);
 				if (tickTimer) {
-					if (clamped == 0U) {
-						tickTimer->setTimeoutMS(1000);
-					} else {
-						tickTimer->setTimeoutUS(clamped);
-					}
+					if (clamped == 0U) tickTimer->setTimeoutMS(1000);
+					else tickTimer->setTimeoutUS(clamped);
+				}
+				WujiSensorRateCb cb = __atomic_load_n(&gAccelRateCb, __ATOMIC_ACQUIRE);
+				if (cb) {
+					cb(__atomic_load_n(&gAccelRateCtx, __ATOMIC_RELAXED), clamped);
 				}
 			}
 		}
@@ -279,11 +282,118 @@ public:
 
 OSDefineMetaClassAndStructors(WujiAccelService, IOHIDEventService)
 
+class WujiGyroService : public IOHIDEventService {
+	OSDeclareDefaultStructors(WujiGyroService)
+	using super = IOHIDEventService;
+
+	IOWorkLoop *myWorkLoop   = nullptr;
+	OSString   *transportStr = nullptr;
+	OSString   *productStr   = nullptr;
+	OSArray    *usagePairs   = nullptr;
+
+	void buildUsagePairs() {
+		OSArray *arr = OSArray::withCapacity(1);
+		OSDictionary *pair = OSDictionary::withCapacity(2);
+		OSNumber *page = OSNumber::withNumber((unsigned long long)WUJI_GYRO_USAGE_PAGE, 32U);
+		OSNumber *usage = OSNumber::withNumber((unsigned long long)WUJI_GYRO_USAGE, 32U);
+		if (arr && pair && page && usage) {
+			pair->setObject("DeviceUsagePage", page);
+			pair->setObject("DeviceUsage", usage);
+			arr->setObject(pair);
+			usagePairs = arr;
+			arr = nullptr;
+		}
+		OSSafeReleaseNULL(usage);
+		OSSafeReleaseNULL(page);
+		OSSafeReleaseNULL(pair);
+		OSSafeReleaseNULL(arr);
+	}
+
+protected:
+	void free() override {
+		OSSafeReleaseNULL(myWorkLoop);
+		OSSafeReleaseNULL(usagePairs);
+		OSSafeReleaseNULL(productStr);
+		OSSafeReleaseNULL(transportStr);
+		super::free();
+	}
+
+	bool handleStart(IOService *provider) override {
+		if (!super::handleStart(provider)) {
+			return false;
+		}
+		transportStr = OSString::withCString("SPI");
+		productStr   = OSString::withCString("Wuji LSM6DSV Gyroscope");
+		buildUsagePairs();
+		myWorkLoop = IOWorkLoop::workLoop();
+		if (!transportStr || !productStr || !usagePairs || !myWorkLoop) {
+			return false;
+		}
+
+		setProperty("PrimaryUsagePage", (unsigned long long)WUJI_GYRO_USAGE_PAGE, 32U);
+		setProperty("PrimaryUsage", (unsigned long long)WUJI_GYRO_USAGE, 32U);
+		setProperty("HIDDeviceUsagePairs", usagePairs);
+		setProperty("Built-In", kOSBooleanTrue);
+		setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+		setProperty("SupportsGyroEvents", kOSBooleanTrue);
+		setProperty("ReportInterval", 0ULL, 32U);
+		setProperty("BatchInterval", 0ULL, 32U);
+		setProperty("SensorPropertySupported", 3ULL, 32U);
+		setProperty("Transport", transportStr);
+		setProperty("Product", productStr);
+		setProperty("LocationID", (unsigned long long)WUJI_GYRO_LOCATION_ID, 32U);
+		return true;
+	}
+
+	OSString *getTransport() override { return transportStr; }
+	UInt32    getLocationID() override { return (UInt32)WUJI_GYRO_LOCATION_ID; }
+	OSString *getProduct() override { return productStr; }
+	OSArray  *getReportElements() override { return nullptr; }
+	UInt32    getPrimaryUsagePage() override { return (UInt32)WUJI_GYRO_USAGE_PAGE; }
+	UInt32    getPrimaryUsage() override { return (UInt32)WUJI_GYRO_USAGE; }
+
+public:
+	IOWorkLoop *getWorkLoop() const override { return myWorkLoop; }
+
+	IOReturn setProperties(OSObject *properties) override {
+		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+		if (dict) {
+			OSNumber *ri = OSDynamicCast(OSNumber, dict->getObject("ReportInterval"));
+			if (ri) {
+				uint32_t clamped = wuji_accel_clamp_interval_us(ri->unsigned32BitValue());
+				__atomic_store_n(&gGyroIntervalUs, clamped, __ATOMIC_RELEASE);
+				setProperty("ReportInterval", (unsigned long long)clamped, 32U);
+				WujiSensorRateCb cb = __atomic_load_n(&gGyroRateCb, __ATOMIC_ACQUIRE);
+				if (cb) {
+					cb(__atomic_load_n(&gGyroRateCtx, __ATOMIC_RELAXED), clamped);
+				}
+			}
+		}
+		return super::setProperties(properties);
+	}
+
+	void emitGyro(int32_t gx, int32_t gy, int32_t gz, uint64_t ts) {
+		if (__atomic_load_n(&gGyroStage, __ATOMIC_ACQUIRE) < 2) return;
+		if (ts == 0ULL) ts = mach_absolute_time();
+		const uint32_t seq = __atomic_fetch_add(&gGyroSeq, 1U, __ATOMIC_RELAXED) + 1U;
+		IOHIDEvent *ev = IOHIDEvent::gyroEvent(
+			ts, (IOFixed)gx, (IOFixed)gy, (IOFixed)gz,
+			/*type*/0U, /*subType*/0U, seq, /*options*/0U);
+		if (ev) {
+			dispatchEvent(ev, 0U);
+			ev->release();
+			__atomic_fetch_add(&gGyroOkEvents, 1U, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&gGyroFailedEvents, 1U, __ATOMIC_RELAXED);
+		}
+	}
+};
+
+OSDefineMetaClassAndStructors(WujiGyroService, IOHIDEventService)
+
 extern "C" void
 wuji_accel_start(void)
 {
-	/* Gated by boot-arg wuji-rot=1 (default enabled=1 for instant out-of-the-box rotation).
-	 * Passing wuji-rot=0 (or wuji-accel=0) keeps the driver 100% inert. */
 	uint32_t rot_en = 1U;
 	PE_parse_boot_argn("wuji-rot", &rot_en, sizeof(rot_en));
 	uint32_t accel_en = 1U;
@@ -312,9 +422,7 @@ wuji_accel_start(void)
 	WujiAccelService *svc = OSTypeAlloc(WujiAccelService);
 	if (!svc || !provider || !svc->init() || !svc->attach(provider) || !svc->start(provider)) {
 		if (svc) {
-			if (provider) {
-				svc->detach(provider);
-			}
+			if (provider) svc->detach(provider);
 			svc->release();
 		}
 		__atomic_store_n(&gStage, -1, __ATOMIC_RELEASE);
@@ -324,11 +432,26 @@ wuji_accel_start(void)
 
 	__atomic_store_n(&gService, svc, __ATOMIC_RELEASE);
 	__atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
-	svc->release(); /* provider attachment retains the service */
+	svc->release();
+
+	/* Publish companion WujiGyroService (0xFF00/0x0009, idle until CoreMotion requests rate) */
+	__atomic_store_n(&gGyroStage, 1, __ATOMIC_RELEASE);
+	WujiGyroService *gsvc = OSTypeAlloc(WujiGyroService);
+	if (gsvc && gsvc->init() && gsvc->attach(provider) && gsvc->start(provider)) {
+		__atomic_store_n(&gGyroSvc, gsvc, __ATOMIC_RELEASE);
+		__atomic_store_n(&gGyroStage, 2, __ATOMIC_RELEASE);
+		gsvc->release();
+	} else {
+		if (gsvc) {
+			if (provider) gsvc->detach(provider);
+			gsvc->release();
+		}
+		__atomic_store_n(&gGyroStage, -1, __ATOMIC_RELEASE);
+	}
 
 	const int cur = (int)__atomic_load_n(&gOrient, __ATOMIC_ACQUIRE);
-	wuji_boot_log("wuji: accel: registered WujiAccelService (0xFF00/0x0003, orient=%d:%s, 25Hz)\r\n",
-	              cur, wuji_accel_orient_name(cur));
+	wuji_boot_log("wuji: accel: registered WujiAccelService + WujiGyroService (orient=%d:%s, gyro=%d)\r\n",
+	              cur, wuji_accel_orient_name(cur), (int)__atomic_load_n(&gGyroStage, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int
@@ -337,6 +460,7 @@ wuji_accel_set_orientation(int orient)
 	if (!wuji_accel_orient_valid(orient)) {
 		return -22; /* -EINVAL */
 	}
+	__atomic_store_n(&gManualOverride, 1U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLiveActive, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOrient, (int32_t)orient, __ATOMIC_RELEASE);
 	WujiAccelService *svc = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
@@ -362,12 +486,108 @@ wuji_accel_get_orientation(void)
 }
 
 extern "C" void
+wuji_accel_push_live_fixed16(int32_t fx, int32_t fy, int32_t fz, uint64_t ts)
+{
+	(void)ts;
+	__atomic_store_n(&gLiveFx, fx, __ATOMIC_RELAXED);
+	__atomic_store_n(&gLiveFy, fy, __ATOMIC_RELAXED);
+	__atomic_store_n(&gLiveFz, fz, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) == 0U) {
+		__atomic_store_n(&gLiveActive, 1U, __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" void
 wuji_accel_set_live_sample_mg(int32_t x_mg, int32_t y_mg, int32_t z_mg)
 {
-	__atomic_store_n(&gLiveXMg, x_mg, __ATOMIC_RELAXED);
-	__atomic_store_n(&gLiveYMg, y_mg, __ATOMIC_RELAXED);
-	__atomic_store_n(&gLiveZMg, z_mg, __ATOMIC_RELAXED);
-	__atomic_store_n(&gLiveActive, 1U, __ATOMIC_RELEASE);
+	wuji_accel_push_live_fixed16(wuji_accel_mg_to_fixed16(x_mg),
+	                             wuji_accel_mg_to_fixed16(y_mg),
+	                             wuji_accel_mg_to_fixed16(z_mg), 0ULL);
+}
+
+extern "C" void
+wuji_accel_feed_live_mg(int32_t gx, int32_t gy, int32_t gz)
+{
+	wuji_accel_set_live_sample_mg(gx, gy, gz);
+}
+
+extern "C" void
+wuji_accel_set_live_orient(int orient)
+{
+	if (orient < WUJI_ORIENT_PORTRAIT || orient > WUJI_ORIENT_LANDSCAPE_RIGHT) {
+		return;
+	}
+	if (__atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) == 0U) {
+		__atomic_store_n(&gOrient, (int32_t)orient, __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" void
+wuji_accel_set_live_mode(bool on)
+{
+	if (on) {
+		__atomic_store_n(&gManualOverride, 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveActive, 1U, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&gManualOverride, 1U, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveActive, 0U, __ATOMIC_RELEASE);
+	}
+	WujiAccelService *svc = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+	if (svc) {
+		svc->kickNow();
+	}
+}
+
+extern "C" bool
+wuji_accel_is_live_mode(void)
+{
+	return __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) != 0U &&
+	       __atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) == 0U;
+}
+
+extern "C" void
+wuji_accel_set_rate_cb(WujiSensorRateCb cb, void *ctx)
+{
+	__atomic_store_n(&gAccelRateCtx, ctx, __ATOMIC_RELAXED);
+	__atomic_store_n(&gAccelRateCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void
+wuji_gyro_push_live_fixed16(int32_t gx, int32_t gy, int32_t gz, uint64_t ts)
+{
+	__atomic_store_n(&gGyroLastX, gx, __ATOMIC_RELAXED);
+	__atomic_store_n(&gGyroLastY, gy, __ATOMIC_RELAXED);
+	__atomic_store_n(&gGyroLastZ, gz, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&gGyroIntervalUs, __ATOMIC_ACQUIRE) == 0U) {
+		return;
+	}
+	WujiGyroService *gsvc = __atomic_load_n(&gGyroSvc, __ATOMIC_ACQUIRE);
+	if (gsvc) {
+		gsvc->emitGyro(gx, gy, gz, ts);
+	}
+}
+
+extern "C" void
+wuji_gyro_set_rate_cb(WujiSensorRateCb cb, void *ctx)
+{
+	__atomic_store_n(&gGyroRateCtx, ctx, __ATOMIC_RELAXED);
+	__atomic_store_n(&gGyroRateCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" size_t
+wuji_gyro_format_status(char *buf, size_t cap)
+{
+	if (!buf || cap == 0U) return 0U;
+	int n = snprintf(buf, cap,
+	    "GYRO: stage=%d iv_us=%u w=(%d,%d,%d) ok=%u fail=%u",
+	    (int)__atomic_load_n(&gGyroStage, __ATOMIC_ACQUIRE),
+	    (unsigned)__atomic_load_n(&gGyroIntervalUs, __ATOMIC_ACQUIRE),
+	    (int)__atomic_load_n(&gGyroLastX, __ATOMIC_RELAXED),
+	    (int)__atomic_load_n(&gGyroLastY, __ATOMIC_RELAXED),
+	    (int)__atomic_load_n(&gGyroLastZ, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gGyroOkEvents, __ATOMIC_RELAXED),
+	    (unsigned)__atomic_load_n(&gGyroFailedEvents, __ATOMIC_RELAXED));
+	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
 extern "C" size_t
@@ -382,19 +602,20 @@ wuji_accel_format_status(char *buf, size_t cap)
 	const uint32_t ok     = __atomic_load_n(&gOkEvents, __ATOMIC_RELAXED);
 	const uint32_t fail   = __atomic_load_n(&gFailedEvents, __ATOMIC_RELAXED);
 	const bool     live   = __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) != 0U;
+	const bool     man    = __atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) != 0U;
 
 	int32_t fx = 0, fy = 0, fz = 0;
 	if (live) {
-		fx = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveXMg, __ATOMIC_RELAXED));
-		fy = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveYMg, __ATOMIC_RELAXED));
-		fz = wuji_accel_mg_to_fixed16(__atomic_load_n(&gLiveZMg, __ATOMIC_RELAXED));
+		fx = __atomic_load_n(&gLiveFx, __ATOMIC_RELAXED);
+		fy = __atomic_load_n(&gLiveFy, __ATOMIC_RELAXED);
+		fz = __atomic_load_n(&gLiveFz, __ATOMIC_RELAXED);
 	} else {
 		(void)wuji_accel_orient_to_fixed16(orient, &fx, &fy, &fz);
 	}
 
 	int n = snprintf(buf, cap,
-	    "ROT: stage=%d orient=%d(%s) live=%u g=(%d,%d,%d) iv_us=%u ok=%u fail=%u",
-	    (int)st, orient, wuji_accel_orient_name(orient), live ? 1U : 0U,
+	    "ROT: stage=%d orient=%d(%s) live=%u man=%u g=(%d,%d,%d) iv_us=%u ok=%u fail=%u",
+	    (int)st, orient, wuji_accel_orient_name(orient), live ? 1U : 0U, man ? 1U : 0U,
 	    (int)fx, (int)fy, (int)fz, (unsigned)iv_us, (unsigned)ok, (unsigned)fail);
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }

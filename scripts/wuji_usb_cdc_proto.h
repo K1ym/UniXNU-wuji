@@ -198,7 +198,11 @@ enum wuji_usb_cmd_kind {
 	WUJI_CMD_SET_EDGE      = 22, /* edge <0..100>: live-tune bottom FromEdgeTip px (0=off for Dock test!) */
 	WUJI_CMD_WIFI          = 23, /* wifi / 0|1|2|3|scan: WCN7860 status/quiesce/Stage1/Stage2a/Stage2b/scan */
 	WUJI_CMD_VIB           = 24, /* vib / 'vib <pattern|l|r|lr|test|stop|custom:...>' */
-	WUJI_CMD_ROT           = 25  /* rot/ori / 'rot <0|1|2|3|off>' */
+	WUJI_CMD_ROT           = 25, /* rot/ori / 'rot <0|1|2|3|off|live|auto>' */
+	WUJI_CMD_BT            = 26, /* bt / 'bt <0|1|2|3|scan|status>': WCN7860 Bluetooth control */
+	WUJI_CMD_ADSP          = 27, /* adsp: Hexagon ADSP PAS + GLINK diagnostic status */
+	WUJI_CMD_IMU           = 28, /* imu/sns / 'imu axis <hex>' / 'sns axis <hex>' */
+	WUJI_CMD_AUDIO         = 29  /* audio/aud / 'audio [probe|test [l|r|lr|off]|vol <0..100>|mute|unmute|stop]' */
 };
 
 struct wuji_usb_cmd_result {

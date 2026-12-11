@@ -721,18 +721,46 @@ ath12k_objs = [
 require(len(ath12k_objs) >= 100, f'Expected >=100 Ath12kPeach objs, got {len(ath12k_objs)}')
 ath12k_inc = ath12k_out / 'include'
 
+qbt_out = OUT / 'qca-bluetooth'
+qbt_out.mkdir(parents=True, exist_ok=True)
+qbt_stdout = run([
+    'python3', str(SCRIPTS_DIR / 'build-wuji-qca-bluetooth.py'),
+    '--xnu-tree', str(ROOT),
+    '--output', str(qbt_out),
+    '--triple', 'arm64e-apple-ios27.0',
+], timeout=300, text=True)
+qbt_objs = [
+    Path(line[4:].strip())
+    for line in qbt_stdout.splitlines()
+    if line.startswith('OBJ ')
+]
+require(len(qbt_objs) == 5, f'Expected 5 QcaBluetooth objs, got {len(qbt_objs)}')
+qbt_inc = qbt_out / 'include'
+
 for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'wuji_scmi_cpufreq',
-             'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wifi_pcie', 'wuji_haptics'):
+             'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wcn_power', 'wuji_wifi_pcie', 'wuji_haptics',
+             'wuji_adsp_pas', 'wuji_sns_imu', 'wuji_aw88480', 'wuji_audio'):
     dst = OUT / f'{stem}.o'
     compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
     board_objs.append(dst)
 
 for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes',
              'wuji_dpu_direct_proto', 'wuji_wifi_proto', 'wuji_ufs_fat16', 'wuji_wifi_dma',
-             'wuji_gcc_arbiter', 'wuji_geni_i2c', 'wuji_aw86937', 'wuji_haptics_hw', 'wuji_haptics_patterns'):
+             'wuji_gcc_arbiter', 'wuji_bt_proto', 'wuji_geni_i2c', 'wuji_aw86937',
+             'wuji_haptics_hw', 'wuji_haptics_patterns',
+             'wuji_qcom_smem', 'wuji_qcom_smp2p', 'wuji_qcom_qmp', 'wuji_qcom_rpmh',
+             'wuji_qcom_mdt', 'wuji_qcom_glink', 'wuji_qcom_qrtr', 'wuji_adsp_pas_proto',
+             'wuji_sensors_smmu', 'wuji_sscpack_fs', 'wuji_fastrpc',
+             'wuji_sensors_pb', 'wuji_sensors_ssc',
+             'wuji_aw88480_proto', 'wuji_audio_gpr_proto'):
     dst = OUT / f'{stem}.o'
     compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
     board_objs.append(dst)
+
+bt_obj = OUT / 'wuji_bt.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_bt.cpp', bt_obj, extra=('-I', str(qbt_inc)))
+board_objs.append(bt_obj)
+board_objs.extend(qbt_objs)
 
 wifi_s2_obj = OUT / 'wuji_wifi_stage2.o'
 compile_cpp(SCRIPTS_DIR / 'wuji_wifi_stage2.cpp', wifi_s2_obj, extra=('-I', str(ath12k_inc)))
@@ -746,7 +774,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 board_objs.append(wifi_net_late)
 board_objs.extend(ath12k_objs)
 
-for late_stem in ('wuji_backlight', 'wuji_battery'):
+for late_stem in ('wuji_backlight', 'wuji_battery', 'wuji_audio_service'):
     raw_obj = OUT / f'{late_stem}.o'
     late_obj = OUT / f'{late_stem}.late.o'
     compile_cpp(SCRIPTS_DIR / f'{late_stem}.cpp', raw_obj)
@@ -842,15 +870,15 @@ es_by_div = {}
 for i, (_, d) in enumerate(hid_es_slots):
     es_by_div.setdefault(d, []).append(i)
 es_slot_of = {}
-es_vt = '__ZTV16WujiAccelService'
-es_entries = object_vtable(accel_svc_raw, accel_svc_syms, es_vt, len(hid_es_slots))
-require(all(es_entries), f'{es_vt}: expected {len(hid_es_slots)} IOHIDEventService slots')
-for i, (ename, word) in enumerate(es_entries):
-    require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3 == 0) and
-            (((word >> 32) & 0xffff) == hid_es_slots[i][1]),
-            f'{es_vt} slot {i} ({ename}) PAC diversity mismatch (want {hid_es_slots[i][1]:#x})')
-    if '17IOHIDEventService' in ename:
-        es_slot_of[ename] = i
+for es_vt in ('__ZTV16WujiAccelService', '__ZTV15WujiGyroService'):
+    es_entries = object_vtable(accel_svc_raw, accel_svc_syms, es_vt, len(hid_es_slots))
+    require(all(es_entries), f'{es_vt}: expected {len(hid_es_slots)} IOHIDEventService slots')
+    for i, (ename, word) in enumerate(es_entries):
+        require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3 == 0) and
+                (((word >> 32) & 0xffff) == hid_es_slots[i][1]),
+                f'{es_vt} slot {i} ({ename}) PAC diversity mismatch (want {hid_es_slots[i][1]:#x})')
+        if '17IOHIDEventService' in ename:
+            es_slot_of[ename] = i
 
 for name in sorted({n for n, _, k in accel_svc_syms if k == 1 and
                     ('17IOHIDEventService' in n or '10IOHIDEvent' in n)} - set(hid_es_bindings)):
@@ -868,7 +896,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_wuji_accel_service.cpp',
      accel_svc_obj, accel_svc_late])
 board_objs += [accel_svc_late, *hid_es_bind_objs]
-print(f'HID EventService: {len(hid_es_bindings)} original bindings, {es_vt} matches all {len(hid_es_slots)} PAC diversities')
+print(f'HID EventService: {len(hid_es_bindings)} original bindings, WujiAccelService+WujiGyroService match all {len(hid_es_slots)} PAC diversities')
 
 # ==============================================================================
 # 5. Adreno 840v2 Kernel Driver + 24A446 IOAcceleratorES PAC ABI

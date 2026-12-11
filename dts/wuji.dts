@@ -13,6 +13,17 @@
         status = "okay";
     };
 
+    // Export /arm-io/bluetooth in ADT before launchd evaluates bluetoothd/BlueTool.
+    // wuji_bt.cpp populates local-mac-address and IOService("bluetooth") synchronously at boot.
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn7860-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
+
     // 12 GiB DDR (androidboot.hwboardid SM8850P_12+256_01), two banks measured on the live device:
     //   low  0x0_8000_0000 .. 0x1_0000_0000   2 GiB  (hypervisor, PIL, TZ and display carve-outs)
     //   high 0x8_8000_0000 .. 0xB_0000_0000  10 GiB

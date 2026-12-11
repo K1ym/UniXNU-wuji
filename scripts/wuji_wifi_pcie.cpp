@@ -37,6 +37,7 @@
 #include "wuji_wifi_proto.h"
 #include "wuji_pcie0_phy_table.h"
 #include "wuji_gcc_arbiter.h"
+#include "wuji_wcn_power.h"
 #include "wuji_wifi_stage2.h"
 #include "wuji_wifi_net.h"
 
@@ -47,19 +48,6 @@ extern "C" int wuji_wifi_stage2_bringup(unsigned mode);
 namespace {
 
 /* Verified SM8850 (canoe_v2.dts + gcc-canoe.ko) MMIO bases */
-constexpr uint64_t kCmdDbBase       = 0x81C60000ULL;
-constexpr uint64_t kCmdDbSize       = 0x00020000ULL;
-constexpr uint64_t kAppsRscDrv2Base = 0x18920000ULL;
-constexpr uint64_t kAppsRscDrv2Size = 0x00010000ULL;
-constexpr uint32_t kAppsRscTcsOff   = 0x0D00U;
-
-constexpr uint64_t kSpmiCoreBase    = 0x0C400000ULL;
-constexpr uint64_t kSpmiChnlMapBase = 0x0C403000ULL;
-constexpr uint64_t kSpmiOwner0Base  = 0x0C42A000ULL;
-constexpr uint64_t kSpmiOwner1Base  = 0x0C43B000ULL;
-constexpr uint64_t kSpmiObsrvrBase  = 0x0C4C0000ULL;
-constexpr uint64_t kSpmiChnlsBase   = 0x0C900000ULL;
-
 constexpr uint64_t kGccBase         = 0x00100000ULL;
 constexpr uint64_t kTlmmBase        = 0x0F100000ULL; /* Live-verified on Wuji; NEVER 0x0F000000! */
 constexpr uint64_t kParfBase        = 0x01C00000ULL;
@@ -236,175 +224,6 @@ void setStage(const char *st, int32_t err) {
 	gWifi.lastErr = err;
 }
 
-/* --- cmd-db lookup (81c60000) & APPS RSC v3 active writes (18920000) --- */
-uint32_t cmdDbFind(volatile uint8_t *db, const char *name) {
-	if (!db || !name) return 0U;
-	if (rd32(db, 0x04U) != WUJI_CMD_DB_MAGIC) return 0U;
-	char key[8];
-	memset(key, 0, sizeof(key));
-	for (size_t i = 0; i < 8U && name[i]; ++i) key[i] = name[i];
-
-	for (uint32_t r = 0; r < 8U; ++r) {
-		uint32_t rh = WUJI_CMD_DB_RSC_HDR_OFF + r * WUJI_CMD_DB_RSC_HDR_STRIDE;
-		uint32_t w0 = rd32(db, rh);
-		uint32_t w1 = rd32(db, rh + 4U);
-		uint16_t slv  = (uint16_t)(w0 & 0xFFFFU);
-		uint16_t hoff = (uint16_t)((w0 >> 16) & 0xFFFFU);
-		uint16_t cnt  = (uint16_t)((w1 >> 16) & 0xFFFFU);
-		if (slv == 0U) break;
-		if (cnt == 0U || cnt > 1024U) continue;
-		uint32_t base = WUJI_CMD_DB_DATA_OFF + (uint32_t)hoff;
-		for (uint32_t e = 0; e < cnt; ++e) {
-			uint32_t eo = base + e * WUJI_CMD_DB_ENTRY_STRIDE;
-			if (eo + WUJI_CMD_DB_ENTRY_STRIDE > kCmdDbSize) break;
-			uint32_t nw0 = rd32(db, eo);
-			uint32_t nw1 = rd32(db, eo + 4U);
-			char cur[8];
-			memcpy(cur, &nw0, 4U);
-			memcpy(cur + 4, &nw1, 4U);
-			if (memcmp(cur, key, 8U) == 0) {
-				return rd32(db, eo + WUJI_CMD_DB_ENTRY_ADDR_OFF);
-			}
-		}
-	}
-	return 0U;
-}
-
-bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas, uint32_t count) {
-	if (!rsc || count == 0U || count > 4U) return false;
-	uint32_t rscVer = rd32(rsc, 0x00U);
-	uint32_t maj = (rscVer >> 16) & 0xFFU;
-	bool isV3 = (maj == 0U || maj >= 3U);
-
-	const uint32_t tcs        = kAppsRscTcsOff;
-	const uint32_t offIrqClr  = 0x08U;
-	const uint32_t offCtrl    = isV3 ? 0x24U : 0x14U;
-	const uint32_t offStat    = isV3 ? 0x28U : 0x18U;
-	const uint32_t offEnable  = isV3 ? 0x2CU : 0x1CU;
-	const uint32_t offMsgId   = isV3 ? 0x34U : 0x30U;
-	const uint32_t offAddr    = isV3 ? 0x38U : 0x34U;
-	const uint32_t offData    = isV3 ? 0x3CU : 0x38U;
-	const uint32_t cmdStride  = isV3 ? 0x18U : 0x14U;
-
-	bool idle = false;
-	for (unsigned i = 0; i < 4000U; ++i) {
-		if (rd32(rsc, tcs + offStat) & 1U) { idle = true; break; }
-		IODelay(2);
-	}
-	if (!idle) return false;
-
-	wr32(rsc, tcs + offIrqClr, 1U);
-	for (uint32_t i = 0; i < count; ++i) {
-		wr32(rsc, tcs + offMsgId + i * cmdStride, 0x00010108U);
-		wr32(rsc, tcs + offAddr  + i * cmdStride, addrs[i]);
-		wr32(rsc, tcs + offData  + i * cmdStride, datas[i]);
-	}
-	wr32(rsc, tcs + offEnable, (1U << count) - 1U);
-
-	uint32_t ctrl = rd32(rsc, tcs + offCtrl);
-	wr32(rsc, tcs + offCtrl, ctrl & ~0x01000000U);
-	wr32(rsc, tcs + offCtrl, ctrl & ~0x01010000U);
-	wr32(rsc, tcs + offCtrl, 0x00010000U);
-	wr32(rsc, tcs + offCtrl, 0x01010000U);
-
-	for (unsigned i = 0; i < 8000U; ++i) {
-		if (rd32(rsc, tcs + offStat) & 1U) return true;
-		IODelay(2);
-	}
-	return false;
-}
-
-bool rscVoteVrm(volatile uint8_t *rsc, uint32_t addr, uint32_t mv, uint32_t enable, uint32_t mode) {
-	const uint32_t addrs[3] = { addr + 8U, addr + 0U, addr + 4U };
-	const uint32_t datas[3] = { mode, mv, enable };
-	return rscSendActive(rsc, addrs, datas, 3U);
-}
-
-/* --- SPMI v8 helpers with strict read-only PERPH_TYPE==0x10 safety gate --- */
-int spmiWait(volatile uint8_t *ch) {
-	for (unsigned i = 0; i < 50000U; ++i) {
-		uint32_t st = rd32(ch, 0x08U);
-		if (st & 1U) return (st & 0xEU) ? -2 : 0;
-	}
-	return -1;
-}
-
-int spmiRead8(volatile uint8_t *base, uint32_t stride, uint32_t apid, uint8_t reg, uint8_t *out) {
-	volatile uint8_t *ch = base + (size_t)stride * apid;
-	wr32(ch, 0x00U, (1U << 27) | ((uint32_t)reg << 4));
-	int rc = spmiWait(ch);
-	if (rc == 0 && out) *out = (uint8_t)(rd32(ch, 0x18U) & 0xFFU);
-	return rc;
-}
-
-int spmiWrite8(volatile uint8_t *base, uint32_t stride, uint32_t apid, uint8_t reg, uint8_t val) {
-	volatile uint8_t *ch = base + (size_t)stride * apid;
-	wr32(ch, 0x10U, val);
-	wr32(ch, 0x00U, (0U << 27) | ((uint32_t)reg << 4));
-	return spmiWait(ch);
-}
-
-int spmiConfigureGpio(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc) {
-	RegWin core = {}, cmap = {}, owner = {}, chnls = {}, obs = {};
-	const uint64_t ownerPa = (bus == 0U) ? kSpmiOwner0Base : kSpmiOwner1Base;
-	if (!mapWin(core, kSpmiCoreBase, 0x3000ULL) ||
-	    !mapWin(cmap, kSpmiChnlMapBase, 0x8000ULL) ||
-	    !mapWin(owner, ownerPa, 0x8000ULL)) {
-		unmapWin(core); unmapWin(cmap); unmapWin(owner);
-		return -12;
-	}
-	uint32_t ver   = rd32(core.va, 0x00U);
-	uint32_t feat0 = rd32(core.va, 0x04U);
-	uint32_t feat1 = rd32(core.va, 0x08U);
-	bool isV8 = (ver >= 0x80000000U);
-	uint32_t bus0Cnt = isV8 ? (feat0 & 0x1FFFU) : 512U;
-	uint32_t bus1Cnt = isV8 ? (feat1 & 0x1FFFU) : 0U;
-	uint32_t start   = (bus == 0U || !isV8) ? 0U : bus0Cnt;
-	uint32_t end     = (bus == 0U || !isV8) ? bus0Cnt : (bus0Cnt + bus1Cnt);
-
-	int apid = -1, owFound = -1;
-	for (uint32_t i = start; i < end && i < 8192U; ++i) {
-		uint32_t m = rd32(cmap.va, i * 4U);
-		if (!m || (m & 0xFFFU) != ppid) continue;
-		uint32_t owAbs = rd32(owner.va, i * 4U) & 7U;
-		uint32_t owRel = rd32(owner.va, (i - start) * 4U) & 7U;
-		int ow = (owAbs == 0U || owRel == 0U) ? 0 : (int)owAbs;
-		if (apid < 0 || ow == 0) { apid = (int)i; owFound = ow; }
-	}
-	unmapWin(core); unmapWin(cmap); unmapWin(owner);
-
-	if (apid < 0 || owFound != 0) {
-		wlog("wuji: wifi: spmi bus%u ppid=0x%03x not EE0 (apid=%d ow=%d)\r\n", bus, ppid, apid, owFound);
-		return -13;
-	}
-	if (!mapWin(chnls, kSpmiChnlsBase, 0x400000ULL) || !mapWin(obs, kSpmiObsrvrBase, 0x400000ULL)) {
-		unmapWin(chnls); unmapWin(obs);
-		return -12;
-	}
-	const uint32_t rwStride  = isV8 ? 0x200U : 0x1000U;
-	const uint32_t obsStride = isV8 ? 0x20U  : 0x1000U;
-	uint8_t oType = 0, oSub = 0, cType = 0, cSub = 0;
-	int orc = spmiRead8(obs.va, obsStride, (uint32_t)apid, 0x04U, &oType);
-	if (!orc) orc = spmiRead8(obs.va, obsStride, (uint32_t)apid, 0x05U, &oSub);
-	int crc = spmiRead8(chnls.va, rwStride, (uint32_t)apid, 0x04U, &cType);
-	if (!crc) crc = spmiRead8(chnls.va, rwStride, (uint32_t)apid, 0x05U, &cSub);
-	if (orc != 0 || crc != 0 || oType != 0x10U || cType != 0x10U || oSub != cSub) {
-		wlog("wuji: wifi: spmi ppid=0x%03x SAFETY ABORT obs(%d,%02x/%02x) chn(%d,%02x/%02x)\r\n",
-		     ppid, orc, oType, oSub, crc, cType, cSub);
-		unmapWin(obs); unmapWin(chnls);
-		return -14;
-	}
-	int rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x42U, 5U);     /* no pull */
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x41U, vin);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x45U, 3U); /* CMOS high drive */
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x40U, 1U); /* output */
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x44U, isAltFunc ? 2U : outSrc);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x46U, 0x80U);
-	unmapWin(obs); unmapWin(chnls);
-	wlog("wuji: wifi: spmi bus%u ppid=0x%03x apid=%d rc=%d\r\n", bus, ppid, apid, rc);
-	return rc;
-}
-
 /* --- TLMM pin accessors --- */
 uint32_t gpioReadCfg(uint32_t pin) {
 	if (pin >= WUJI_GPIO_WLAN_EN && pin < WUJI_GPIO_WLAN_EN + 4U)
@@ -443,70 +262,6 @@ void gpioWriteOut(uint32_t pin, bool high) {
 		wr32(gWifi.tlmmPerst.va, (pin - WUJI_GPIO_PCIE0_PERST) * 0x1000U + 4U, v);
 	else if (pin >= WUJI_GPIO_WLAN_HOST_SOL && pin < WUJI_GPIO_WLAN_HOST_SOL + 2U)
 		wr32(gWifi.tlmmSol.va, (pin - WUJI_GPIO_WLAN_HOST_SOL) * 0x1000U + 4U, v);
-}
-
-bool voteWcnAndPhyRails(bool phyOnly) {
-	RegWin dbW = {}, rscW = {};
-	if (!mapWin(dbW, kCmdDbBase, kCmdDbSize) || !mapWin(rscW, kAppsRscDrv2Base, kAppsRscDrv2Size)) {
-		unmapWin(dbW); unmapWin(rscW);
-		return false;
-	}
-	const struct wuji_wifi_rail_spec *specs = phyOnly ? kWujiPcie0PhyRails : kWujiWcnRails;
-	const size_t n = phyOnly ? kWujiPcie0PhyRailCount : kWujiWcnRailCount;
-	uint32_t mask = 0U, ackFail = 0U;
-
-	for (size_t i = 0; i < n; ++i) {
-		uint32_t addr = cmdDbFind(dbW.va, specs[i].name);
-		if (!addr && specs[i].alt_name) addr = cmdDbFind(dbW.va, specs[i].alt_name);
-		if (!addr) {
-			wlog("wuji: wifi: cmd-db missing %s\r\n", specs[i].name);
-			continue;
-		}
-		if (rscVoteVrm(rscW.va, addr, specs[i].mv, 1U, specs[i].mode)) {
-			mask |= (1U << i);
-		} else {
-			ackFail++;
-			wlog("wuji: wifi: RPMh timeout %s (0x%x)\r\n", specs[i].name, addr);
-		}
-		IOSleep(phyOnly ? 2 : 5);
-	}
-
-	if (!phyOnly) {
-		/* Vote PCIe0 NoC BCM (QPC0), wcal-pbs (vrm.wcal), and RF clock (C1A_E0 / rfclka1) */
-		uint32_t qpc = cmdDbFind(dbW.va, "QPC0");
-		if (qpc) {
-			uint32_t v = (1U << 30) | (1U << 29) | (0x400U << 14) | 0x400U;
-			(void)rscSendActive(rscW.va, &qpc, &v, 1U);
-		}
-		uint32_t wcal = cmdDbFind(dbW.va, "vrm.wcal");
-		if (wcal) {
-			uint32_t a = wcal + 4U, v = 1U;
-			(void)rscSendActive(rscW.va, &a, &v, 1U);
-		}
-		static const char *const kRfClks[] = { "C1A_E0", "rfclka1", "rfclkd1", "rfclk1" };
-		uint32_t rfAddr = 0U;
-		const char *rfHit = "none";
-		for (size_t i = 0; i < sizeof(kRfClks) / sizeof(kRfClks[0]); ++i) {
-			rfAddr = cmdDbFind(dbW.va, kRfClks[i]);
-			if (rfAddr) {
-				rfHit = kRfClks[i];
-				uint32_t a = rfAddr + 4U, v = 1U;
-				(void)rscSendActive(rscW.va, &a, &v, 1U);
-				break;
-			}
-		}
-		gWifi.railMask = mask;
-		wlog("wuji: wifi: WCN RPMh mask=0x%02x/%02x fail=%u qpc0=0x%x wcal=0x%x rfclk=%s(0x%x)\r\n",
-		     mask, (uint32_t)((1U << n) - 1U), ackFail, qpc, wcal, rfHit, rfAddr);
-	} else {
-		gWifi.phyRailMask = mask;
-		wlog("wuji: wifi: PCIe0 PHY RPMh mask=0x%02x/%02x fail=%u\r\n",
-		     mask, (uint32_t)((1U << n) - 1U), ackFail);
-	}
-
-	unmapWin(rscW);
-	unmapWin(dbW);
-	return (mask == ((1U << n) - 1U)) && (ackFail == 0U);
 }
 
 bool gdscEnable(uint32_t off) {
@@ -555,6 +310,7 @@ bool ufsCensus(const char *tag, bool compare) {
 
 bool smmuProgramBypass() {
 	if (!mapWin(gWifi.smmu, kAppsSmmuBase, kAppsSmmuSize)) return false;
+	if (wuji_apps_smmu_lock() != 0) return false;
 	uint32_t idr0 = rd32(gWifi.smmu.va, 0x20U);
 	uint32_t idr1 = rd32(gWifi.smmu.va, 0x24U);
 	uint32_t numSmrg = idr0 & 0xFFU;
@@ -566,7 +322,10 @@ bool smmuProgramBypass() {
 	uint32_t s2cr0 = rd32(gWifi.smmu.va, 0xC00U);
 	if (((s2cr0 >> 16) & 3U) == 0U && (s2cr0 & 0xFFU) < ncb)
 		gWifi.ufsCbOff = (gWifi.smmuPages + (s2cr0 & 0xFFU)) * 4096U;
-	if (!ufsCensus("before", false)) return false;
+	if (!ufsCensus("before", false)) {
+		wuji_apps_smmu_unlock();
+		return false;
+	}
 
 	uint32_t smrTbl[128] = {}, s2crTbl[128] = {}, sctlrTbl[128] = {};
 	for (uint32_t i = 0; i < numSmrg; ++i) {
@@ -581,6 +340,7 @@ bool smmuProgramBypass() {
 	    WUJI_PCIE0_SMMU_SID_BASE, WUJI_PCIE0_SMMU_SID_MASK);
 	if (!gWifi.smmuPlan.ok) {
 		wlog("wuji: wifi: SMMU plan failed err=%u\r\n", gWifi.smmuPlan.err);
+		wuji_apps_smmu_unlock();
 		return false;
 	}
 
@@ -602,7 +362,9 @@ bool smmuProgramBypass() {
 	uint32_t cbFsr = rd32(gWifi.smmu.va, (gWifi.smmuPages + gWifi.smmuPlan.bank) * 4096U + 0x58U);
 	wlog("wuji: wifi: SMMU SID 0x1400/mask 0x1 -> SMR=%u CB=%u (reuse=%d GFSR=0x%x FSR=0x%x)\r\n",
 	     gWifi.smmuPlan.slot, gWifi.smmuPlan.bank, gWifi.smmuPlan.reuse ? 1 : 0, gfsr, cbFsr);
-	return ufsCensus("after-map", true);
+	bool ok = ufsCensus("after-map", true);
+	wuji_apps_smmu_unlock();
+	return ok;
 }
 
 int pcieEnableBusMaster(bool enable) {
@@ -628,9 +390,12 @@ void quiesceLocked(const char *reason) {
 	wlog("wuji: wifi: quiesce(%s) done=0x%x\r\n", reason ? reason : "?", d);
 
 	if ((d & kDoneSmmu) && gWifi.smmu.va && gWifi.smmuPlan.ok && !gWifi.smmuPlan.reuse) {
-		wr32(gWifi.smmu.va, 0x800U + 4U * gWifi.smmuPlan.slot, gWifi.saved.smmuOldSmr);
-		wr32(gWifi.smmu.va, 0xC00U + 4U * gWifi.smmuPlan.slot, gWifi.saved.smmuOldS2cr);
-		(void)ufsCensus("after-quiesce", true);
+		if (wuji_apps_smmu_lock() == 0) {
+			wr32(gWifi.smmu.va, 0x800U + 4U * gWifi.smmuPlan.slot, gWifi.saved.smmuOldSmr);
+			wr32(gWifi.smmu.va, 0xC00U + 4U * gWifi.smmuPlan.slot, gWifi.saved.smmuOldS2cr);
+			(void)ufsCensus("after-quiesce", true);
+			wuji_apps_smmu_unlock();
+		}
 	}
 	if ((d & kDoneBar0) && gWifi.epCfg.va && gWifi.dmCore.va && gWifi.iatu.va) {
 		wr32(gWifi.epCfg.va, 0x0004U, (rd32(gWifi.epCfg.va, 0x0004U) & 0xFFFF0000U) | gWifi.saved.epCmd);
@@ -658,8 +423,10 @@ void quiesceLocked(const char *reason) {
 		wr32(gWifi.gccPcie.va, kPcie0PipeMux - kGccPcieWinBase, gWifi.saved.mux);
 	}
 	if ((d & kDoneClk) && gWifi.gccVote.va && gWifi.tcsr.va) {
-		wr32(gWifi.gccVote.va, kVotePhyAuxOff & 0xFFFU,
-		     rd32(gWifi.gccVote.va, kVotePhyAuxOff & 0xFFFU) & ~(kVotePhyAuxBit & ~gWifi.saved.v18));
+		uint32_t clear18 = kVotePhyAuxBit & ~gWifi.saved.v18;
+		(void)wuji_gcc_52018_mmio_rmw(
+		    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePhyAuxOff & 0xFFFU)),
+		    WUJI_GCC_OWNER_WIFI, 0U, clear18, nullptr, nullptr);
 		wr32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU,
 		     rd32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU) & ~(kVoteAggreBits & ~gWifi.saved.v0));
 		uint32_t clearBits = (kVotePcie0Bits | kVotePcie0PipeBit) & ~gWifi.saved.v8;
@@ -676,6 +443,10 @@ void quiesceLocked(const char *reason) {
 		gpioWriteOut(WUJI_GPIO_WLAN_EN, false);
 		gpioWriteCfg(WUJI_GPIO_WLAN_EN, gWifi.saved.c16);
 		wr32(gWifi.tlmmWlan.va, 4U, gWifi.saved.i16);
+	}
+	if (d & kDoneRail) {
+		(void)wuji_wcn_power_put(WUJI_WCN_WLAN);
+		gWifi.railMask = wuji_wcn_power_rail_mask();
 	}
 
 	unmapWin(gWifi.bar0); unmapWin(gWifi.epCfg); unmapWin(gWifi.smmu);
@@ -699,14 +470,14 @@ int bringUpLocked() {
 		return -1;
 	}
 
-	/* 1. SPMI sleep_clk + BT_EN low + 7 Wuji WCN RPMh VRM rails (incl. L3K_E1) */
+	/* 1. Refcounted WCN7860 shared power + L3K_E1 + QPC0 + sleep_clk (holds BT_EN LOW only if BT inactive) */
 	setStage("wcn-pwr", -2);
-	(void)spmiConfigureGpio(0U, WUJI_SPMI_SLEEP_CLK_PPID, 0U, 0U, true);
-	(void)spmiConfigureGpio(1U, WUJI_SPMI_BT_EN_PPID, 1U, 0x00U, false);
-	if (!voteWcnAndPhyRails(false)) {
+	if (wuji_wcn_power_get(WUJI_WCN_WLAN) != 0) {
+		gWifi.railMask = wuji_wcn_power_rail_mask();
 		quiesceLocked("wcn-rail-fail");
 		return -2;
 	}
+	gWifi.railMask = wuji_wcn_power_rail_mask();
 	gWifi.done |= kDoneRail;
 
 	/* 2. TLMM WCN GPIOs + WLAN_EN pulse (16 mA pull-up, active-high) */
@@ -730,7 +501,7 @@ int bringUpLocked() {
 
 	/* 3. PCIe0 QMP PHY RPMh rails + GDSCs + GCC clocks + TCSR clkref */
 	setStage("pcie-clk", -3);
-	if (!voteWcnAndPhyRails(true)) {
+	if (wuji_wcn_vote_pcie0_phy_rails(&gWifi.phyRailMask) != 0) {
 		quiesceLocked("phy-rail-fail");
 		return -3;
 	}
@@ -752,7 +523,9 @@ int bringUpLocked() {
 	    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePcie0Off & 0xFFFU)),
 	    WUJI_GCC_OWNER_WIFI, kVotePcie0Bits, 0U, &gWifi.saved.v8, nullptr);
 	wr32(gWifi.gccVote.va, kVoteAggreOff & 0xFFFU, gWifi.saved.v0 | kVoteAggreBits);
-	wr32(gWifi.gccVote.va, kVotePhyAuxOff & 0xFFFU, gWifi.saved.v18 | kVotePhyAuxBit);
+	(void)wuji_gcc_52018_mmio_rmw(
+	    reinterpret_cast<volatile uint32_t *>(gWifi.gccVote.va + (kVotePhyAuxOff & 0xFFFU)),
+	    WUJI_GCC_OWNER_WIFI, kVotePhyAuxBit, 0U, &gWifi.saved.v18, nullptr);
 	IODelay(1000);
 
 	bool clksOn = false;

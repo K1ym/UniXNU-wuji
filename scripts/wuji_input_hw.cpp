@@ -13,6 +13,8 @@
 #include <kern/thread_call.h>
 #include <mach/kmod.h>
 #include "wuji_goodix_proto.h"
+#include "wuji_gcc_arbiter.h"
+#include "wuji_wcn_power.h"
 #include "wuji_accel_service.h"
 #include "wuji_haptics.h"
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
@@ -706,11 +708,12 @@ gcc_enable_qup4_se19_clocks(void)
 		return false;
 	}
 
-	/* Vote GPLL0 (600 MHz, GCC_APCS_GPLL_ENA_VOTE 0x52020 bit 0) + all 5 QUP4 SE19 CBCRs (0x52018 bits 22..26) */
+	/* Vote GPLL0 (600 MHz, GCC_APCS_GPLL_ENA_VOTE 0x52020 bit 0) + all 5 QUP4 SE19 CBCRs (0x52018 bits 22..26) via 3-way CAS arbiter */
 	uint32_t gpll_vote = mmio_rd32(gcc, kGccGpllVoteReg);
 	mmio_wr32(gcc, kGccGpllVoteReg, gpll_vote | 1U);
-	uint32_t vote = mmio_rd32(gcc, kGccQup4VoteReg);
-	mmio_wr32(gcc, kGccQup4VoteReg, vote | kGccQup4VoteMask);
+	(void)wuji_gcc_52018_mmio_rmw(
+	    reinterpret_cast<volatile uint32_t *>(gcc + kGccQup4VoteReg),
+	    WUJI_GCC_OWNER_TOUCH, kGccQup4VoteMask, 0U, nullptr, nullptr);
 
 	static const uint32_t kCbcrs[5] = {
 		kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4CbcrS0
@@ -814,6 +817,10 @@ smmu_bypass_qup4_sid(uint32_t sid, int16_t *slot_out, int16_t *bank_out)
 	volatile uint8_t *smmu = nullptr;
 	IOMemoryMap *map = map_phys_nc(kAppsSmmuBase, kAppsSmmuSize, &smmu);
 	if (!map || !smmu) return false;
+	if (wuji_apps_smmu_lock() != 0) {
+		map->release();
+		return false;
+	}
 
 	uint32_t idr0 = mmio_rd32(smmu, 0x20U);
 	uint32_t idr1 = mmio_rd32(smmu, 0x24U);
@@ -881,6 +888,7 @@ smmu_bypass_qup4_sid(uint32_t sid, int16_t *slot_out, int16_t *bank_out)
 			break;
 		}
 	}
+	wuji_apps_smmu_unlock();
 	map->release();
 	printf("wuji: in: S5b smmu sid=0x%x slot=%d bank=%d ok=%d\n",
 	    sid, slot_out ? (int)*slot_out : -1, bank_out ? (int)*bank_out : -1, ok ? 1 : 0);

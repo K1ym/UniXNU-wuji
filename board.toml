@@ -13,7 +13,7 @@ kit = "wuji"
 
 [components]
 # iPadOS 27.0.1 (24A446, arm64e) core + connectivity components registered in UniXNU components.toml.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi", "ArmSmmu4K", "AdrenoPM4"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "QcomGeniSpi", "QcaBluetooth", "ArmSmmu4K", "AdrenoPM4"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
@@ -96,10 +96,15 @@ data_gib = 32
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 appsync = true
+audio_tool = "scripts/build-wuji-audio-hal.py"
+audio_target = "arm64e-apple-ios27.0"
+audio_system_plugins = ["BTAudioHALPlugin.driver"]
 wifi_tool = "scripts/build-wuji-wifi-userspace.py"
 wifi_target = "ios27"
 wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
+bluetooth_tool = "scripts/build-wuji-bluetooth-userspace.py"
+bluetooth_target = "ios27"
 
 [package]
 unixnu = "../UniXNU-27"

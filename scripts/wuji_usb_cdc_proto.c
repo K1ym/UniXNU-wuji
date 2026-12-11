@@ -737,6 +737,41 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			out->kind = WUJI_CMD_INVALID;
 			return true;
 		}
+		/* bt / 'bt <0|1|2|3|scan|status>': WCN7860 Brahma Bluetooth bring-up & diag */
+		if (n == 2U && (buf[0] == 'b' || buf[0] == 'B') && (buf[1] == 't' || buf[1] == 'T')) {
+			out->kind = WUJI_CMD_BT;
+			out->arg0 = -1;
+			return true;
+		}
+		if (n >= 4U && (buf[0] == 'b' || buf[0] == 'B') && (buf[1] == 't' || buf[1] == 'T') &&
+		    (buf[2] == ' ' || buf[2] == '\t')) {
+			const char *s = buf + 2;
+			while (*s == ' ' || *s == '\t') s++;
+			if ((s[0] == 's' || s[0] == 'S') && (s[1] == 'c' || s[1] == 'C') &&
+			    (s[2] == 'a' || s[2] == 'A') && (s[3] == 'n' || s[3] == 'N') && s[4] == '\0') {
+				out->kind = WUJI_CMD_BT;
+				out->arg0 = 10;
+				return true;
+			}
+			if ((s[0] == 's' || s[0] == 'S') && (s[1] == 't' || s[1] == 'T') &&
+			    (s[2] == 'a' || s[2] == 'A') && (s[3] == 't' || s[3] == 'T') &&
+			    (s[4] == 'u' || s[4] == 'U') && (s[5] == 's' || s[5] == 'S') && s[6] == '\0') {
+				out->kind = WUJI_CMD_BT;
+				out->arg0 = -1;
+				return true;
+			}
+			int32_t act = -1;
+			if (parse_next_int(&s, &act)) {
+				while (*s == ' ' || *s == '\t') s++;
+				if (*s == '\0' && (act >= 0 && act <= 3)) {
+					out->kind = WUJI_CMD_BT;
+					out->arg0 = act;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
 		/* r: Goodix register dump (line-buffered so 'rot' can share leading r) */
 		if (n == 1U && (buf[0] == 'r' || buf[0] == 'R')) {
 			out->kind = WUJI_CMD_REGS;
@@ -759,7 +794,28 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 			}
 			return true;
 		}
-		/* rot/ori / 'rot <0|1|2|3|off>': immediate landscape/portrait rotation control */
+		/* audio / aud or 'audio <arg>': dual AW88480 SmartPA + AudioReach GPR diagnostics */
+		if ((n >= 5U && (buf[0] == 'a' || buf[0] == 'A') && (buf[1] == 'u' || buf[1] == 'U') &&
+		     (buf[2] == 'd' || buf[2] == 'D') && (buf[3] == 'i' || buf[3] == 'I') &&
+		     (buf[4] == 'o' || buf[4] == 'O') && (n == 5U || buf[5] == ' ' || buf[5] == '\t')) ||
+		    (n >= 3U && (buf[0] == 'a' || buf[0] == 'A') && (buf[1] == 'u' || buf[1] == 'U') &&
+		     (buf[2] == 'd' || buf[2] == 'D') && (n == 3U || buf[3] == ' ' || buf[3] == '\t'))) {
+			size_t plen = ((buf[3] == 'i' || buf[3] == 'I') ? 5U : 3U);
+			out->kind = WUJI_CMD_AUDIO;
+			out->text[0] = '\0';
+			if (n > plen) {
+				const char *s = buf + plen;
+				while (*s == ' ' || *s == '\t') s++;
+				size_t k = 0U;
+				while (s[k] != '\0' && k + 1U < sizeof(out->text)) {
+					out->text[k] = s[k];
+					k++;
+				}
+				out->text[k] = '\0';
+			}
+			return true;
+		}
+		/* rot/ori / 'rot <0|1|2|3|off|live|auto>': immediate landscape/portrait rotation control */
 		if (n >= 3U &&
 		    (((buf[0] == 'r' || buf[0] == 'R') && (buf[1] == 'o' || buf[1] == 'O') && (buf[2] == 't' || buf[2] == 'T')) ||
 		     ((buf[0] == 'o' || buf[0] == 'O') && (buf[1] == 'r' || buf[1] == 'R') && (buf[2] == 'i' || buf[2] == 'I'))) &&
@@ -777,12 +833,67 @@ wuji_usb_cmd_parser_feed(struct wuji_usb_cmd_parser *p, char ch, struct wuji_usb
 				out->arg0 = -1;
 				return true;
 			}
+			if (((s[0] == 'l' || s[0] == 'L') && (s[1] == 'i' || s[1] == 'I') &&
+			     (s[2] == 'v' || s[2] == 'V') && (s[3] == 'e' || s[3] == 'E') && s[4] == '\0') ||
+			    ((s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+			     (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O') && s[4] == '\0')) {
+				out->kind = WUJI_CMD_ROT;
+				out->arg0 = 10; /* resume live ST LSM6DSV rotation */
+				return true;
+			}
 			int32_t ori = -2;
 			if (parse_next_int(&s, &ori)) {
 				while (*s == ' ' || *s == '\t') s++;
 				if (*s == '\0' && ori >= 0 && ori <= 3) {
 					out->kind = WUJI_CMD_ROT;
 					out->arg0 = ori;
+					return true;
+				}
+			}
+			out->kind = WUJI_CMD_INVALID;
+			return true;
+		}
+		/* adsp: Hexagon ADSP PAS + SMP2P + GLINK status */
+		if (n == 4U && (buf[0] == 'a' || buf[0] == 'A') && (buf[1] == 'd' || buf[1] == 'D') &&
+		    (buf[2] == 's' || buf[2] == 'S') && (buf[3] == 'p' || buf[3] == 'P')) {
+			out->kind = WUJI_CMD_ADSP;
+			return true;
+		}
+		/* imu / sns / 'imu axis <hex>' / 'sns axis <hex>': Sensor Hub & LSM6DSV IMU diagnostics */
+		if (n >= 3U &&
+		    (((buf[0] == 'i' || buf[0] == 'I') && (buf[1] == 'm' || buf[1] == 'M') && (buf[2] == 'u' || buf[2] == 'U')) ||
+		     ((buf[0] == 's' || buf[0] == 'S') && (buf[1] == 'n' || buf[1] == 'N') && (buf[2] == 's' || buf[2] == 'S'))) &&
+		    (n == 3U || buf[3] == ' ' || buf[3] == '\t')) {
+			if (n == 3U) {
+				out->kind = WUJI_CMD_IMU;
+				out->arg0 = -1;
+				return true;
+			}
+			const char *s = buf + 3;
+			while (*s == ' ' || *s == '\t') s++;
+			if ((s[0] == 'a' || s[0] == 'A') && (s[1] == 'x' || s[1] == 'X') &&
+			    (s[2] == 'i' || s[2] == 'I') && (s[3] == 's' || s[3] == 'S') &&
+			    (s[4] == ' ' || s[4] == '\t')) {
+				s += 4;
+				while (*s == ' ' || *s == '\t') s++;
+				if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+				int32_t mask = 0;
+				bool any = false;
+				while (*s != '\0' && *s != ' ' && *s != '\t') {
+					int d = -1;
+					if (*s >= '0' && *s <= '9') d = *s - '0';
+					else if (*s >= 'a' && *s <= 'f') d = 10 + (*s - 'a');
+					else if (*s >= 'A' && *s <= 'F') d = 10 + (*s - 'A');
+					else { any = false; break; }
+					mask = (mask << 4) | d;
+					if (mask > 0x1F) { any = false; break; }
+					any = true;
+					s++;
+				}
+				while (*s == ' ' || *s == '\t') s++;
+				if (any && *s == '\0') {
+					out->kind = WUJI_CMD_IMU;
+					out->arg0 = mask;
 					return true;
 				}
 			}

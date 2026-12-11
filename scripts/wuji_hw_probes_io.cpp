@@ -29,6 +29,12 @@ extern "C" void wuji_accel_start(void);
 extern "C" size_t wuji_accel_format_status(char *buf, size_t cap);
 extern "C" void wuji_haptics_start(void);
 extern "C" size_t wuji_haptics_format_status(char *buf, size_t cap);
+extern "C" void wuji_adsp_start(void);
+extern "C" size_t wuji_adsp_format_status(char *buf, size_t cap);
+extern "C" void wuji_sns_imu_start(void);
+extern "C" size_t wuji_sns_imu_format_status(char *buf, size_t cap);
+extern "C" void wuji_audio_start(void);
+extern "C" size_t wuji_audio_format_status(char *buf, size_t cap);
 
 static inline uint32_t mmio_rd32(uintptr_t base, uint32_t off) {
 	volatile const uint32_t *p = (volatile const uint32_t *)(base + off);
@@ -243,7 +249,7 @@ static void probe_geni_and_gpio(void) {
 			if (bt) {
 				uintptr_t b = (uintptr_t)bt->getVirtualAddress();
 				struct wuji_geni_fw_info fw;
-				wuji_geni_decode_fw_rev(mmio_rd32(b, 0x00U), &fw);
+				wuji_geni_decode_fw_rev(mmio_rd32(b, 0x68U), &fw);
 				uint32_t st = mmio_rd32(b, 0x40U);
 				wuji_usb_log("HW BT_UART(0x1994000): proto=%u rev=%u.%u status=0x%x\r\n",
 				             fw.protocol, fw.major, fw.minor, st);
@@ -336,6 +342,15 @@ extern "C" void wuji_hw_probe_run_all(void) {
 	if (wuji_accel_format_status(diag, sizeof(diag)) > 0U) {
 		wuji_usb_log("HW %s\r\n", diag);
 	}
+	if (wuji_adsp_format_status(diag, sizeof(diag)) > 0U) {
+		wuji_usb_log("HW %s\r\n", diag);
+	}
+	if (wuji_sns_imu_format_status(diag, sizeof(diag)) > 0U) {
+		wuji_usb_log("HW %s\r\n", diag);
+	}
+	if (wuji_audio_format_status(diag, sizeof(diag)) > 0U) {
+		wuji_usb_log("HW %s\r\n", diag);
+	}
 }
 
 extern "C" void wuji_hw_probe_backlight_set(uint32_t level_12bit) {
@@ -399,6 +414,12 @@ static void wuji_periphs_late_cb(thread_call_param_t, thread_call_param_t) {
 	}
 	/* Dual AW8693x Haptics (strictly inert when wuji-haptics=0/unset; 1=probe/ro; 2=active). */
 	wuji_haptics_start();
+	/* Register GLINK clients (IPCRTR, fastrpcglink-apps-dsp, adsp_apps) BEFORE booting ADSP PAS
+	 * so zero remote OPEN messages are dropped during initial GLINK handshake.
+	 * Each subsystem is strictly inert when its boot-arg is 0/unset. */
+	wuji_sns_imu_start();
+	wuji_audio_start();
+	wuji_adsp_start();
 }
 
 static void schedule_periphs_once(void) {
