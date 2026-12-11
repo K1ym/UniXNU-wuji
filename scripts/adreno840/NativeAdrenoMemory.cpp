@@ -42,7 +42,7 @@ struct PoolExtent {uint32_t page,pages;};
 struct Pool {
     IOBufferMemoryDescriptor *descriptor=nullptr;
     unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
-    PoolExtent free[PoolExtentCapacity];unsigned count=0,live=0;
+    PoolExtent *free=nullptr;unsigned count=0,live=0;
     bool write_combined=false;
 } pool;
 void poolShape()
@@ -57,6 +57,7 @@ void poolRemove(unsigned at)
     --pool.count;
 }
 bool poolTake(size_t bytes,size_t *offset) {
+    if(!pool.free)return false;
     if(pool.live>=PoolExtentCapacity-1) {native_adreno_pool_shape[3]=native_adreno_pool_shape[3]+1;return false;}
     const uint32_t pages=uint32_t(bytes>>12);
     int best=-1;
@@ -76,6 +77,7 @@ bool poolTake(size_t bytes,size_t *offset) {
     return true;
 }
 void poolGive(size_t offset,size_t bytes) {
+    if(!pool.free)return;
     const uint32_t page=uint32_t(offset>>12),pages=uint32_t(bytes>>12);
     /* The first extent at or after page (the extents are sorted by address and never overlap a live BO). */
     unsigned low=0,high=pool.count;
@@ -145,6 +147,10 @@ IOReturn NativeAdrenoMemory::reservePool(unsigned bits,size_t bytes)
     if(!first || (first&4095) || !virt || ((uintptr_t)virt&4095) || last!=first+bytes-4096 || first>=limit || bytes>limit-first ||
         descriptor->getLength()!=bytes) {
         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+    }
+    if(!pool.free) {
+        pool.free=static_cast<PoolExtent *>(IOMallocZeroData(PoolExtentCapacity*sizeof(PoolExtent)));
+        if(!pool.free) {(void)descriptor->complete();descriptor->release();return kIOReturnNoMemory;}
     }
     pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
     pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;

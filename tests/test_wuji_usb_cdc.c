@@ -127,20 +127,20 @@ test_log_ring(void)
 	size_t n = wuji_log_ring_read(&r, out, sizeof(out));
 	assert(n == strlen(msg) && memcmp(out, msg, n) == 0 && wuji_log_ring_available(&r) == 0U);
 
-	/* Wrap-around & overflow > 64 KiB keeps newest 65,536 bytes */
-	static uint8_t chunk[40000];
+	/* Wrap-around & overflow > 16 KiB keeps newest 16,384 bytes */
+	static uint8_t chunk[10000];
 	for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = (uint8_t)((i * 7U + 3U) & 0xFFU);
 	wuji_log_ring_write(&r, chunk, sizeof(chunk));
-	static uint8_t chunk2[40000];
+	static uint8_t chunk2[10000];
 	for (size_t i = 0; i < sizeof(chunk2); i++) chunk2[i] = (uint8_t)((i * 13U + 1U) & 0xFFU);
 	wuji_log_ring_write(&r, chunk2, sizeof(chunk2));
 	assert(wuji_log_ring_available(&r) == WUJI_USB_LOG_RING_SIZE);
-	assert(r.dropped == 80000U - WUJI_USB_LOG_RING_SIZE);
+	assert(r.dropped == 20000U - WUJI_USB_LOG_RING_SIZE);
 
 	static uint8_t rb[WUJI_USB_LOG_RING_SIZE];
 	assert(wuji_log_ring_read(&r, rb, sizeof(rb)) == WUJI_USB_LOG_RING_SIZE);
-	/* Tail 40,000 bytes must match chunk2 verbatim */
-	assert(memcmp(rb + (WUJI_USB_LOG_RING_SIZE - 40000U), chunk2, 40000U) == 0);
+	/* Tail 10,000 bytes must match chunk2 verbatim */
+	assert(memcmp(rb + (WUJI_USB_LOG_RING_SIZE - 10000U), chunk2, 10000U) == 0);
 	assert(wuji_log_ring_available(&r) == 0U);
 }
 

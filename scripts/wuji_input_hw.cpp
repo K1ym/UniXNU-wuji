@@ -246,7 +246,23 @@ struct WujiInputState {
 	volatile uint8_t summaryReady;
 };
 
-static WujiInputState gIn;
+static WujiInputState *volatile gInPtr = nullptr;
+#define gIn (*gInPtr)
+
+static WujiInputState *
+wuji_input_ensure_state(void)
+{
+	WujiInputState *s = __atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE);
+	if (s) return s;
+	s = static_cast<WujiInputState *>(IOMallocZeroData(sizeof(WujiInputState)));
+	if (!s) return nullptr;
+	WujiInputState *expected = nullptr;
+	if (!__atomic_compare_exchange_n(&gInPtr, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOFreeData(s, sizeof(WujiInputState));
+		return expected;
+	}
+	return s;
+}
 
 /* --- MMIO & Page-Aligned Physical Mapping Helpers --- */
 static inline uint32_t
@@ -1080,6 +1096,7 @@ wuji_te_relock_cb(thread_call_param_t, thread_call_param_t)
 extern "C" uint32_t
 wuji_te_delay_us_for_phase(uint32_t phase_us, uint32_t window_us)
 {
+	if (!__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) return 0U;
 	uint64_t period_abs = __atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE);
 	uint64_t anchor_abs = __atomic_load_n(&gIn.teAnchorAbs, __ATOMIC_ACQUIRE);
 	uint32_t period_us  = gIn.tePeriodUs;
@@ -1110,6 +1127,12 @@ wuji_te_delay_us_for_phase(uint32_t phase_us, uint32_t window_us)
 extern "C" void
 wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks)
 {
+	if (!__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) {
+		if (hz) *hz = 0U;
+		if (period_us) *period_us = 0U;
+		if (locks) *locks = 0U;
+		return;
+	}
 	if (hz)        *hz        = gIn.teHz;
 	if (period_us) *period_us = gIn.tePeriodUs;
 	if (locks)     *locks     = __atomic_load_n(&gIn.teLockCount, __ATOMIC_RELAXED);
@@ -1658,6 +1681,12 @@ extern "C" {
 void
 wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_events)
 {
+	if (!__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) {
+		if (tch_frames) *tch_frames = 0U;
+		if (tch_active) *tch_active = 0U;
+		if (btn_events) *btn_events = 0U;
+		return;
+	}
 	if (tch_frames) *tch_frames = __atomic_load_n(&gIn.tchFrames, __ATOMIC_RELAXED);
 	if (tch_active) *tch_active = __atomic_load_n(&gIn.tchActive, __ATOMIC_RELAXED);
 	if (btn_events) *btn_events = __atomic_load_n(&gIn.btnEvents, __ATOMIC_RELAXED);
@@ -1666,6 +1695,7 @@ wuji_input_get_stats(uint32_t *tch_frames, uint32_t *tch_active, uint32_t *btn_e
 void
 wuji_input_dump_summary(void)
 {
+	if (!__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) return;
 	int irq_lvl = gIn.tlmm ? (tlmm_get_in(kGpioTouchIrq) ? 1 : 0) : -1;
 	uint32_t polls = __atomic_load_n(&gIn.tchPolls, __ATOMIC_RELAXED);
 	uint32_t h_desc = 0, h_open = 0, h_rep = 0;
@@ -1760,6 +1790,7 @@ wuji_input_dump_summary(void)
 void
 wuji_input_probe(void)
 {
+	if (!wuji_input_ensure_state()) return;
 	if (__atomic_exchange_n(&gIn.started, 1U, __ATOMIC_ACQ_REL) != 0U) {
 		return;
 	}
@@ -2002,6 +2033,7 @@ wuji_input_schedule_probe(void)
 	if (__atomic_exchange_n(&gProbeSched, 1U, __ATOMIC_ACQ_REL) != 0U) {
 		return;
 	}
+	(void)wuji_input_ensure_state();
 	unsigned delay_ms = 15000U; /* 15s: let UFS, APFS root, launchd & SpringBoard boot cleanly first */
 	(void)PE_parse_boot_argn("wuji-input-delay", &delay_ms, sizeof(delay_ms));
 	gProbeCall = thread_call_allocate(wuji_input_probe_thread, nullptr);
@@ -2017,6 +2049,7 @@ void
 wuji_input_set_thresholds(int16_t press_peak, int16_t release_peak,
                           int16_t *eff_press_out, int16_t *eff_rel_out)
 {
+	if (!wuji_input_ensure_state()) return;
 	wuji_thp_tracker_set_thresholds(&gIn.thp, press_peak, release_peak);
 	if (eff_press_out) *eff_press_out = gIn.thp.press_peak_cfg ? gIn.thp.press_peak_cfg : (int16_t)WUJI_THP_PRESS_PEAK;
 	if (eff_rel_out)   *eff_rel_out   = gIn.thp.release_peak_cfg ? gIn.thp.release_peak_cfg : (int16_t)WUJI_THP_RELEASE_PEAK;
@@ -2025,6 +2058,7 @@ wuji_input_set_thresholds(int16_t press_peak, int16_t release_peak,
 void
 wuji_input_set_axes(bool swap_xy, bool inv_x, bool inv_y)
 {
+	if (!wuji_input_ensure_state()) return;
 	gIn.swapXy  = swap_xy;
 	gIn.invertX = inv_x;
 	gIn.invertY = inv_y;
@@ -2033,13 +2067,14 @@ wuji_input_set_axes(bool swap_xy, bool inv_x, bool inv_y)
 void
 wuji_input_trigger_recal(void)
 {
+	if (!__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) return;
 	wuji_thp_tracker_recal(&gIn.thp, true);
 }
 
 size_t
 wuji_input_format_matrix_diag(char *buf, size_t cap)
 {
-	if (!buf || cap == 0U) return 0U;
+	if (!buf || cap == 0U || !__atomic_load_n(&gInPtr, __ATOMIC_ACQUIRE)) return 0U;
 	const char *cal_bus = (gIn.busMode == kBusGeniDma)  ? "dma"  :
 	                      (gIn.busMode == kBusGeniFifo) ? "fifo" :
 	                      (gIn.busMode == kBusGpioSpi)  ? "gpio" : "none";

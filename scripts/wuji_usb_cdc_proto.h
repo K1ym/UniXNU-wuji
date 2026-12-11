@@ -13,8 +13,8 @@
 extern "C" {
 #endif
 
-/* --- 64 KiB Lock-Free SPSC/Atomic Log Ring Buffer --- */
-#define WUJI_USB_LOG_RING_SIZE   65536U
+/* --- 16 KiB Lock-Free SPSC/Atomic Log Ring Buffer --- */
+#define WUJI_USB_LOG_RING_SIZE   16384U
 #define WUJI_USB_LOG_RING_MASK   (WUJI_USB_LOG_RING_SIZE - 1U)
 
 struct wuji_log_ring {

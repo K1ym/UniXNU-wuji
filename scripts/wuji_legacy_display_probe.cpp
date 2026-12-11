@@ -415,7 +415,7 @@ extern "C" volatile uint64_t native_legacy_early_failures;
 extern "C" volatile uint64_t native_legacy_swap_timeouts;
 
 /* --- r70: Sticky 16 KiB early-boot & wuji: driver log (NEVER overwritten by userspace spam!) --- */
-static char              gBootLogBuf[16384];
+static char              gBootLogBuf[8192];
 static volatile uint32_t gBootLogLen  = 0U;
 static volatile uint32_t gBootLogLock = 0U;
 

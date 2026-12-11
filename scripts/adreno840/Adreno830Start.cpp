@@ -159,8 +159,8 @@ volatile uint32_t adreno830_profile_value = A830ProfileAnnibale;
 }
 namespace {
 Adreno830Device g830;
-/* The cmd-db snapshot: 128 KiB, static storage (never a stack object: XNU kernel stacks are 16 KiB, ARCHITECTURE 4.1.1). */
-Sm8750CmdDb cmdDbSnapshot;
+/* The cmd-db snapshot: 128 KiB, heap-allocated on first S0 init (keeps kernel __DATA within 24A446 fileset budget). */
+Sm8750CmdDb *cmdDbSnapshot = nullptr;
 
 /* ===== Kernel services ============================================================================================== */
 #ifndef ADRENO830_HOST_TEST
@@ -1070,8 +1070,17 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
     adreno830_status_step(A830S0StepCmdDb);
     if((r=mapWindow(A830WinCmdDb,b->cmd_db,f,A830S0StepMap))!=kIOReturnSuccess)return r;
     d->cmd_db_io={reinterpret_cast<void *>(uintptr_t(A830WinCmdDb)),rpmhRead,rpmhWrite,rpmhDelay};
-    int rc=Sm8750CmdDbCopy(&d->cmd_db_io,&cmdDbSnapshot);
-    if(rc==Sm8750RpmhOk)rc=Sm8750RpmhResourcesParse(&cmdDbSnapshot,&d->rpmh);
+    if(!cmdDbSnapshot) {
+#ifdef ADRENO830_HOST_TEST
+        cmdDbSnapshot=static_cast<Sm8750CmdDb *>(calloc(1,sizeof(Sm8750CmdDb)));
+#else
+        cmdDbSnapshot=static_cast<Sm8750CmdDb *>(IOMallocZeroData(sizeof(Sm8750CmdDb)));
+#endif
+    }
+    if(!cmdDbSnapshot)
+        return refuse(f,A830S0StepCmdDb,A830ReasonNoMemory,b->cmd_db.phys,0,0,kIOReturnNoMemory);
+    int rc=Sm8750CmdDbCopy(&d->cmd_db_io,cmdDbSnapshot);
+    if(rc==Sm8750RpmhOk)rc=Sm8750RpmhResourcesParse(cmdDbSnapshot,&d->rpmh);
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S0StepCmdDb,A830ReasonCmdDb,b->cmd_db.phys,uint64_t(int64_t(rc)),d->rpmh.failed,kIOReturnNotReady);
     s.aux[0]|=A830Votes::statusAux(d->rpmh,s.aux);
@@ -2467,7 +2476,7 @@ extern "C" IOReturn adreno830_step_to(const Adreno830Board *board, uint8_t targe
 const Adreno830Os *adreno830_os(void) {return osTable;}
 const Adreno830Mmio *adreno830_window(unsigned id) {return id<A830WinCount?&g830.win[id]:nullptr;}
 const Adreno830Board *adreno830_board(void) {return g830.board;}
-const Sm8750CmdDb *adreno830_cmd_db(void) {return cmdDbSnapshot.bytes?&cmdDbSnapshot:nullptr;}
+const Sm8750CmdDb *adreno830_cmd_db(void) {return (cmdDbSnapshot && cmdDbSnapshot->bytes)?cmdDbSnapshot:nullptr;}
 const Sm8750RpmhResources *adreno830_rpmh_resources(void) {return g830.rpmh.gfx.present?&g830.rpmh:nullptr;}
 const Sm8750SocInfo *adreno830_soc_info(void) {return g830.soc.id?&g830.soc:nullptr;}
 const Sm8750GpuLevelTable *adreno830_levels(void) {return g830.levels.count?&g830.levels:nullptr;}
@@ -2564,7 +2573,7 @@ extern "C" void adreno830_start_reset(void)
 {
     g830.~Adreno830Device();
     new (&g830) Adreno830Device();
-    memset(&cmdDbSnapshot,0,sizeof cmdDbSnapshot);
+    if(cmdDbSnapshot)memset(cmdDbSnapshot,0,sizeof *cmdDbSnapshot);
     traceReset();
 }
 void adreno830_set_os(const Adreno830Os *table) {osTable=table;}

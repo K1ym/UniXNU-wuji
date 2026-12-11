@@ -262,13 +262,19 @@ echo "=== [6/7] Building Turnip (Adreno 840 Gen8 + 44 patches) for --target $TAR
   python3 scripts/build-turnip-darwin.py --target "$TARGET"
   TURNIP_LIB="build/mesa-tu-${TARGET}/src/freedreno/vulkan/libvulkan_freedreno.dylib"
   ls -lh "$TURNIP_LIB"
-  otool -l "$TURNIP_LIB" | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS'
-  strings "$TURNIP_LIB" | grep -q 'Adreno (TM) 840'
-  strings "$TURNIP_LIB" | grep -q 'wuji-a840-fp16-v1'
-  nm -gU "$TURNIP_LIB" | grep -q '_vk_icdGetInstanceProcAddr'
-  nm -gU "$TURNIP_LIB" | grep -q '_tu_p3_opt_stats'
-  nm -gU "$TURNIP_LIB" | grep -q '_tu_p3_load_stats'
-  nm -gU "$TURNIP_LIB" | grep -q '_tu_darwin_bo_cache_trim'
+  # Avoid SIGPIPE under `set -o pipefail` (grep -q exits early while strings/otool/nm still writes)
+  otool -l "$TURNIP_LIB" | grep -F 'cmd LC_DYLD_CHAINED_FIXUPS' >/dev/null
+  TURNIP_STRS="$(mktemp)"
+  TURNIP_SYMS="$(mktemp)"
+  strings "$TURNIP_LIB" > "$TURNIP_STRS"
+  nm -gU "$TURNIP_LIB" > "$TURNIP_SYMS"
+  grep -Fq 'Adreno (TM) 840' "$TURNIP_STRS"
+  grep -Fq 'wuji-a840-fp16-v1' "$TURNIP_STRS"
+  grep -Fq '_vk_icdGetInstanceProcAddr' "$TURNIP_SYMS"
+  grep -Fq '_tu_p3_opt_stats' "$TURNIP_SYMS"
+  grep -Fq '_tu_p3_load_stats' "$TURNIP_SYMS"
+  grep -Fq '_tu_darwin_bo_cache_trim' "$TURNIP_SYMS"
+  rm -f "$TURNIP_STRS" "$TURNIP_SYMS"
   echo "PASS: Turnip post-build Mach-O + A840 symbol gates verified!"
 )
 
@@ -281,7 +287,11 @@ trap 'rm -f "$TMP_ADDON"' EXIT
 
 (
   cd "$UNIXNU_DIR"
-  python3 scripts/build-adreno-metal-bridge.py --target "$TARGET"
+  # Disable LLVM Machine Outliner so arm64e Rust builds never emit _OUTLINED_FUNCTION_*
+  # tail-jumps via callee-saved registers (e.g. `br x23`), keeping rust-pac-rewrite.py
+  # strict FAIL-CLOSED PAC verification 100% intact and unrelaxed.
+  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C llvm-args=-enable-machine-outliner=never" \
+    python3 scripts/build-adreno-metal-bridge.py --target "$TARGET"
   BRIDGE_META="$UNIXNU_DIR/build/adreno-metal-bridge/${TARGET}/libadreno_metal_bridge.a.json"
   # Pass NMB_PREBUILT_BRIDGE so build-adreno-metal-plugin.py verifies exact identity + sha256
   # and reuses the freshly compiled Rust bridge without a duplicate fat-LTO rebuild on a

@@ -66,7 +66,7 @@ namespace {
 
 /* Lock-free single-producer/single-consumer style ring buffer (with atomic spin) for live
  * bring-up trace lines from boot_progress_trace(). 32 KiB holds ~400-500 trace lines. */
-constexpr size_t kTraceCap = 32768u;
+constexpr size_t kTraceCap = 8192u;
 char     gTraceBuf[kTraceCap];
 uint32_t gTraceHead = 0; /* write cursor (monotonic) */
 uint32_t gTraceTail = 0; /* read cursor (monotonic) */
