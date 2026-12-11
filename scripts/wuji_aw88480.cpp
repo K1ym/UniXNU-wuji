@@ -16,6 +16,7 @@
 
 #include "wuji_aw88480.h"
 #include "wuji_aw88480_proto.h"
+#include "wuji_wcn_power.h"
 
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
@@ -241,18 +242,28 @@ wuji_aw88480_drv_init(bool read_only, const uint8_t *acf_blob, size_t acf_len, u
 		wuji_boot_log("wuji-audio: AW88480 MMIO map failed\r\n");
 		return WUJI_AWPA_ERR_IO;
 	}
+	/* Power up SmartPA L1G_E0 (pa-vddio 1.2 V, OFF at boot!) + L12B_E0 (pa-dvdd 1.8 V) via RPMh */
+	uint32_t railMask = 0U;
+	(void)wuji_wcn_vote_audio_pa_rails(&railMask);
+	IOSleep(5);
+
 	int rc = wuji_aw88480_hw_bringup(&st->hw, read_only, acf_blob, acf_len,
 	                                 slot_bits ? slot_bits : 32U);
-	wuji_boot_log("wuji-audio: AW88480 %s rc=%d ready=0x%x L(0x34)=0x%04x(st=%s) R(0x37)=0x%04x(st=%s) acf=%u/%u\r\n",
+	wuji_boot_log("wuji-audio: AW88480 %s rc=%d rails=0x%x ready=0x%x L(0x34)=0x%04x(st=%s) R(0x37)=0x%04x(st=%s) acf=%u/%u geni(fw=0x%x,irq=0x%x,st=0x%x,khz=%u)\r\n",
 	              read_only ? "probe" : "init",
 	              rc,
+	              (unsigned)railMask,
 	              (unsigned)st->hw.ready_mask,
 	              (unsigned)st->hw.left.chip_id,
 	              state_name((uint8_t)st->hw.left.state),
 	              (unsigned)st->hw.right.chip_id,
 	              state_name((uint8_t)st->hw.right.state),
 	              (unsigned)st->hw.left.acf_regs_applied,
-	              (unsigned)st->hw.right.acf_regs_applied);
+	              (unsigned)st->hw.right.acf_regs_applied,
+	              (unsigned)st->hw.i2c.info.fw_revision,
+	              (unsigned)st->hw.i2c.last_irq,
+	              (unsigned)st->hw.i2c.last_status,
+	              (unsigned)st->hw.i2c.bus_khz);
 	IOLockUnlock(st->lock);
 	return rc;
 }
@@ -265,12 +276,21 @@ wuji_aw88480_drv_probe(void)
 		return WUJI_AWPA_ERR_IO;
 	}
 	IOLockLock(st->lock);
-	if (!st->mapped) {
-		if (!map_all(st)) {
+	if (!st->mapped || !st->hw.clocks_enabled || !st->hw.i2c.initialized) {
+		if (!st->mapped && !map_all(st)) {
 			IOLockUnlock(st->lock);
 			return WUJI_AWPA_ERR_IO;
 		}
+		uint32_t railMask = 0U;
+		(void)wuji_wcn_vote_audio_pa_rails(&railMask);
+		IOSleep(5);
 		int rc = wuji_aw88480_hw_bringup(&st->hw, true, nullptr, 0U, 32U);
+		wuji_boot_log("wuji-audio: AW88480 reprobe rc=%d rails=0x%x ready=0x%x L=0x%04x R=0x%04x geni(fw=0x%x,irq=0x%x,st=0x%x,khz=%u)\r\n",
+		              rc, (unsigned)railMask, (unsigned)st->hw.ready_mask,
+		              (unsigned)st->hw.left.chip_id, (unsigned)st->hw.right.chip_id,
+		              (unsigned)st->hw.i2c.info.fw_revision,
+		              (unsigned)st->hw.i2c.last_irq, (unsigned)st->hw.i2c.last_status,
+		              (unsigned)st->hw.i2c.bus_khz);
 		IOLockUnlock(st->lock);
 		return rc;
 	}

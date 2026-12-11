@@ -1427,14 +1427,17 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 
 	if (gIn.pollCall) {
 		uint64_t dl = 0;
-		uint32_t ms;
-		if (fast_bus) {
-			ms = (gIn.hadTouch || irq_low) ? 2U : 3U;
+		if (fast_bus && (gIn.hadTouch || irq_low)) {
+			/* fix20: 1 ms zero-leeway SYS_CRITICAL cadence during active touch eliminates XNU timer
+			 * coalescing jitter (previously caused 12.5 ms gaps on the 8.33 ms / 120 Hz panel). */
+			clock_interval_to_deadline(1000U, NSEC_PER_USEC, &dl);
+			thread_call_enter_delayed_with_leeway(gIn.pollCall, nullptr, dl, 0ULL,
+			                                      THREAD_CALL_DELAY_SYS_CRITICAL);
 		} else {
-			ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
+			uint32_t ms = fast_bus ? 3U : ((gIn.hadTouch || irq_low) ? 8U : 16U);
+			clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
+			thread_call_enter_delayed(gIn.pollCall, dl);
 		}
-		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-		thread_call_enter_delayed(gIn.pollCall, dl);
 	}
 }
 

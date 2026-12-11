@@ -692,6 +692,7 @@ test_aw88480_hw_layer(void)
 	CHECK(hw.left.state == WUJI_AW88480_ST_STANDBY && hw.right.state == WUJI_AW88480_ST_STANDBY);
 
 	wuji_aw88480_hw_teardown(&hw);
+	CHECK(!hw.clocks_enabled && !hw.i2c.initialized);
 	/* Wi-Fi PCIe0, Haptics SE6, AND QUP1_COMMON (needed by Haptics!) MUST remain voted! */
 	CHECK((plat.gcc_52008 & WUJI_GCC_52008_PCIE0_BITS) == WUJI_GCC_52008_PCIE0_BITS);
 	CHECK((plat.gcc_52008 & WUJI_GCC_52008_QUP1_SE6_BIT) != 0U);

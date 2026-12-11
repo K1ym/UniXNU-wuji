@@ -225,7 +225,9 @@ void postEvent(uint32_t code, const void *payload, size_t length) {
 	msg.dv[1].data_length = static_cast<uint32_t>(length);
 	msg.dv[1].data_ptr    = const_cast<void *>(payload);
 	int rc = wuji_kev_post(&msg);
-	if (code != kEvScanDone || rc != 0) {
+	static uint32_t sScanEvLogged = 0U;
+	if (code != kEvScanDone || rc != 0 || sScanEvLogged < 4U) {
+		if (code == kEvScanDone) sScanEvLogged++;
 		netLog(6, "event %u len=%u -> %d", code, static_cast<unsigned>(length), rc);
 	}
 	if (length <= 1024U) {
@@ -1304,35 +1306,13 @@ IOReturn IO80211APIUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		const uint8_t one = 1U;
 		return writeOut(args, &one, sizeof(one));
 	}
-	case 2U: {
-		if (args->asyncWakePort == MACH_PORT_NULL || !args->asyncReference || args->asyncReferenceCount < 1U) {
-			return kIOReturnBadArgument;
-		}
-		OSAsyncReference64 oldRef{};
-		bool releaseOld = false;
-		if (gNetLock) lck_mtx_lock(gNetLock);
-		if (hasAsyncRef_) {
-			memcpy(oldRef, asyncRef_, sizeof(oldRef));
-			releaseOld = true;
-		}
-		memset(asyncRef_, 0, sizeof(asyncRef_));
-		uint32_t cnt = args->asyncReferenceCount < kOSAsyncRef64Count
-		    ? args->asyncReferenceCount : kOSAsyncRef64Count;
-		memcpy(asyncRef_, args->asyncReference, cnt * sizeof(io_user_reference_t));
-		hasAsyncRef_ = true;
-		ringArmed_   = true;
-		if (gNetLock) lck_mtx_unlock(gNetLock);
-		if (releaseOld) releaseAsyncReference64(oldRef);
-		return kIOReturnSuccess;
-	}
+	case 2U:
 	case 3U:
-		if (gNetLock) lck_mtx_lock(gNetLock);
-		ringArmed_ = true;
-		if (gNetLock) lck_mtx_unlock(gNetLock);
-		return kIOReturnSuccess;
+		/* Events flow over PF_SYSTEM KEV_IEEE80211_CLASS (selector 5 = 0, matching ShengEthernet). */
+		return kIOReturnUnsupported;
 	case 5U: {
-		const uint8_t one = 1U;
-		return writeOut(args, &one, sizeof(one));
+		const uint8_t zero = 0U;
+		return writeOut(args, &zero, sizeof(zero));
 	}
 	case 6U:
 		return handleIoctl(args, true);

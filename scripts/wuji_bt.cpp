@@ -389,11 +389,29 @@ bool ensureBluetoothFatMounted(WujiBtState *st) {
 	if (st->fatMounted) return true;
 	uint64_t lun4Blocks = 0ULL;
 	uint32_t blkBytes   = 0U;
-	int rc = wuji_ufs_lun4_capacity(&lun4Blocks, &blkBytes);
-	if (rc != 0 || blkBytes != WUJI_UFS_BLOCK_BYTES || lun4Blocks < 64ULL) {
-		wlog("wuji: bt: UFS LUN4 capacity failed rc=%d blks=%llu bs=%u\r\n",
-		     rc, (unsigned long long)lun4Blocks, blkBytes);
-		return false;
+	int rc = ENXIO;
+	bool loggedWait = false;
+	uint32_t waitedSec = 0U;
+	for (unsigned attempt = 0U; attempt <= 120U; ++attempt) {
+		rc = wuji_ufs_lun4_capacity(&lun4Blocks, &blkBytes);
+		if (rc == 0 && blkBytes == WUJI_UFS_BLOCK_BYTES && lun4Blocks >= 64ULL) {
+			if (loggedWait) {
+				wlog("wuji: bt: UFS LUN4 ready after %us (blks=%llu)\r\n",
+				     waitedSec, (unsigned long long)lun4Blocks);
+			}
+			break;
+		}
+		if (attempt == 120U) {
+			wlog("wuji: bt: UFS LUN4 capacity failed after %us rc=%d blks=%llu bs=%u\r\n",
+			     waitedSec, rc, (unsigned long long)lun4Blocks, blkBytes);
+			return false;
+		}
+		if (!loggedWait) {
+			loggedWait = true;
+			wlog("wuji: bt: waiting for UFS LUN4 (rc=%d, up to 120s)...\r\n", rc);
+		}
+		IOSleep(1000);
+		waitedSec++;
 	}
 
 	struct wuji_gpt_part part;
@@ -1168,6 +1186,15 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback) {
 	int rc = ensureResources(st);
 	if (rc != 0) { setStage(st, "resources-fail", rc); return rc; }
 
+	/* Wait for verified-root + UFS LUN4 bluetooth_a BEFORE pulsing BT_EN so ROM bootloader never idles */
+	if (!stage1Only) {
+		setStage(st, "wait-lun4", 0);
+		if (!ensureBluetoothFatMounted(st)) {
+			setStage(st, "lun4-fail", -EIO);
+			return -EIO;
+		}
+	}
+
 	setStage(st, "wcn-pwr", -2);
 	rc = wuji_wcn_power_get(WUJI_WCN_BT);
 	if (rc != 0) { setStage(st, "wcn-pwr-fail", rc); return rc; }
@@ -1411,15 +1438,6 @@ void btWorkerThread(void *arg, wait_result_t) {
 			(void)publishDtAndService(st);
 		}
 		IOSleep(4500);
-		uint64_t lun4WaitEnd = nowNs(nullptr) + 15000000000ULL;
-		while (nowNs(nullptr) < lun4WaitEnd) {
-			uint64_t blks = 0ULL;
-			uint32_t bs   = 0U;
-			if (wuji_ufs_lun4_capacity(&blks, &bs) == 0 && bs == WUJI_UFS_BLOCK_BYTES) {
-				break;
-			}
-			IOSleep(100);
-		}
 		(void)powerOnInternal(st, false, false);
 	}
 

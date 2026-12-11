@@ -102,6 +102,12 @@ int wuji_wcn_set_bt_en(bool high);
  * on APPS RSC drv-2 (0x18920000) under the shared WCN/RSC mutex. */
 int wuji_wcn_vote_pcie0_phy_rails(uint32_t *mask_out);
 
+/* Serialized RPMh vote for dual AW88480 SmartPA rails verified from stock dtbo_a_35.dts:
+ *   - pa-vddio-supply: L1G_E0  (pmh0110_g_l1,  1200 mV, HPM mode 7; OFF at boot!)
+ *   - pa-dvdd-supply:  L12B_E0 (pmh0101_l12,   1800 mV, HPM mode 7)
+ * Executed on APPS RSC drv-2 (0x18920000) under the shared WCN/RSC mutex. */
+int wuji_wcn_vote_audio_pa_rails(uint32_t *mask_out);
+
 /* Shared mutex serializing Apps-SMMU (0x15000000) SMR/S2CR/CB programming across
  * Touch (0x0523), Wi-Fi (0x1400/1), Bluetooth (0x04C3), Sensors (0x1006..0x1086),
  * and Audio (0x1001/0x80, 0x1041/0x20). Returns 0 on success. */

@@ -54,6 +54,12 @@ static const struct wuji_wifi_rail_spec kBtAntRail = {
 	"L6K_E1", "ldok6", 1800U, 7U, true      /* qcom,bt-ant-ldo-supply (pmr735d_l6) */
 };
 
+/* Dual AW88480 SmartPA rails verified from stock dtbo_a_35.dts (fragment@228) & canoe_v2.dts */
+static const struct wuji_wifi_rail_spec kAudioPaRails[2] = {
+	{ "L1G_E0",  "ldog1",  1200U, 7U, true }, /* pa-vddio-supply (pmh0110_g_l1, OFF at boot!) */
+	{ "L12B_E0", "ldob12", 1800U, 7U, true }, /* pa-dvdd-supply  (pmh0101_l12) */
+};
+
 struct RegWin {
 	IOMemoryMap      *map;
 	volatile uint8_t *va;
@@ -531,6 +537,39 @@ extern "C" int wuji_wcn_vote_pcie0_phy_rails(uint32_t *mask_out) {
 	wlog("wuji: wcn-pwr: PCIe0 PHY RPMh mask=0x%02x/%02x fail=%u\r\n",
 	     mask, (uint32_t)((1U << kWujiPcie0PhyRailCount) - 1U), ackFail);
 	return (mask == ((1U << kWujiPcie0PhyRailCount) - 1U)) && (ackFail == 0U) ? 0 : -EIO;
+}
+
+extern "C" int wuji_wcn_vote_audio_pa_rails(uint32_t *mask_out) {
+	IOLock *l = getAtomicLock(&gWcnLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, kCmdDbBase, kCmdDbSize) ||
+	    !mapWin(rscW, kAppsRscDrv2Base, kAppsRscDrv2Size)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+
+	uint32_t mask = 0U;
+	uint32_t ackFail = 0U;
+	for (size_t i = 0; i < 2U; ++i) {
+		if (voteOneRail(dbW.va, rscW.va, kAudioPaRails[i], true)) {
+			mask |= (1U << i);
+		} else {
+			ackFail++;
+		}
+		IOSleep(3);
+	}
+	unmapWin(rscW);
+	unmapWin(dbW);
+	IOLockUnlock(l);
+
+	if (mask_out) *mask_out = mask;
+	wlog("wuji: wcn-pwr: Audio PA (L1G_E0/L12B_E0) RPMh mask=0x%02x/03 fail=%u\r\n",
+	     mask, ackFail);
+	return (mask == 0x3U) && (ackFail == 0U) ? 0 : -EIO;
 }
 
 extern "C" int wuji_apps_smmu_lock(void) {

@@ -1152,6 +1152,29 @@ wuji_aw88480_hw_bringup(struct wuji_aw88480_hw *hw, bool read_only,
 		hw->ready_mask |= WUJI_AUD_CH_RIGHT;
 	}
 
+	/* Fallback once to 100 kHz I2C if 400 kHz hit a bus/protocol error on both amps */
+	if (hw->ready_mask == 0U && hw->i2c.bus_khz != 100U) {
+		if (wuji_geni_i2c_set_bus_khz(&hw->i2c, 100U) == 0) {
+			if (read_only) {
+				rc_l = wuji_aw88480_probe(&hw->left);
+				rc_r = wuji_aw88480_probe(&hw->right);
+			} else {
+				struct wuji_aw88480_acf_profile prof_l;
+				struct wuji_aw88480_acf_profile prof_r;
+				const struct wuji_aw88480_acf_profile *pl = NULL;
+				const struct wuji_aw88480_acf_profile *pr = NULL;
+				if (acf_blob && acf_len >= ACF_HDR_SIZE) {
+					if (wuji_aw88480_acf_extract_music(acf_blob, acf_len, 0U, &prof_l) == 0) pl = &prof_l;
+					if (wuji_aw88480_acf_extract_music(acf_blob, acf_len, 1U, &prof_r) == 0) pr = &prof_r;
+				}
+				rc_l = wuji_aw88480_init(&hw->left, pl, slot_bits);
+				rc_r = wuji_aw88480_init(&hw->right, pr, slot_bits);
+			}
+			if (rc_l == 0) hw->ready_mask |= WUJI_AUD_CH_LEFT;
+			if (rc_r == 0) hw->ready_mask |= WUJI_AUD_CH_RIGHT;
+		}
+	}
+
 	if (hw->ready_mask == 0U) {
 		wuji_aw88480_hw_teardown(hw);
 		hw->last_err = (rc_l != 0) ? rc_l : WUJI_AWPA_ERR_NODEV;
@@ -1264,7 +1287,8 @@ wuji_aw88480_hw_teardown(struct wuji_aw88480_hw *hw)
 		}
 		hw->mi2s_pins_active = false;
 	}
-	hw->ready_mask = 0U;
+	hw->ready_mask      = 0U;
+	hw->i2c.initialized = false;
 	wuji_aw88480_hw_restore_i2c_pins(hw);
 	wuji_aw88480_hw_release_clocks(hw);
 }

@@ -208,8 +208,8 @@ loadSscPackFromVfs(SnsRuntime *rt)
 	vnode_t vp = NULLVP;
 	size_t fileSize = 0U;
 
-	/* Retry briefly in case APFS /private/var is still coming online at t=10s */
-	for (unsigned attempt = 0U; attempt < 20U && vp == NULLVP; ++attempt) {
+	/* Retry up to 30 s while /private/var & ngpu addon finish unpacking */
+	for (unsigned attempt = 0U; attempt < 30U && vp == NULLVP; ++attempt) {
 		for (unsigned p = 0U; p < 2U; ++p) {
 			vnode_t cand = NULLVP;
 			if (vnode_open(kPaths[p], FREAD, 0, 0, &cand, vctx) == 0) {
@@ -633,8 +633,9 @@ fastrpcThread(void *arg, wait_result_t)
 	SnsRuntime *rt = static_cast<SnsRuntime *>(arg);
 	thread_set_thread_name(current_thread(), "wuji-sns-frpc");
 
-	if (wuji_adsp_wait_ready(15000U) != 0) {
+	if (wuji_adsp_wait_ready(180000U) != 0) {
 		rt->lastErr = -ETIMEDOUT;
+		wuji_boot_log("wuji: sns: fastrpc timed out waiting for ADSP (180s)\r\n");
 		return;
 	}
 
@@ -735,7 +736,8 @@ qmiSnsThread(void *arg, wait_result_t)
 	SnsRuntime *rt = static_cast<SnsRuntime *>(arg);
 	thread_set_thread_name(current_thread(), "wuji-sns-qmi");
 
-	if (wuji_adsp_wait_ready(15000U) != 0) {
+	if (wuji_adsp_wait_ready(180000U) != 0) {
+		wuji_boot_log("wuji: sns: qmi timed out waiting for ADSP (180s)\r\n");
 		return;
 	}
 

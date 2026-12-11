@@ -550,19 +550,32 @@ mdtVirtualRead(void *ctx, uint64_t offset, void *to, size_t length)
 int
 mountModemFat16(struct wuji_fat16_vol *vol)
 {
-	static const uint32_t kPausesMs[] = { 250U, 500U, 1000U, 2000U, 3000U, 5000U, 5000U, 5000U };
 	uint64_t blocks = 0ULL;
 	uint32_t blkBytes = 0U;
 	int rc = ENXIO;
-	for (unsigned attempt = 0U; attempt <= (sizeof(kPausesMs) / sizeof(kPausesMs[0])); ++attempt) {
+	bool loggedWait = false;
+	uint32_t waitedMs = 0U;
+	for (unsigned attempt = 0U; attempt <= 124U; ++attempt) {
 		rc = wuji_ufs_lun4_capacity(&blocks, &blkBytes);
 		if (rc == 0 && blocks > 0ULL && blkBytes == WUJI_UFS_BLOCK_BYTES) {
+			if (loggedWait) {
+				wuji_boot_log("wuji: adsp: UFS LUN4 ready after %us (blks=%llu)\r\n",
+				              waitedMs / 1000U, (unsigned long long)blocks);
+			}
 			break;
 		}
-		if (attempt == (sizeof(kPausesMs) / sizeof(kPausesMs[0]))) {
+		if (attempt == 124U) {
+			wuji_boot_log("wuji: adsp: UFS LUN4 timeout after %us rc=%d\r\n",
+			              waitedMs / 1000U, rc);
 			return (rc != 0) ? rc : ENXIO;
 		}
-		IOSleep(kPausesMs[attempt]);
+		if (!loggedWait && attempt >= 2U) {
+			loggedWait = true;
+			wuji_boot_log("wuji: adsp: waiting for UFS LUN4 (rc=%d, up to 120s)...\r\n", rc);
+		}
+		const uint32_t pauseMs = (attempt == 0U) ? 250U : (attempt == 1U) ? 500U : 1000U;
+		IOSleep(pauseMs);
+		waitedMs += pauseMs;
 	}
 
 	Lun4ReadCtx rctx = { blocks, blkBytes };
