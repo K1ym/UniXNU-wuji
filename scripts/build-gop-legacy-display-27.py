@@ -295,7 +295,7 @@ rec_cpp = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/
 rec_c = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 
 
-def compile_cpp(src, dst, extra=()):
+def compile_cpp(src, dst, extra=(), size_opt=True):
     cmd, args, i = [], rec_cpp['arguments'], 0
     while i < len(args):
         v = args[i]
@@ -308,9 +308,13 @@ def compile_cpp(src, dst, extra=()):
             i += 1
         elif v == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
+        elif size_opt and v.startswith('-O') and len(v) <= 5:
+            pass
         elif not v.startswith('-W'):
             cmd.append(v)
         i += 1
+    if size_opt:
+        cmd += ['-Oz', '-mno-outline']
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
             '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
             '-Wno-missing-designated-field-initializers', '-Wno-deprecated-volatile', '-Wno-unused-function', '-Wno-overloaded-virtual',
@@ -318,7 +322,7 @@ def compile_cpp(src, dst, extra=()):
     run(cmd, cwd=rec_cpp['directory'])
 
 
-def compile_c(src, dst, extra=()):
+def compile_c(src, dst, extra=(), size_opt=True):
     cmd, args, i = [], rec_c['arguments'], 0
     while i < len(args):
         v = args[i]
@@ -330,9 +334,13 @@ def compile_c(src, dst, extra=()):
             i += 1
         elif v == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
+        elif size_opt and v.startswith('-O') and len(v) <= 5:
+            pass
         elif not v.startswith('-W'):
             cmd.append(v)
         i += 1
+    if size_opt:
+        cmd += ['-Oz', '-mno-outline']
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-Wno-unused-parameter',
             '-Wno-missing-designated-field-initializers', '-Wno-deprecated-volatile', '-Wno-unused-function', '-Wno-overloaded-virtual',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(SCRIPTS_DIR), '-I', str(OUT), *extra]
@@ -581,7 +589,7 @@ for old_s, new_s in disp_patches:
     disp_text = disp_text.replace(old_s, new_s, 1)
 disp_src = OUT / 'NativeLegacyDisplay.cpp'
 disp_src.write_text(disp_text)
-compile_cpp(disp_src, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop_dir)))
+compile_cpp(disp_src, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop_dir)), size_opt=False)
 obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
 symbols = object_symbols(raw)
@@ -741,7 +749,7 @@ for stem in ('wuji_legacy_display_probe', 'wuji_dpu_direct', 'wuji_keystore', 'w
              'wuji_usb_cdc', 'wuji_hw_probes_io', 'wuji_wcn_power', 'wuji_wifi_pcie', 'wuji_haptics',
              'wuji_adsp_pas', 'wuji_sns_imu', 'wuji_aw88480', 'wuji_audio'):
     dst = OUT / f'{stem}.o'
-    compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst)
+    compile_cpp(SCRIPTS_DIR / f'{stem}.cpp', dst, size_opt=(stem != 'wuji_dpu_direct'))
     board_objs.append(dst)
 
 for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto', 'wuji_hw_probes',
@@ -754,7 +762,7 @@ for stem in ('wuji_goodix_proto', 'wuji_usb_cdc_proto', 'wuji_scmi_cpufreq_proto
              'wuji_sensors_pb', 'wuji_sensors_ssc',
              'wuji_aw88480_proto', 'wuji_audio_gpr_proto'):
     dst = OUT / f'{stem}.o'
-    compile_c(SCRIPTS_DIR / f'{stem}.c', dst)
+    compile_c(SCRIPTS_DIR / f'{stem}.c', dst, size_opt=(stem != 'wuji_dpu_direct_proto'))
     board_objs.append(dst)
 
 bt_obj = OUT / 'wuji_bt.o'
@@ -925,7 +933,7 @@ for cpp in sorted(a840_dir.glob('*.cpp')) + [SCRIPTS_DIR / 'wuji_gpu_board.cpp']
     if cpp.name == 'NativeAdrenoFirmwareDefaults.cpp' and has_real_gpu_fw:
         continue
     dst = gpu_out / (cpp.stem + '.o')
-    compile_cpp(cpp, dst, extra=gpu_inc)
+    compile_cpp(cpp, dst, extra=gpu_inc, size_opt=(cpp.name not in {'NativeAdrenoSubmit.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoUserClient.cpp', 'A830Dcvs.cpp'}))
     if cpp.name == 'NativeAdrenoAccelerator.cpp':
         accel_late = gpu_out / 'NativeAdrenoAccelerator.late.o'
         run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -936,7 +944,7 @@ for cpp in sorted(a840_dir.glob('*.cpp')) + [SCRIPTS_DIR / 'wuji_gpu_board.cpp']
 
 for csrc in sorted((a840_dir / 'platform/sm8750').glob('*.c')) + [pm4_kit / 'AdrenoPM4.c'] + sorted(smmu_kit.glob('ArmSmmu4K*.c')):
     dst = gpu_out / (csrc.stem + '.o')
-    compile_c(csrc, dst, extra=gpu_inc)
+    compile_c(csrc, dst, extra=gpu_inc, size_opt=(csrc.name != 'AdrenoPM4.c'))
     board_objs.append(dst)
 
 # Bind IOAcceleratorES against upstream scripts/data/ioaccelerator-base-abi-24A446.json

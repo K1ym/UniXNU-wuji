@@ -1044,6 +1044,28 @@ def apply_peach_patches(module: Path) -> list[str]:
         label="ml-direct-scan-run",
     )
     applied.append("10-kernel-only-direct-scan")
+
+    # 11. Guard __ath12k_dbg / ath12k_dbg_dump under CONFIG_ATH12K_DEBUG so
+    #     dropping -DCONFIG_ATH12K_DEBUG (ath12k_debug_mask is hardcoded to 0 in
+    #     nw_wifi.c) compiles cleanly while keeping ath12k_info/warn/err intact.
+    patch_once(
+        module / "src/nw_debug.c",
+        "void __ath12k_dbg(struct ath12k_base *ab, enum ath12k_debug_mask mask, const char *fmt, ...) { (void)ab; (void)mask; va_list ap; va_start(ap, fmt); emit(7, fmt, ap); va_end(ap); }\n"
+        "void ath12k_dbg_dump(struct ath12k_base *ab, enum ath12k_debug_mask mask, const char *msg, const char *prefix, const void *buf, size_t len) {\n"
+        "  (void)ab; (void)prefix; if (!(ath12k_debug_mask & mask)) return; if (msg) lx_plat->log(7, msg);\n"
+        "  const u8 *p = buf; char l[100];\n"
+        "  for (size_t i = 0; i < len; i += 16) { int o = snprintf(l, sizeof l, \"%04zx:\", i); for (size_t k = i; k < i + 16 && k < len; k++) o += snprintf(l + o, sizeof l - o, \" %02x\", p[k]); lx_plat->log(7, l); } }",
+        "#ifdef CONFIG_ATH12K_DEBUG\n"
+        "void __ath12k_dbg(struct ath12k_base *ab, enum ath12k_debug_mask mask, const char *fmt, ...) { (void)ab; (void)mask; va_list ap; va_start(ap, fmt); emit(7, fmt, ap); va_end(ap); }\n"
+        "void ath12k_dbg_dump(struct ath12k_base *ab, enum ath12k_debug_mask mask, const char *msg, const char *prefix, const void *buf, size_t len) {\n"
+        "  (void)ab; (void)prefix; if (!(ath12k_debug_mask & mask)) return; if (msg) lx_plat->log(7, msg);\n"
+        "  const u8 *p = buf; char l[100];\n"
+        "  for (size_t i = 0; i < len; i += 16) { int o = snprintf(l, sizeof l, \"%04zx:\", i); for (size_t k = i; k < i + 16 && k < len; k++) o += snprintf(l + o, sizeof l - o, \" %02x\", p[k]); lx_plat->log(7, l); } }\n"
+        "#endif",
+        marker="#ifdef CONFIG_ATH12K_DEBUG",
+        label="nw-debug-ifdef",
+    )
+    applied.append("11-nw-debug-ifdef")
     return applied
 
 
@@ -1081,12 +1103,12 @@ def compile_archive(module: Path, out: Path, triple: str, jobs_count: int) -> Pa
     resource = subprocess.check_output([clang, "-print-resource-dir"], text=True).strip() + "/include"
 
     flags = [
-        "-target", triple, "-mkernel", "-O2", "-g0", "-ffreestanding", "-fno-builtin",
+        "-target", triple, "-mkernel", "-Oz", "-mno-outline", "-g0", "-ffreestanding", "-fno-builtin",
         "-fno-common", "-fno-strict-aliasing", "-fwrapv", "-fno-stack-protector",
         "-Wno-incompatible-pointer-types", "-Wno-error", "-fno-delete-null-pointer-checks",
         "-mgeneral-regs-only", "-momit-leaf-frame-pointer", "-std=gnu11", "-w",
         f"-fmacro-prefix-map={module}=Ath12kWifi",
-        "-DCONFIG_ATH12K_DEBUG", "-DCONFIG_CFG80211=1", "-DCONFIG_MAC80211=1",
+        "-DCONFIG_CFG80211=1", "-DCONFIG_MAC80211=1",
         "-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0", '-DCONFIG_MAC80211_RC_DEFAULT=""',
         "-nostdinc", "-isystem", str(module / "shim/libc"), "-isystem", resource,
         "-include", "lx_pci.h",

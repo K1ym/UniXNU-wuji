@@ -87,12 +87,15 @@ def build_compile_cmd(base_args: list[str], orig_file: str, src: Path, obj: Path
             i += 1
         elif v == "-Xclang" and i + 1 < len(base_args) and base_args[i + 1].startswith("-W"):
             i += 1
+        elif v.startswith("-O") and len(v) <= 5:
+            pass
         elif not v.startswith("-W"):
             cmd.append(v)
         i += 1
     for d in includes:
         cmd += ["-I", str(d)]
     cmd += [
+        "-Oz", "-mno-outline",
         "-mgeneral-regs-only",
         "-Wall", "-Wextra", "-Werror",
         "-Wno-unknown-warning-option",

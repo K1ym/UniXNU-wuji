@@ -799,14 +799,16 @@ class FixupCandidate:
     corroborated: bool = False
     bl_pc_va: int = 0
     branch_target_va: int = 0
+    orig_bytes: bytes = b""
+    new_bytes: bytes = b""
 
     @property
     def orig_hex(self) -> str:
-        return struct.pack("<I", self.orig_insn).hex()
+        return self.orig_bytes.hex() if self.orig_bytes else struct.pack("<I", self.orig_insn).hex()
 
     @property
     def new_hex(self) -> str:
-        return struct.pack("<I", self.new_insn).hex()
+        return self.new_bytes.hex() if self.new_bytes else struct.pack("<I", self.new_insn).hex()
 
     @property
     def fixup_string(self) -> str:
@@ -914,12 +916,16 @@ def _dump_context(text_blobs: Sequence[Tuple[int, bytes]], center_pc: int) -> Li
     return lines
 
 
-def _verify_disk_insn(mapping: DscMapping, file_off: int, orig_insn: int) -> None:
+def _verify_disk_bytes(mapping: DscMapping, file_off: int, expected: bytes) -> None:
     with open(mapping.file_path, "rb") as vf:
         vf.seek(file_off)
-        disk_bytes = vf.read(4)
-    if len(disk_bytes) != 4 or struct.unpack("<I", disk_bytes)[0] != orig_insn:
+        disk_bytes = vf.read(len(expected))
+    if disk_bytes != expected:
         raise RuntimeError(f"Disk byte mismatch at {mapping.file_name}+{file_off:#x}")
+
+
+def _verify_disk_insn(mapping: DscMapping, file_off: int, orig_insn: int) -> None:
+    _verify_disk_bytes(mapping, file_off, struct.pack("<I", orig_insn))
 
 
 def _extract_24a446_mg_gate(
@@ -1044,6 +1050,69 @@ def _extract_24a446_mg_gate(
                 bl_idx = j
                 break
         if bl_idx is None:
+            # 24A446 tail-call wrapper (e.g. _CBU_IsSyncBrightnessTransactionsSupported):
+            #   adrp x0, #page
+            #   add  x0, x0, #off   ; xref_pc
+            #   b    _MGGetBoolAnswer ; xref_pc + 4 (tail call -> unsigned LR, restored SP)
+            # Patch the 8 bytes at xref_pc..xref_pc+8 to `mov w0, #0; ret` (00008052c0035fd6).
+            if rd == 0 and idx + 1 < n_insns and xref_pc not in seen_pcs:
+                b_pc = xref_pc + 4
+                w_xref = struct.unpack_from("<I", code, idx * 4)[0]
+                w_b = struct.unpack_from("<I", code, (idx + 1) * 4)[0]
+                b_dec = decode_b_bl(w_b, b_pc)
+                if b_dec is not None and not b_dec[0]:
+                    # Verify no unclosed PAC prologue (pacibsp/paciasp) precedes xref_pc.
+                    saw_aut = False
+                    unclosed_pac = False
+                    for back in range(idx - 1, max(-1, idx - 13), -1):
+                        wb = struct.unpack_from("<I", code, back * 4)[0]
+                        if wb in (0xD65F03C0, 0xD65F0BFF, 0xD65F0FFF) or (wb & 0xFC000000) == 0x14000000:
+                            break
+                        if wb in (0xD50323FF, 0xD50323BF):  # autibsp / autiasp
+                            saw_aut = True
+                        elif wb in (0xD503237F, 0xD503233F) and not saw_aut:  # pacibsp / paciasp
+                            unclosed_pac = True
+                            break
+                    if not unclosed_pac:
+                        loc0 = dsc.va_to_file(xref_pc)
+                        loc1 = dsc.va_to_file(b_pc)
+                        if loc0 is not None and loc1 is not None and loc0[0].file_path == loc1[0].file_path and loc1[1] == loc0[1] + 4:
+                            mapping, file_off = loc0
+                            orig_bytes = struct.pack("<2I", w_xref, w_b)
+                            new_bytes = struct.pack("<2I", 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
+                            _verify_disk_bytes(mapping, file_off, orig_bytes)
+                            cand = FixupCandidate(
+                                subcache_name=mapping.file_name,
+                                subcache_path=mapping.file_path,
+                                file_offset=file_off,
+                                pc_va=xref_pc,
+                                orig_insn=w_xref,
+                                new_insn=0x52800000,
+                                rt=0,
+                                rn=0,
+                                got_page_va=0,
+                                true_got_va=0,
+                                false_got_va=0,
+                                old_off=0,
+                                new_off=0,
+                                syncdbv_xref_va=xref_pc,
+                                syncdbv_target_va=target_va,
+                                syncdbv_kind=kind,
+                                dist_insns=0,
+                                same_4k_page=True,
+                                context_lines=_dump_context(text_blobs, xref_pc),
+                                strategy="24a446_tailcall_ret0",
+                                anchor_label=mg_key,
+                                corroborated=True,
+                                bl_pc_va=b_pc,
+                                branch_target_va=b_dec[2],
+                                orig_bytes=orig_bytes,
+                                new_bytes=new_bytes,
+                            )
+                            if not UNIXNU_FIXUP_RE.fullmatch(cand.fixup_string) or len(cand.fixup_string) >= 160:
+                                raise RuntimeError(f"Generated tailcall fixup failed UniXNU regex: {cand.fixup_string!r}")
+                            seen_pcs.add(xref_pc)
+                            candidates.append(cand)
             continue
 
         bl_pc = base_va + bl_idx * 4
@@ -1126,6 +1195,7 @@ def _extract_24a446_mg_gate(
 
     candidates.sort(
         key=lambda c: (
+            0 if c.strategy == "24a446_cbz_to_b" else 1,
             0 if c.corroborated else 1,
             0 if c.syncdbv_kind == "cfstring" else 1,
             c.dist_insns,
@@ -1384,6 +1454,7 @@ def extract_corebrightness_fixups(
     candidates.sort(
         key=lambda c: (
             0 if c.corroborated else 1,
+            0 if c.strategy == "24a446_cbz_to_b" else (1 if c.strategy == "24a446_tailcall_ret0" else 2),
             0 if c.syncdbv_kind == "cfstring" else 1,
             0 if c.same_4k_page else 1,
             c.dist_insns,
@@ -1594,6 +1665,11 @@ def _self_test_24a446() -> None:
             0x41C: encode_adrp(3, cb_text_va + 0x41C, cb_oslog_va),
             0x420: encode_add_imm64(3, 3, enabling_va - cb_oslog_va),
             0x4C0: 0xD65F03C0,  # ret
+            # Synthetic _CBU_IsSyncBrightnessTransactionsSupported (frameless BTI + tail call)
+            0x500: 0xD503245F,  # bti c
+            0x504: encode_adrp(0, cb_text_va + 0x504, cb_auth_va),
+            0x508: encode_add_imm64(0, 0, mg_cfstr_va - cb_auth_va),
+            0x50C: encode_b(0x1000, is_link=False),  # b _MGGetBoolAnswer
         }
         assert insns[0x3D8] == 0x34000740, f"Unexpected cbz encoding {insns[0x3D8]:#x}"
         for off, w in insns.items():
@@ -1678,7 +1754,7 @@ def _self_test_24a446() -> None:
         finally:
             dsc.close()
 
-        assert len(cands) == 1, f"Expected 1 24A446 candidate, got {len(cands)}"
+        assert len(cands) == 2, f"Expected 2 24A446 candidates (cbz + tailcall), got {len(cands)}"
         c = cands[0]
         assert c.strategy == "24a446_cbz_to_b"
         assert c.corroborated is True
@@ -1690,6 +1766,14 @@ def _self_test_24a446() -> None:
         assert c.new_hex == "3a000014", f"Unexpected new_hex {c.new_hex}"
         assert c.fixup_string == "dyld_shared_cache_arm64e.38,43d8,40070034,3a000014"
         assert UNIXNU_FIXUP_RE.fullmatch(c.fixup_string)
+        c2 = cands[1]
+        assert c2.strategy == "24a446_tailcall_ret0"
+        assert c2.corroborated is True
+        assert c2.subcache_name == "dyld_shared_cache_arm64e.38"
+        assert c2.pc_va == cb_text_va + 0x508
+        assert c2.file_offset == 0x4508, f"Unexpected tailcall file_offset {c2.file_offset:#x}"
+        assert c2.new_hex == "00008052c0035fd6", f"Unexpected tailcall new_hex {c2.new_hex}"
+        assert UNIXNU_FIXUP_RE.fullmatch(c2.fixup_string)
         assert meta["subcache_entries"] == 2
 
 
@@ -1961,15 +2045,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tag = "PRIMARY" if idx == 0 else f"ALT-{idx}"
         print(f"\n=== [{tag}] Verified native-text-fixup ({c.strategy}) ===")
         print(f"  PC VA        : {c.pc_va:#x} ({c.subcache_name} + {c.file_offset:#x})")
-        print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)})")
-        print(f"  Replacement  : {c.new_hex}  ({format_insn_brief(c.new_insn, c.pc_va)})")
-        if c.strategy == "24a446_cbz_to_b":
+        if c.strategy == "24a446_tailcall_ret0":
+            print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)}; b {c.branch_target_va:#x})")
+            print(f"  Replacement  : {c.new_hex}  (mov w0, #0; ret)")
+            print(
+                f"  Anchor       : {c.anchor_label!r} ({c.syncdbv_kind}) @ {c.syncdbv_xref_va:#x} -> "
+                f"tail-call B @ {c.bl_pc_va:#x} -> target {c.branch_target_va:#x}"
+            )
+        elif c.strategy == "24a446_cbz_to_b":
+            print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)})")
+            print(f"  Replacement  : {c.new_hex}  ({format_insn_brief(c.new_insn, c.pc_va)})")
             print(
                 f"  Anchor       : {c.anchor_label!r} ({c.syncdbv_kind}) @ {c.syncdbv_xref_va:#x} -> "
                 f"BL @ {c.bl_pc_va:#x} -> target {c.branch_target_va:#x} "
                 f"(enabling_syncdbv_corroborated={c.corroborated})"
             )
         else:
+            print(f"  Original     : {c.orig_hex}  ({format_insn_brief(c.orig_insn, c.pc_va)})")
+            print(f"  Replacement  : {c.new_hex}  ({format_insn_brief(c.new_insn, c.pc_va)})")
             print(
                 f"  Anchor       : {c.anchor_label!r} ({c.syncdbv_kind}) xref @ {c.syncdbv_xref_va:#x} "
                 f"(dist={c.dist_insns} insns, same_4k_page={c.same_4k_page}, "
@@ -1979,12 +2072,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for line in c.context_lines:
             print(f"   {line}")
 
-    best = cands[0]
+    selected = [c for c in cands if c.strategy.startswith("24a446_") and c.corroborated] or [cands[0]]
     print("\n=== Ready-to-Use UniXNU Configuration ===")
     print("boot-arg (pack_variant.py A/B test):")
-    print(f"  text-fixup0={best.fixup_string}")
+    for si, sc in enumerate(selected):
+        print(f"  text-fixup{si}={sc.fixup_string}")
     print("\nboard.toml [payload]:")
-    print(f'  text_fixups = [\n    "{best.fixup_string}",\n  ]')
+    toml_entries = "".join(f'    "{sc.fixup_string}",\n' for sc in selected)
+    print(f"  text_fixups = [\n{toml_entries}  ]")
     return 0
 
 
