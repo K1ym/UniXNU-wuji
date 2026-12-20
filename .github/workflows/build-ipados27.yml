@@ -35,6 +35,10 @@ on:
         description: "Mark Setup as done in the Data seed (payload step)"
         type: boolean
         default: false
+      publish_private_tag:
+        description: "Optional tag to publish kernel.macho to PRIVATE K1ym/UniXNU-wuji-artifacts Release (empty = logs only)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -114,11 +118,32 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
           exit "$missing"
 
+      - name: Stage GPU firmware from private artifacts repo (private release only)
+        if: inputs.publish_private_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${GH_TOKEN:-}" ] || { echo "::error::ARTIFACTS_TOKEN secret is not configured"; exit 1; }
+          vis=$(gh api repos/K1ym/UniXNU-wuji-artifacts --jq .private)
+          [ "$vis" = "true" ] || { echo "::error::Target artifacts repo is NOT private!"; exit 1; }
+          mkdir -p "$UNIXNU_DEVICE/.cache/firmware/wuji-gpu"
+          for f in gen80200_aqe.fw gen80200_gmu.bin gen80200_sqe.fw gen80200_zap.mbn; do
+            gh api "repos/K1ym/UniXNU-wuji-artifacts/contents/gpu-fw/$f" -H "Accept: application/vnd.github.raw" > "$UNIXNU_DEVICE/.cache/firmware/wuji-gpu/$f"
+          done
+          ls -lh "$UNIXNU_DEVICE/.cache/firmware/wuji-gpu"
+
       - name: Configure and inspect plan
         id: check
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          if [ -n "${{ inputs.publish_private_tag }}" ]; then
+            defcfg="$UNIXNU_DEVICE/configs/$DEFCONFIG"
+            if ! grep -q "^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=" "$defcfg"; then
+              printf '\nCONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"\n' >> "$defcfg"
+            fi
+          fi
           ./unixnu defconfig "$DEFCONFIG" -D "$UNIXNU_DEVICE"
           ./unixnu status --json -D "$UNIXNU_DEVICE" | tee ../status-ipados27.json
           work=$(python3 -c "import json; d=json.load(open('../status-ipados27.json')); print(d.get('work',''))")
@@ -130,6 +155,43 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build kernel -D "$UNIXNU_DEVICE"
+
+      - name: Publish kernel to private K1ym/UniXNU-wuji-artifacts Release
+        if: inputs.publish_private_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
+          TAG: ${{ inputs.publish_private_tag }}
+        run: |
+          set -euo pipefail
+          vis=$(gh api repos/K1ym/UniXNU-wuji-artifacts --jq .private)
+          [ "$vis" = "true" ] || { echo "::error::Refusing to publish to non-private repo!"; exit 1; }
+          kdir=$(dirname "$(find UniXNU/out -name kernel.macho | head -n 1)")
+          [ -f "$kdir/kernel.macho" ] || { echo "::error::kernel.macho missing"; exit 1; }
+          rep=$(find UniXNU/out -name build-report.json | head -n 1)
+          python3 - "$rep" <<'PYCHK'
+          import json, sys
+          if sys.argv[1]:
+              d = json.loads(open(sys.argv[1]).read())
+              print("display build-report gpu_fw_embedded =", d.get("gpu_fw_embedded"))
+              assert d.get("gpu_fw_embedded") is True, "GPU FW not embedded!"
+          PYCHK
+          stage="$RUNNER_TEMP/priv-kernel"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp "$kdir/kernel.macho" "$stage/kernel.macho"
+          [ -f "$kdir/kernel.json" ] && cp "$kdir/kernel.json" "$stage/kernel.json"
+          [ -n "$rep" ] && cp "$rep" "$stage/display-build-report.json"
+          (cd "$stage" && shasum -a 256 * > SHA256SUMS)
+          cat "$stage/SHA256SUMS"
+          zipname="wuji-ipados27-kernel-${TAG}.zip"
+          (cd "$stage" && zip -q -1 "$RUNNER_TEMP/$zipname" *)
+          dev_sha=$(git -C device rev-parse --short HEAD)
+          notes="Kernel build ${TAG} (K1ym/UniXNU-wuji ${dev_sha}, UniXNU ${{ inputs.unixnu_rev }}). Built on macos-26 Xcode ${{ inputs.xcode }} with embedded Adreno 840v2 GPU firmware."
+          if gh release view "$TAG" --repo K1ym/UniXNU-wuji-artifacts >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/$zipname" --repo K1ym/UniXNU-wuji-artifacts --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/$zipname" --repo K1ym/UniXNU-wuji-artifacts --title "$TAG" --notes "$notes"
+          fi
+          rm -rf "$stage" "$RUNNER_TEMP/$zipname"
 
       - name: Build userdata
         id: userdata
@@ -272,4 +334,4 @@ jobs:
       - name: Remove proprietary inputs
         if: always()
         run: |
-          rm -rf UniXNU/out/ipsw UniXNU/out/feeds device/.cache/firmware UniXNU/out/*/tree/.cache/firmware UniXNU/out/*/*/*/tree/.cache/firmware
+          rm -rf UniXNU/out/ipsw UniXNU/out/feeds device/.cache/firmware UniXNU/out/*/tree/.cache/firmware UniXNU/out/*/*/*/tree/.cache/firmware "$RUNNER_TEMP/priv-kernel" UniXNU/out/*/*/*/kernel/kernel.macho
