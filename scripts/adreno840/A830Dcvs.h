@@ -93,6 +93,7 @@ struct A830DcvsConfig {
     uint32_t hostFloorKbps=0;           /* host DDR floor after S5 (pagani-gpu-ddr-floor) */
     uint32_t hostBootKbps=0;            /* host DDR boot vote (pagani-gpu-ddr) */
     uint8_t underrunFloorLevel=6;       /* host DDR level held while underruns grow below it (5.3.6) */
+    uint8_t darkFloorLevel=3;           /* host DDR level while screen is dark (restored to hostFloorKbps on wake) */
     /* policy (4.16) */
     uint32_t windowMs=16;               /* timer window when no TE arrives */
     uint32_t teTimeoutMs=50;            /* TEs older than this: back to the timer */
@@ -142,7 +143,7 @@ struct A830DcvsOps {
 };
 
 struct A830DcvsStats {
-    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
+    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,lateFrames,displayWaits,thermalCaps,busMaxEntries,floorRaises;
     uint32_t sustainHolds;              /* windows whose rules asked for more than the sustain limit */
     uint32_t touches,vsyncs,underruns;
     uint8_t level,bus,floor,ceiling,thermalCeiling,zone;
@@ -174,6 +175,7 @@ public:
     void noteSubmit();                  /* every submission (wake boost, idle clock) */
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
+    void noteDisplayWait();             /* direct-scanout swap entered producer fence wait */
     void noteUnderruns(uint32_t total); /* MDP INTF1 underrun count (cumulative) */
     void park();                        /* a reset is coming: hold the lowest level and its bus from the next tick on */
     void setAcd(bool running);          /* ACD came up or went away (ceiling) */
@@ -246,7 +248,7 @@ private:
     uint32_t lastBusyPermille_=0;
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,lateMaxUs_=0,
-             underrunTotal_=0,seenUnderruns_=0;
+             displayWait_=0,seenDisplayWait_=0,underrunTotal_=0,seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,parked_=0;
@@ -257,7 +259,7 @@ private:
     /* underruns */
     uint32_t underrunStreak_=0;
     uint64_t underrunAt_=0;
-    bool busMax_=false,floorRaised_=false;
+    bool busMax_=false,floorRaised_=false,darkDdrDropped_=false;
 };
 
 extern "C" {
@@ -265,6 +267,7 @@ extern "C" {
  * without this driver). All are interrupt-safe and do nothing before S10. */
 void adreno830_dcvs_vsync(void);                   /* each panel TE */
 void adreno830_dcvs_late_frame(uint32_t late_us);  /* a swap that missed its target TE by late_us */
+void adreno830_dcvs_display_wait(void);            /* direct-scanout swap entered producer fence wait */
 void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 underruns (INTR_STATUS bit 26) */
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);

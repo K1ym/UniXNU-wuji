@@ -237,6 +237,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool handoffOnly_=false;
     bool kernel_=false;
     bool closing_=false;
+    uint32_t inflight_ops_=0;/* off-lock ops (BoAlloc/BoImport/BoMap/BoFree/Submit) waited on in clientClose() */
     CoreBox *box_=nullptr;   /* own core and counters; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
     IOLock *lock_=nullptr;   /* this connection's own lock (M10): the core, its views and live_ */
     unsigned slot_=NativeAdrenoMaxClients;
@@ -264,6 +265,9 @@ class AGXDeviceUserClient : public IOUserClient {
     IOReturn locked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn allocBo(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn mapBo(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn freeBo(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size);
 public:
     void setHandoffOnly() {handoffOnly_=true;}
@@ -471,7 +475,8 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
     }
     if(!status) {
         max_views_=box->core.capacity();
-        box_=box;box=nullptr;lock_=lock;lock=nullptr;slot_=slot;kernel_=kernel;live_=true;opened_us_=nowUs();
+        box_=box;box=nullptr;lock_=lock;lock=nullptr;slot_=slot;kernel_=kernel;
+        __atomic_store_n(&closing_,false,__ATOMIC_RELEASE);__atomic_store_n(&live_,true,__ATOMIC_RELEASE);opened_us_=nowUs();
         if(kernel)g.kernel_client=this;
         else g.slots[slot].connection=this;
         ++g.opened;
@@ -534,11 +539,12 @@ IOReturn AGXDeviceUserClient::clientClose()
     IOLockUnlock(g.lock);
     if(lock_) {
         IOLockLock(lock_);
-        closing_=true;
+        __atomic_store_n(&closing_,true,__ATOMIC_RELEASE);
+        while(inflight_ops_>0)IOLockSleep(lock_,&inflight_ops_,THREAD_UNINT);
         if(live_) {
             const uint64_t peak=box_->core.windowPeak();
             const IOReturn status=box_->core.releaseAll(&g.clock,2000000);
-            live_=false;
+            __atomic_store_n(&live_,false,__ATOMIC_RELEASE);
             IOLockLock(g.lock);
             if(kernel_)g.kernel_client=nullptr;else if(slot_<NativeAdrenoMaxClients)g.slots[slot_].connection=nullptr;
             if(status) {
@@ -697,15 +703,24 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         return locked(NativeAdrenoMethodWaitFence,input,input_size,output,output_size);   /* the core refuses the sizes */
     NativeAdrenoAbiWaitFence request{};
     memcpy(&request,input,sizeof(request));
-    NativeAdrenoAbiWaitFence poll{request.fence,0};
+    /* fix23: Lock-free WaitFence fast path — checks memptrs[1] atomically with ZERO conn->lock_ and ZERO ring_lock.
+     * Fence IRQ retire_call (and freeBo's needs_retire fallback) retire job slots independently. */
+    if(!request.fence || request.fence>UINT32_MAX || !g.submit || !g.ring || !g.submit->issued(request.fence))
+        return locked(NativeAdrenoMethodWaitFence,input,input_size,output,output_size);
     const uint64_t began=nowUs();
     native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;
     adreno830_status_add64(&adreno830_status.waits,1);
-    IOReturn status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
     const uint64_t limit_us=request.timeout_ns?(request.timeout_ns+999)/1000:0;
+    const auto checkLockFree=[&]()->IOReturn {
+        if(!__atomic_load_n(&live_,__ATOMIC_ACQUIRE))
+            return __atomic_load_n(&closing_,__ATOMIC_ACQUIRE)?NativeAdrenoReturnAborted:kIOReturnNotReady;
+        if(g.submit->poisoned())return kIOReturnNotReady;
+        return g.submit->completed((uint32_t)request.fence)?kIOReturnSuccess:kIOReturnTimeout;
+    };
+    IOReturn status=checkLockFree();
     while(status==kIOReturnTimeout) {
         if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
-        if(closing_) {status=NativeAdrenoReturnAborted;break;}
+        if(__atomic_load_n(&closing_,__ATOMIC_ACQUIRE)) {status=NativeAdrenoReturnAborted;break;}
         const uint64_t waited=nowUs()-began;
         if(waited>=limit_us)break;
         const uint64_t left=limit_us-waited;
@@ -713,13 +728,12 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
         const NativeAdrenoRingFence slept=g.ring->observeFence((uint32_t)request.fence,&g.clock,left>UINT32_MAX?UINT32_MAX:(uint32_t)left,
             &observed);
-        status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
-        if(status==kIOReturnNotReady && closing_) {status=NativeAdrenoReturnAborted;break;}   /* closed while asleep */
+        status=checkLockFree();
         if(status!=kIOReturnTimeout)break;
         if(slept==NativeAdrenoRingFenceLost) {status=NativeAdrenoReturnNotResponding;break;}
-        /* Not yet complete after a sleep that ended: the deadline passed or a signal interrupted it (THREAD_ABORTSAFE): Timeout. */
         if(slept!=NativeAdrenoRingFenceComplete)break;
     }
+    NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodWaitFence,status);
     const uint64_t waited=nowUs()-began;
     if(NativeAdrenoKoptOn(NativeAdrenoKoptMeter))NativeAdrenoMeterRaise(&native_adreno_meter_fence,waited);
     native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
@@ -751,11 +765,29 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                 native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
                 return NativeAdrenoSubmitRetry;
             }
+            if(!input || input_size!=sizeof(NativeAdrenoAbiSubmit) || !output || output_size!=sizeof(NativeAdrenoAbiSubmitReply)) {
+                if(power)power->release();
+                NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodSubmit,kIOReturnBadArgument);
+                return kIOReturnBadArgument;
+            }
+            const auto *req=static_cast<const NativeAdrenoAbiSubmit *>(input);
+            NativeAdrenoUserClient::SubmitOp op{};
             lockMetered(lock_,Adreno830WaitConnection);
-            IOReturn result=live_ && !closing_?box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock):
-                kIOReturnNotReady;
-            if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
+            IOReturn result=live_ && !closing_?box_->core.submitBegin(req,&op):kIOReturnNotReady;
+            if(!result)++inflight_ops_;
             IOLockUnlock(lock_);
+            if(!result) {
+                uint32_t fence=0,retry=0;
+                const IOReturn work=box_->core.submitWork(op,&fence,&retry);
+                NativeAdrenoAbiSubmitReply reply{};
+                lockMetered(lock_,Adreno830WaitConnection);
+                result=box_->core.submitCommit(op,work,fence,retry,&reply);
+                if(result==NativeAdrenoSubmitRetry)*retry_fence=retry;
+                if(--inflight_ops_==0 && closing_)IOLockWakeup(lock_,&inflight_ops_,true);
+                IOLockUnlock(lock_);
+                if(!result)memcpy(output,&reply,sizeof(reply));
+            }
+            NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodSubmit,result);
             if(power)power->release();
             if(result==kIOReturnSuccess) {
                 /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
@@ -814,13 +846,22 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     native_adreno_metal_diag.inflight=NativeAdrenoMethodBoImport+1;
     IOReturn status=kIOReturnNotReady;
     if(lock_) {
+        NativeAdrenoUserClient::ImportOp op{};
         lockMetered(lock_,Adreno830WaitConnection);
-        if(live_) {
+        if(live_ && !closing_) {
             box_->core.setScanout(scanout.memory?&scanout:nullptr);
-            status=box_->core.importBo(&request,task,&reply);
+            status=box_->core.importBoBegin(&request,task,&op);
             box_->core.setScanout(nullptr);
+            if(!status)++inflight_ops_;
         }
         IOLockUnlock(lock_);
+        if(!status) {
+            const IOReturn work=box_->core.importBoWork(op,task);
+            lockMetered(lock_,Adreno830WaitConnection);
+            status=box_->core.importBoCommit(op,work,closing_,&reply);
+            if(--inflight_ops_==0 && closing_)IOLockWakeup(lock_,&inflight_ops_,true);
+            IOLockUnlock(lock_);
+        }
     }
     if(memory)memory->release();
     native_adreno_metal_diag.inflight=0;
@@ -828,6 +869,81 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     native_adreno_metal_diag.last_selector=NativeAdrenoMethodBoImport;
     native_adreno_metal_diag.last_status=uint32_t(status);
     if(!status)memcpy(output,&reply,sizeof(reply));
+    return status;
+}
+IOReturn AGXDeviceUserClient::allocBo(const void *input,size_t input_size,void *output,size_t output_size)
+{
+    if(!input || input_size!=sizeof(NativeAdrenoAbiBoAlloc) || !output || output_size!=sizeof(NativeAdrenoAbiBoAllocReply)) {
+        NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoAlloc,kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+    }
+    if(!lock_)return kIOReturnNotReady;
+    NativeAdrenoAbiBoAlloc request{};memcpy(&request,input,sizeof(request));
+    NativeAdrenoUserClient::AllocOp op{};
+    lockMetered(lock_,Adreno830WaitConnection);
+    IOReturn status=live_ && !closing_?box_->core.allocBoBegin(&request,&g.clock,&op):kIOReturnNotReady;
+    if(!status)++inflight_ops_;
+    IOLockUnlock(lock_);
+    if(!status) {
+        const IOReturn work=box_->core.allocBoWork(op,&g.clock);
+        NativeAdrenoAbiBoAllocReply reply{};
+        lockMetered(lock_,Adreno830WaitConnection);
+        status=box_->core.allocBoCommit(op,work,closing_,&reply);
+        if(--inflight_ops_==0 && closing_)IOLockWakeup(lock_,&inflight_ops_,true);
+        IOLockUnlock(lock_);
+        if(!status)memcpy(output,&reply,sizeof(reply));
+    }
+    NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoAlloc,status);
+    return status;
+}
+IOReturn AGXDeviceUserClient::mapBo(const void *input,size_t input_size,void *output,size_t output_size)
+{
+    if(!input || input_size!=sizeof(NativeAdrenoAbiBoMap) || !output || output_size!=sizeof(NativeAdrenoAbiBoMapReply)) {
+        NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoMap,kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+    }
+    if(!lock_)return kIOReturnNotReady;
+    NativeAdrenoAbiBoMap request{};memcpy(&request,input,sizeof(request));
+    NativeAdrenoUserClient::MapOp op{};
+    lockMetered(lock_,Adreno830WaitConnection);
+    IOReturn status=live_ && !closing_?box_->core.mapBoBegin(&request,&op):kIOReturnNotReady;
+    if(!status)++inflight_ops_;
+    IOLockUnlock(lock_);
+    if(!status) {
+        uint64_t vm_handle=0;
+        const IOReturn work=box_->core.mapBoWork(op,&vm_handle);
+        NativeAdrenoAbiBoMapReply reply{};
+        lockMetered(lock_,Adreno830WaitConnection);
+        status=box_->core.mapBoCommit(op,work,vm_handle,&reply);
+        if(--inflight_ops_==0 && closing_)IOLockWakeup(lock_,&inflight_ops_,true);
+        IOLockUnlock(lock_);
+        if(!status)memcpy(output,&reply,sizeof(reply));
+    }
+    NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoMap,status);
+    return status;
+}
+IOReturn AGXDeviceUserClient::freeBo(const void *input,size_t input_size,void *,size_t output_size)
+{
+    if(!input || input_size!=sizeof(NativeAdrenoAbiBoFree) || output_size) {
+        NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoFree,kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+    }
+    if(!lock_)return kIOReturnNotReady;
+    NativeAdrenoAbiBoFree request{};memcpy(&request,input,sizeof(request));
+    NativeAdrenoUserClient::FreeOp op{};
+    lockMetered(lock_,Adreno830WaitConnection);
+    IOReturn status=live_ && !closing_?box_->core.freeBoBegin(&request,&op):kIOReturnNotReady;
+    if(!status)++inflight_ops_;
+    IOLockUnlock(lock_);
+    if(!status) {
+        bool unmapped_ok=false;
+        const IOReturn work=box_->core.freeBoWork(op,&unmapped_ok);
+        lockMetered(lock_,Adreno830WaitConnection);
+        status=box_->core.freeBoCommit(op,work,unmapped_ok);
+        if(--inflight_ops_==0 && closing_)IOLockWakeup(lock_,&inflight_ops_,true);
+        IOLockUnlock(lock_);
+    }
+    NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoFree,status);
     return status;
 }
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
@@ -872,7 +988,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     if(method==NativeAdrenoMethodWaitFence)status=connection->waitFence(input,input_size,output,output_size);
     else if(method==NativeAdrenoMethodSubmit)status=connection->submit(input,input_size,output,output_size);
     else {
-        status=connection->locked(method,input,input_size,output,output_size);
+        if(method==NativeAdrenoMethodBoAlloc)status=connection->allocBo(input,input_size,output,output_size);
+        else if(method==NativeAdrenoMethodBoMap)status=connection->mapBo(input,input_size,output,output_size);
+        else if(method==NativeAdrenoMethodBoFree)status=connection->freeBo(input,input_size,output,output_size);
+        else status=connection->locked(method,input,input_size,output,output_size);
         if(method==NativeAdrenoMethodBoMap && !status && !connection->kernel_ && connection->lock_) {
             lockMetered(connection->lock_,Adreno830WaitConnection);
             const uint64_t peak=connection->live_?connection->box_->core.windowPeak():0;

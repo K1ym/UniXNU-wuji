@@ -2585,6 +2585,15 @@ extern "C" void native_adreno_disarm_display_watch(void)
     __atomic_store_n(&gDispFenceWatch.armed, 0u, __ATOMIC_RELEASE);
 }
 
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *recovery_epoch)
+{
+    if (!ring_done || !__atomic_load_n(&g830.running, __ATOMIC_ACQUIRE)) return false;
+    ring_done[0] = g830.fence.completed();
+    ring_done[1] = 0u;
+    if (recovery_epoch) *recovery_epoch = __atomic_load_n(&adreno830_status.recoveries, __ATOMIC_ACQUIRE);
+    return true;
+}
+
 #ifdef ADRENO830_HOST_TEST
 /* Host tests: a fresh device (the static object is rebuilt in place) and the host's kernel services. */
 extern "C" void adreno830_start_reset(void)

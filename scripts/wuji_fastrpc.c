@@ -15,9 +15,9 @@
 #define FRPC_MAX_BUFS    16U
 
 static uint32_t
-align4(uint32_t v)
+align8(uint32_t v)
 {
-	return (v + 3U) & ~3U;
+	return (v + 7U) & ~7U;
 }
 
 static uint32_t
@@ -112,9 +112,18 @@ int
 wuji_fastrpc_parse_rsp(const uint8_t *raw, size_t len, struct wuji_fastrpc_rsp *out)
 {
 	if (!raw || !out || len < 12U) return -1;
+	mzero(out, sizeof(*out));
 	out->ctx      = rd_le64(raw + 0U);
 	out->retval   = (int32_t)rd_le32(raw + 8U);
 	out->reserved = (len >= 16U) ? rd_le32(raw + 12U) : 0U;
+	if (len >= 24U) {
+		out->early_wake_time = rd_le32(raw + 16U);
+		out->version         = rd_le32(raw + 20U);
+		/* frpc-adsprpc.ko 0x90f4..0x9378: v2 rsp_flags==1 is FASTRPC_EARLY_WAKEUP_INDICATION */
+		if (out->version == 2U && out->reserved == 1U) {
+			out->is_early_wakeup = true;
+		}
+	}
 	return 0;
 }
 
@@ -137,10 +146,12 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 	const uint32_t ibuf_bytes  = nbufs * (uint32_t)sizeof(struct wuji_fastrpc_invoke_buf);
 	const uint32_t pages_bytes = nbufs * (uint32_t)sizeof(struct wuji_fastrpc_phy_page);
 	const uint32_t meta_bytes  = rpra_bytes + ibuf_bytes + pages_bytes;
-	if (meta_bytes > WUJI_FRPC_ARGS_OFF) return -3;
+	const uint32_t meta_total  = meta_bytes + WUJI_FRPC_META_TRAILER;
+	if (meta_total > WUJI_FRPC_META_PAGE_SZ || WUJI_FRPC_META_PAGE_SZ > WUJI_FRPC_ARGS_OFF) return -3;
 
 	uint8_t *meta = rpc->arena_va + WUJI_FRPC_META_OFF;
-	mzero(meta, meta_bytes);
+	/* Always zero the full 4 KiB metadata page (including 484B fdlist/crc/poll/perf trailer) */
+	mzero(meta, WUJI_FRPC_META_PAGE_SZ);
 
 	struct wuji_fastrpc_remote_buf *rpra  = (struct wuji_fastrpc_remote_buf *)meta;
 	struct wuji_fastrpc_invoke_buf *ibuf  = (struct wuji_fastrpc_invoke_buf *)(meta + rpra_bytes);
@@ -157,8 +168,8 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 		arg_off[i] = cursor;
 		const uint32_t iova = rpc->arena_iova + cursor;
 
-		rpra[i].pv  = (uint64_t)iova;
-		rpra[i].len = (uint64_t)blen;
+		rpra[i].pv    = (blen > 0U) ? (uint64_t)iova : 0ULL;
+		rpra[i].len   = (uint64_t)blen;
 		ibuf[i].num   = (blen > 0U) ? 1U : 0U;
 		ibuf[i].pgidx = i;
 		pages[i].addr = (blen > 0U) ? wuji_fastrpc_dsp_addr(iova) : 0ULL;
@@ -177,13 +188,14 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 
 	struct wuji_fastrpc_msg msg;
 	mzero(&msg, sizeof(msg));
-	msg.pid    = WUJI_FASTRPC_CLIENT_ID;
+	/* frpc-adsprpc.ko fastrpc_invoke_send (0xd230..0xd238): kernel handle=1 sends pid=0 */
+	msg.pid    = (handle == WUJI_FASTRPC_HDL_INIT) ? 0 : WUJI_FASTRPC_CLIENT_ID;
 	msg.tid    = WUJI_FASTRPC_CLIENT_ID;
 	msg.ctx    = wuji_fastrpc_make_ctx(rpc->next_ctx_id++);
 	msg.handle = handle;
 	msg.sc     = sc;
 	msg.addr   = (nbufs > 0U) ? wuji_fastrpc_dsp_addr(rpc->arena_iova + WUJI_FRPC_META_OFF) : 0ULL;
-	msg.size   = (nbufs > 0U) ? (uint64_t)align4k(meta_bytes) : 0ULL;
+	msg.size   = (nbufs > 0U) ? (uint64_t)align4k(meta_total) : 0ULL;
 
 #if defined(__aarch64__) && defined(KERNEL)
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -217,7 +229,14 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 int
 wuji_fastrpc_init_attach(struct wuji_fastrpc *rpc, int32_t *dsp_rv)
 {
-	return wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_INIT, WUJI_FRPC_SC_INIT_ATTACH, NULL, 0U, dsp_rv);
+	/* Stock Wuji frpc-adsprpc.ko fastrpc_init_attach (0x12448..0x12498):
+	 * handle=1, sc=0x00010000 (method=0, nin=1, nout=0), in[0]=4-byte tgid, msg.pid=0. */
+	uint8_t tgid_buf[4];
+	wr_le32(tgid_buf, (uint32_t)WUJI_FASTRPC_CLIENT_ID);
+	struct wuji_fastrpc_buf bufs[1] = {
+		{ tgid_buf, (uint32_t)sizeof(tgid_buf) },
+	};
+	return wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_INIT, WUJI_FRPC_SC_INIT_ATTACH, bufs, 1U, dsp_rv);
 }
 
 int
@@ -369,7 +388,11 @@ wuji_fastrpc_listener_get_in_bufs2(struct wuji_fastrpc *rpc,
 	return rc;
 }
 
-/* --- Reverse-RPC Packed Buffer Helpers --- */
+/* --- Reverse-RPC Packed Buffer Helpers ---
+ * Exact Qualcomm adsp_listener_next2 packed format:
+ *   each buffer starts with a 4-byte LE length; if length > 0, the body starts at
+ *   align8(pos) (zero-padded between length and body), followed immediately by
+ *   the next 4-byte length (no trailing pad). Output buffer lengths follow inputs. */
 int
 wuji_fastrpc_pack_bufs(const struct wuji_fastrpc_buf *bufs, uint32_t count,
                        const uint32_t *trailing_lens, uint32_t trailing_count,
@@ -378,22 +401,24 @@ wuji_fastrpc_pack_bufs(const struct wuji_fastrpc_buf *bufs, uint32_t count,
 	if (!dst || !len_out) return -1;
 	uint32_t pos = 0U;
 	for (uint32_t i = 0U; i < count; ++i) {
-		pos = align4(pos);
 		const uint32_t blen = bufs[i].len;
-		if (pos + 4U > cap || blen > cap - pos - 4U) return -2;
+		if (pos > cap || cap - pos < 4U) return -2;
 		wr_le32(dst + pos, blen);
 		pos += 4U;
-		if (blen > 0U && bufs[i].ptr) {
-			mcpy(dst + pos, bufs[i].ptr, blen);
+		if (blen > 0U) {
+			const uint32_t start = align8(pos);
+			if (start > cap || blen > cap - start) return -2;
+			while (pos < start) dst[pos++] = 0U;
+			if (bufs[i].ptr) {
+				mcpy(dst + pos, bufs[i].ptr, blen);
+			} else {
+				mzero(dst + pos, blen);
+			}
+			pos += blen;
 		}
-		pos += blen;
-		const uint32_t pad_end = align4(pos);
-		if (pad_end > cap) return -2;
-		while (pos < pad_end) dst[pos++] = 0U;
 	}
 	for (uint32_t i = 0U; i < trailing_count; ++i) {
-		pos = align4(pos);
-		if (pos + 4U > cap) return -2;
+		if (pos > cap || cap - pos < 4U) return -2;
 		wr_le32(dst + pos, trailing_lens[i]);
 		pos += 4U;
 	}
@@ -419,18 +444,22 @@ unpack_inbufs(uint32_t sc, const uint8_t *raw, uint32_t len, struct unpacked_rev
 
 	uint32_t pos = 0U;
 	for (uint32_t i = 0U; i < u->nin; ++i) {
-		pos = align4(pos);
-		if (pos + 4U > len) return -2;
+		if (pos > len || len - pos < 4U) return -2;
 		const uint32_t blen = rd_le32(raw + pos);
 		pos += 4U;
-		if (blen > len - pos) return -3;
-		u->in_ptr[i] = raw + pos;
-		u->in_len[i] = blen;
-		pos += blen;
+		if (blen > 0U) {
+			pos = align8(pos);
+			if (pos > len || blen > len - pos) return -3;
+			u->in_ptr[i] = raw + pos;
+			u->in_len[i] = blen;
+			pos += blen;
+		} else {
+			u->in_ptr[i] = NULL;
+			u->in_len[i] = 0U;
+		}
 	}
 	for (uint32_t i = 0U; i < u->nout; ++i) {
-		pos = align4(pos);
-		if (pos + 4U > len) return -4;
+		if (pos > len || len - pos < 4U) return -4;
 		u->out_len[i] = rd_le32(raw + pos);
 		pos += 4U;
 	}
@@ -461,23 +490,23 @@ handle_rev_remotectl(struct wuji_fastrpc *rpc, uint32_t sc,
 		char name[64];
 		if (!copy_cstr_buf(u->in_ptr[1], u->in_len[1], name, sizeof(name))) return AEE_EBADPARM;
 		uint8_t out0[8] = { 0 };
-		uint8_t dlerr[64] = { 0 };
-		uint32_t dl_len = (u->out_len[1] < sizeof(dlerr)) ? u->out_len[1] : (uint32_t)sizeof(dlerr);
 		if (seq(name, "apps_std")) {
 			wr_le32(out0 + 0U, WUJI_FASTRPC_HDL_APPS_STD);
 			wr_le32(out0 + 4U, 0U);
-			struct wuji_fastrpc_buf ob[2] = { { out0, 8U }, { dlerr, dl_len } };
-			(void)wuji_fastrpc_pack_bufs(ob, 2U, NULL, 0U, outbufs, outcap, outlen_out);
+			struct wuji_fastrpc_buf ob[2] = { { out0, 8U }, { NULL, u->out_len[1] } };
+			if (wuji_fastrpc_pack_bufs(ob, 2U, NULL, 0U, outbufs, outcap, outlen_out) != 0) {
+				return AEE_ENOMEMORY;
+			}
 			return AEE_SUCCESS;
 		}
 		return AEE_ENOSUCH;
 	}
 	if (method == 1U /* close */ && u->nin >= 1U && u->nout >= 2U) {
 		uint8_t out0[4] = { 0 };
-		uint8_t dlerr[64] = { 0 };
-		uint32_t dl_len = (u->out_len[1] < sizeof(dlerr)) ? u->out_len[1] : (uint32_t)sizeof(dlerr);
-		struct wuji_fastrpc_buf ob[2] = { { out0, 4U }, { dlerr, dl_len } };
-		(void)wuji_fastrpc_pack_bufs(ob, 2U, NULL, 0U, outbufs, outcap, outlen_out);
+		struct wuji_fastrpc_buf ob[2] = { { out0, 4U }, { NULL, u->out_len[1] } };
+		if (wuji_fastrpc_pack_bufs(ob, 2U, NULL, 0U, outbufs, outcap, outlen_out) != 0) {
+			return AEE_ENOMEMORY;
+		}
 		return AEE_SUCCESS;
 	}
 	return AEE_EUNSUPPORTED;
@@ -528,24 +557,34 @@ handle_rev_apps_std(struct wuji_fastrpc *rpc, uint32_t sc,
 	}
 	case 4U: /* fread(sin, bufLen) -> {readLen, bEOF}, buf */ {
 		if (u->nin < 1U || u->in_len[0] < 8U || u->nout < 2U) return AEE_EBADPARM;
-		const uint32_t fd   = rd_le32(u->in_ptr[0] + 0U);
-		uint32_t req_len    = rd_le32(u->in_ptr[0] + 4U);
-		if (req_len > u->out_len[1]) req_len = u->out_len[1];
-		/* Place data directly into a scratch region at end of outbufs if room permits */
-		if (req_len + 32U > outcap) req_len = (outcap > 32U) ? (outcap - 32U) : 0U;
-		uint8_t *tmp = outbufs + 24U; /* safe offset after header; we pack into outbufs below */
+		const uint32_t fd       = rd_le32(u->in_ptr[0] + 0U);
+		uint32_t req_len        = rd_le32(u->in_ptr[0] + 4U);
+		const uint32_t out1_len = u->out_len[1];
+		if (outcap < 24U || out1_len > outcap - 24U) return AEE_ENOMEMORY;
+		if (req_len > out1_len) req_len = out1_len;
+		/* Exact 8-byte aligned adsp_listener_next2 packing:
+		 *   +0: len0=8, +4: pad=0, +8: got, +12: eof, +16: len1=out1_len, +20: pad=0, +24: data[out1_len] */
 		uint32_t got = 0U;
 		int32_t eof = 0;
-		if (wuji_sscfs_fread(rpc->fs, fd, tmp, req_len, &got, &eof) != 0) return AEE_EFAILED;
-		/* Manual exact packing so we don't overlap tmp */
+		if (req_len > 0U) {
+			if (wuji_sscfs_fread(rpc->fs, fd, outbufs + 24U, req_len, &got, &eof) != 0) {
+				return AEE_EFAILED;
+			}
+		}
+		if (got < out1_len) {
+			mzero(outbufs + 24U + got, out1_len - got);
+		}
 		wr_le32(outbufs + 0U,  8U);
-		wr_le32(outbufs + 4U,  got);
-		wr_le32(outbufs + 8U,  (uint32_t)eof);
-		wr_le32(outbufs + 12U, got);
-		for (uint32_t i = 0U; i < got; ++i) outbufs[16U + i] = tmp[i];
-		uint32_t end = align4(16U + got);
-		for (uint32_t i = 16U + got; i < end && i < outcap; ++i) outbufs[i] = 0U;
-		*outlen_out = end;
+		wr_le32(outbufs + 4U,  0U);
+		wr_le32(outbufs + 8U,  got);
+		wr_le32(outbufs + 12U, (uint32_t)eof);
+		wr_le32(outbufs + 16U, out1_len);
+		if (out1_len > 0U) {
+			wr_le32(outbufs + 20U, 0U);
+			*outlen_out = 24U + out1_len;
+		} else {
+			*outlen_out = 20U;
+		}
 		return AEE_SUCCESS;
 	}
 	case 5U: /* fwrite(sin, buf) -> {written, bEOF} */ {
@@ -599,6 +638,16 @@ handle_rev_apps_std(struct wuji_fastrpc *rpc, uint32_t sc,
 	case 13U: /* ferror(sin) -> err */ {
 		if (u->nin < 1U || u->in_len[0] < 4U || u->nout < 1U) return AEE_EBADPARM;
 		uint8_t out0[4] = { 0 };
+		if (method == 12U) {
+			int32_t pos = 0;
+			uint64_t fl = 0ULL;
+			const uint32_t fd = rd_le32(u->in_ptr[0]);
+			if (wuji_sscfs_ftell(rpc->fs, fd, &pos) == 0 &&
+			    wuji_sscfs_flen(rpc->fs, fd, &fl) == 0 &&
+			    pos >= 0 && (uint64_t)pos >= fl) {
+				wr_le32(out0, 1U);
+			}
+		}
 		struct wuji_fastrpc_buf ob[1] = { { out0, 4U } };
 		(void)wuji_fastrpc_pack_bufs(ob, 1U, NULL, 0U, outbufs, outcap, outlen_out);
 		return AEE_SUCCESS;
@@ -641,17 +690,21 @@ handle_rev_apps_std(struct wuji_fastrpc *rpc, uint32_t sc,
 	}
 	case 20U: /* fgets(sin, bufLen) -> {bEOF}, buf */ {
 		if (u->nin < 1U || u->in_len[0] < 8U || u->nout < 2U) return AEE_EBADPARM;
-		const uint32_t fd = rd_le32(u->in_ptr[0] + 0U);
-		uint32_t blen = u->out_len[1];
-		char line[512];
-		if (blen > sizeof(line)) blen = (uint32_t)sizeof(line);
-		mzero(line, blen);
+		const uint32_t fd       = rd_le32(u->in_ptr[0] + 0U);
+		const uint32_t out1_len = u->out_len[1];
+		if (outcap < 16U || out1_len > outcap - 16U) return AEE_ENOMEMORY;
+		/* Exact 8-byte aligned packing:
+		 *   +0: len0=4, +4: pad=0, +8: eof, +12: len1=out1_len, +16: line[out1_len] */
+		if (out1_len > 0U) mzero(outbufs + 16U, out1_len);
 		int32_t eof = 0;
-		if (wuji_sscfs_fgets(rpc->fs, fd, line, blen, &eof) != 0) return AEE_EFAILED;
-		uint8_t out0[4];
-		wr_le32(out0, (uint32_t)eof);
-		struct wuji_fastrpc_buf ob[2] = { { out0, 4U }, { line, blen } };
-		(void)wuji_fastrpc_pack_bufs(ob, 2U, NULL, 0U, outbufs, outcap, outlen_out);
+		if (wuji_sscfs_fgets(rpc->fs, fd, (char *)(outbufs + 16U), out1_len, &eof) != 0) {
+			return AEE_EFAILED;
+		}
+		wr_le32(outbufs + 0U,  4U);
+		wr_le32(outbufs + 4U,  0U);
+		wr_le32(outbufs + 8U,  (uint32_t)eof);
+		wr_le32(outbufs + 12U, out1_len);
+		*outlen_out = 16U + out1_len;
 		return AEE_SUCCESS;
 	}
 	case 22U: /* fileExists(path) -> uint8_t exists (verified 1-byte out[0] in libadsprpc.so!) */ {
@@ -723,8 +776,10 @@ handle_rev_apps_std(struct wuji_fastrpc *rpc, uint32_t sc,
 		if (!wuji_sscfs_exists(rpc->fs, path, &is_dir, &sz)) return AEE_ENOSUCH;
 		uint8_t st[96];
 		mzero(st, sizeof(st));
-		wr_le64(st + 16U, is_dir ? 0040755ULL : 0100644ULL); /* tst_mode */
-		wr_le64(st + 24U, 1ULL);                              /* tst_nlink */
+		/* apps_std_STAT layout: dev@0(8), rdev@8(8), ino@16(8), mode@24(4), nlink@28(4), size@40(8) */
+		wr_le64(st + 16U, 1ULL);                              /* tst_ino */
+		wr_le32(st + 24U, is_dir ? 0040755U : 0100644U);      /* tst_mode */
+		wr_le32(st + 28U, is_dir ? 2U : 1U);                  /* tst_nlink */
 		wr_le64(st + 40U, sz);                                /* tst_size */
 		struct wuji_fastrpc_buf ob[1] = { { st, sizeof(st) } };
 		(void)wuji_fastrpc_pack_bufs(ob, 1U, NULL, 0U, outbufs, outcap, outlen_out);

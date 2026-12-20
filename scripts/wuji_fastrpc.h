@@ -6,12 +6,12 @@
  * Binary-verified SM8850 Wuji constants (canoe_v2.dts:9748,9795 + frpc-adsprpc.ko):
  *   - WUJI_FASTRPC_CB_SID      = 6u  (compute-cb@4 reg=<0x06>, pd-type=5)
  *   - WUJI_FASTRPC_SID_POS     = 56u (0x38, qcom,dsp-iova-format=<0x01>)
- *   - WUJI_FASTRPC_PD_SENSORS  = 2u  (msg.ctx = (ctxid << 4) | 2u)
+ *   - WUJI_FASTRPC_PD_SENSORS  = 2u  (msg.ctx = (seq << 16) | (1u << 6) | 2u; low 6 bits = PD)
  *   - msg.addr & pages[i].addr = ((uint64_t)6u << 56) | iova32  (0x0600000010000000ULL)
  *   - rpra[i].pv               = plain 32-bit IOVA (0x1000xxxx)
  *
- * Binary-verified IDL methods (from stock Wuji vendor_a/lib64/libadsprpc.so):
- *   - INIT_ATTACH:              handle=1, sc=0x00000000 (or method 0, 0 in, 0 out)
+ * Binary-verified IDL methods (from stock Wuji frpc-adsprpc.ko + vendor_a/lib64/libadsprpc.so):
+ *   - INIT_ATTACH (SNS PD=3->2):handle=1, sc=0x00010000 (method 0, 1 in = 4B tgid, 0 out, msg.pid=0)
  *   - remotectl_open:           handle=0, sc=0x00020200 (2 in, 2 out)
  *   - remotectl_close:          handle=0, sc=0x01010200 (1 in, 2 out)
  *   - adsp_default_listener_reg:handle=opened, sc=0x00000000
@@ -54,8 +54,8 @@ extern "C" {
 #define WUJI_FRPC_SCALARS_INBUFS(sc) (((uint32_t)(sc) >> 16) & 0xFFU)
 #define WUJI_FRPC_SCALARS_OUTBUFS(sc)(((uint32_t)(sc) >> 8)  & 0xFFU)
 
-/* Binary-verified scalars */
-#define WUJI_FRPC_SC_INIT_ATTACH     WUJI_FRPC_SCALARS_MAKE(0U, 0U, 0U)
+/* Binary-verified scalars (frpc-adsprpc.ko fastrpc_init_attach 0x1248c..0x12498) */
+#define WUJI_FRPC_SC_INIT_ATTACH     WUJI_FRPC_SCALARS_MAKE(0U, 1U, 0U) /* 0x00010000 */
 #define WUJI_FRPC_SC_REMOTECTL_OPEN  WUJI_FRPC_SCALARS_MAKE(0U, 2U, 2U) /* 0x00020200 */
 #define WUJI_FRPC_SC_REMOTECTL_CLOSE WUJI_FRPC_SCALARS_MAKE(1U, 1U, 2U) /* 0x01010200 */
 #define WUJI_FRPC_SC_DEF_LISTENER_RG WUJI_FRPC_SCALARS_MAKE(0U, 0U, 0U) /* 0x00000000 */
@@ -65,6 +65,8 @@ extern "C" {
 
 /* Arena layout inside 2 MiB SMMU WC arena (0x10000000..0x10200000) */
 #define WUJI_FRPC_META_OFF           0x00000000U /* 4 KiB metadata header */
+#define WUJI_FRPC_META_PAGE_SZ       0x00001000U /* 4 KiB metadata page */
+#define WUJI_FRPC_META_TRAILER       0x000001E4U /* 484B: fdlist(128)+crc(256)+poll(4)+perf(96) */
 #define WUJI_FRPC_ARGS_OFF           0x00004000U /* Arg buffers starting +16 KiB */
 #define WUJI_FRPC_INBUFS_MAX         (128U * 1024U)
 #define WUJI_FRPC_OUTBUFS_MAX        (128U * 1024U)
@@ -76,11 +78,21 @@ wuji_fastrpc_dsp_addr(uint32_t iova32)
 	return ((uint64_t)WUJI_FASTRPC_CB_SID << WUJI_FASTRPC_SID_POS) | (uint64_t)iova32;
 }
 
-/* Encode FastRPC invoke context token (ctxid << 4) | PD_SENSORS(2). */
+/* Encode FastRPC invoke context token matching stock frpc-adsprpc.ko (0xbb18..0xbb3c, 0xd23c..0xd258):
+ *   bits [63:16] = monotonic sequence (ctx_id)
+ *   bits [15: 6] = non-zero IDR slot (1 -> 0x40)
+ *   bits [ 5: 0] = PD selector (2 = PD_SENSORS; never pollute bits [5:2]!) */
 static inline uint64_t
 wuji_fastrpc_make_ctx(uint64_t ctx_id)
 {
-	return (ctx_id << 4) | (uint64_t)WUJI_FASTRPC_PD_SENSORS;
+	return (ctx_id << 16) | (1ULL << 6) | (uint64_t)WUJI_FASTRPC_PD_SENSORS;
+}
+
+/* Match DSP response ctx against sent ctx (frpc-adsprpc.ko 0x92e8 masks low 4 PD bits). */
+static inline bool
+wuji_fastrpc_ctx_matches(uint64_t rsp_ctx, uint64_t want_ctx)
+{
+	return (rsp_ctx & ~0xFULL) == (want_ctx & ~0xFULL);
 }
 
 /* Wire structures matching Linux drivers/misc/fastrpc.c */
@@ -97,7 +109,10 @@ struct wuji_fastrpc_msg {
 struct wuji_fastrpc_rsp {
 	uint64_t ctx;
 	int32_t  retval;
-	uint32_t reserved;
+	uint32_t reserved;        /* rsp_flags on 24B rspv2 */
+	uint32_t early_wake_time; /* offset +16 on 24B rspv2 */
+	uint32_t version;         /* offset +20 on 24B rspv2 (2 = v2) */
+	bool     is_early_wakeup; /* true when len>=24 && version==2 && rsp_flags==1 */
 };
 
 struct wuji_fastrpc_remote_buf {

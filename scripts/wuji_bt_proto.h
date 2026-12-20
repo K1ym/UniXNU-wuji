@@ -90,7 +90,8 @@ extern "C" {
 #define WUJI_BT_IBS_WAKE_IND          0xFDU
 #define WUJI_BT_IBS_SLEEP_IND         0xFEU
 #define WUJI_BT_BOOT_BAUD             115200U
-#define WUJI_BT_OPER_BAUD             3200000U
+#define WUJI_BT_SAFE_BOOT_BAUD        WUJI_BT_BOOT_BAUD /* Single-attempt proven clean boot */
+#define WUJI_BT_OPER_BAUD             3200000U /* Advertised /arm-io/bluetooth transport-speed */
 #define WUJI_BT_OVERSAMPLING          16U
 
 /* Post-LUN4 Wi-Fi coexistence settle budget (serialize BT after WCN7860 Wi-Fi S2b-NET) */
@@ -228,13 +229,74 @@ bool wuji_bt_wifi_status_is_terminal(const char *status_line);
 #define WUJI_BT_FAULT_LATCH_SEC       120U
 
 /* Plan next automatic bring-up attempt for `consec_fails` prior failures:
- *   0 -> 3200000 baud, 0 ms backoff
- *   1 -> 3000000 baud, 2000 ms backoff
- *   2 ->  115200 baud, 5000 ms backoff
+ *   0 -> 115200 baud, 0 ms backoff   (single-attempt clean boot; zero extra BT_EN pulses)
+ *   1 -> 115200 baud, 2000 ms backoff
+ *   2 -> 115200 baud, 5000 ms backoff
  *   >= 3 -> false (fault latch for 120 s) */
 bool wuji_bt_auto_retry_plan(uint32_t consec_fails,
                              uint32_t *baud_out,
                              uint32_t *backoff_ms_out);
+
+/* ---- In-Kernel HCI TX Filter (BLE 5.x LE Event Mask + 2.4 GHz Wi-Fi Coex Clamp) ---- */
+
+#define WUJI_BT_HCI_OP_LE_SET_EVENT_MASK      0x2001U
+#define WUJI_BT_HCI_OP_LE_SET_SCAN_PARAMS     0x200BU
+#define WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS 0x2041U
+/* Standard BLE 4.1-5.1 LE meta-event mask matching UniXNU/QcaBluetooth#6 (279e1ca) &
+ * unixnu-elden BtBridge.c (8eb0c57): bits 0-6, 9, 11-15, 17-18, 23 (enables subevent 0x0D). */
+#define WUJI_BT_LE_EVENT_MASK_BLE5            0x0086FA7FULL
+/* 2.4 GHz Wi-Fi/BT coex scan bounds matching UniXNU/QcaBluetooth (7489751): <=10 ms window,
+ * >=2.5 ms minimum nonzero window, <=10% passive / <=20% active duty cycle. */
+#define WUJI_BT_COEX_SCAN_WIN_MAX             16U
+#define WUJI_BT_COEX_SCAN_WIN_MIN             4U
+#define WUJI_BT_TX_CMD_MAX                    259U /* 1 H4 type + 2 opcode + 1 plen + 255 params */
+
+/* Widen HCI_LE_Set_Event_Mask (0x2001) in-place on H4-stripped command [op_lo,op_hi,plen,...].
+ * Returns true if any bits from WUJI_BT_LE_EVENT_MASK_BLE5 were added. */
+bool wuji_bt_hci_widen_le_event_mask(uint8_t *cmd,
+                                     size_t len,
+                                     uint64_t *orig_mask_out,
+                                     uint64_t *new_mask_out);
+
+/* Clamp LE Scan Parameters (0x200B) / LE Extended Scan Parameters (0x2041) in-place on
+ * H4-stripped command [op_lo,op_hi,plen,...] when 2.4 GHz Wi-Fi coexistence is active.
+ * Returns true if any scan window or interval field was modified. */
+bool wuji_bt_hci_coex_clamp_le_scan(uint8_t *cmd,
+                                    size_t len,
+                                    bool coex_active);
+
+typedef int (*wuji_bt_tx_emit_fn)(void *ctx, const uint8_t *data, size_t len);
+typedef void (*wuji_bt_tx_cmd_hook_fn)(void *ctx,
+                                       uint16_t opcode,
+                                       const uint8_t *h4_cmd,
+                                       size_t h4_len,
+                                       bool le_mask_widened,
+                                       uint64_t le_mask_orig,
+                                       uint64_t le_mask_new,
+                                       bool coex_clamped);
+
+struct wuji_bt_tx_filter {
+	uint8_t  type;
+	uint8_t  header[4];
+	uint8_t  have;
+	uint8_t  need;
+	uint32_t body;
+	uint8_t  cmd[WUJI_BT_TX_CMD_MAX];
+	uint32_t cmd_len;
+	uint32_t cmds_seen;
+	uint32_t le_mask_widens;
+	uint32_t coex_clamps;
+};
+
+void wuji_bt_tx_filter_init(struct wuji_bt_tx_filter *f);
+void wuji_bt_tx_filter_reset_frame(struct wuji_bt_tx_filter *f);
+int  wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,
+                            const uint8_t *data,
+                            size_t len,
+                            bool coex_active,
+                            wuji_bt_tx_emit_fn emit,
+                            wuji_bt_tx_cmd_hook_fn on_cmd,
+                            void *ctx);
 
 #ifdef __cplusplus
 }

@@ -125,12 +125,16 @@ void NativeAdrenoUserClient::publish(Entry &entry)
     account(entry,true);
 }
 /* The live bytes by kind, from the backing object itself (valid from a successful allocate/import until its release). */
+void NativeAdrenoUserClient::accountBytes(uint64_t bytes,bool is_import,bool is_pooled,bool add)
+{
+    uint64_t *counter=is_import?&import_bytes_:is_pooled?&pool_bytes_:&other_bytes_;
+    const uint64_t now=__atomic_load_n(counter,__ATOMIC_RELAXED);
+    __atomic_store_n(counter,add?now+bytes:now>=bytes?now-bytes:0,__ATOMIC_RELAXED);
+}
 void NativeAdrenoUserClient::account(const Entry &entry,bool add)
 {
     const NativeAdrenoMemory &memory=entry.memory;
-    uint64_t *counter=memory.imported() || memory.scanout()?&import_bytes_:memory.pooled()?&pool_bytes_:&other_bytes_;
-    const uint64_t bytes=memory.bytes(),now=__atomic_load_n(counter,__ATOMIC_RELAXED);
-    __atomic_store_n(counter,add?now+bytes:now>=bytes?now-bytes:0,__ATOMIC_RELAXED);
+    accountBytes(memory.bytes(),memory.imported() || memory.scanout(),memory.pooled(),add);
 }
 void NativeAdrenoUserClient::usage(uint64_t *pool,uint64_t *other,uint64_t *imported) const
 {
@@ -144,13 +148,15 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     if(entry.used && live_)--live_;
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;
+    entry.busy_op=false;entry.submit_pins=0;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;
     fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
 }
 /* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails. */
 void NativeAdrenoUserClient::releaseEntry(Entry &entry)
 {
+    entry.busy_op=false;entry.submit_pins=0;
     if(entry.memory.release()!=kIOReturnSuccess) {
         entry.used=true;entry.unreleasable=true;entry.handle=0;++live_;
         return;
@@ -396,13 +402,10 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
     Entry *entry=free();
     if(!entry) {noteImport(kIOReturnNoResources,2,request->bytes,request->address);return kIOReturnNoResources;}
-    IOReturn status;
-    {
-        NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
-        status=scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
-            entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
-        if(status)releaseEntry(*entry);
-    }
+    /* fix23: importTask/importDevice touch no BO pool state: never contend on Memory lock. */
+    const IOReturn status=scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
+        entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
+    if(status)releaseEntry(*entry);
     if(status) {
         noteImport(status,scanout?5:4,request->bytes,request->address);
         return status;
@@ -428,7 +431,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
         (request->iova&4095))return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
-    if(entry->mapped_state)return kIOReturnBusy;
+    if(entry->mapped_state || entry->busy_op)return kIOReturnBusy;
     const uint64_t end=request->iova+entry->memory.bytes();
     if(window_bytes_ && (request->iova<window_start_ || end<request->iova || end>window_start_+window_bytes_)) {
         /* Per window: how often a mapping fell outside it, and the last one's size and end (MiB). */
@@ -468,7 +471,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
-    if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    if(entry->unreleasable || entry->mapping_leases || entry->busy_op || entry->submit_pins) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     if(entry->mapped_state) {
         /* Fast-path unmap without taking Ring lock: non-IB BOs and already-retired IBs unmap directly.
          * Only take Ring lock via retireCompleted() if unmap reports an unretired job whose fence already completed. */
@@ -484,9 +487,8 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     IOReturn release;
     account(*entry,false);   /* while the backing object still describes itself */
     {
-        /* A pooled BO goes back to the pool and an import is unwired under the Memory lock; an own BO from outside the pool takes its
-         * pages' default attribute back without it (allocBoInner). */
-        NativeAdrenoSubmitGuard memory(entry->memory.pooled() || entry->imported?submit_:nullptr,NativeAdrenoSubmitLockMemory);
+        /* fix23: Only pooled BOs touch the shared pool under Memory lock; imports and own non-pooled BOs release lock-free. */
+        NativeAdrenoSubmitGuard memory(entry->memory.pooled()?submit_:nullptr,NativeAdrenoSubmitLockMemory);
         release=entry->memory.release();
     }
     if(release) {account(*entry,true);noteFreeRefused(entry->imported,entry->handle,release);return release;}
@@ -756,6 +758,7 @@ IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+    if(entry->busy_op)return kIOReturnBusy;
     /* An imported BO (and the scanout) is the caller's own memory, already mapped where it came from. */
     if(entry->memory.imported() || entry->imported)return kIOReturnUnsupported;
     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
@@ -838,4 +841,319 @@ IOReturn NativeAdrenoUserClient::waitFence(const NativeAdrenoAbiWaitFence *reque
         (request->timeout_ns>UINT64_C(0xffffffff)*1000u?0xffffffffu:
         (uint32_t)(request->timeout_ns/1000));
     return submit_->wait((uint32_t)request->fence,clock,timeout_us);
+}
+void NativeAdrenoUserClient::noteMethodStat(uint32_t method,IOReturn status)
+{
+    if(method<20) {
+        __atomic_fetch_add(&native_adreno_method_stats[method][0],1u,__ATOMIC_RELAXED);
+        if(status)__atomic_fetch_add(&native_adreno_method_stats[method][1],1u,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_method_stats[method][2],(uint32_t)status,__ATOMIC_RELAXED);
+    }
+}
+IOReturn NativeAdrenoUserClient::allocBoBegin(const NativeAdrenoAbiBoAlloc *request,
+    const NativeAdrenoRingClock *clock,AllocOp *op)
+{
+    if(!request || !op)return kIOReturnBadArgument;
+    *op=AllocOp{};
+    if(!open_)return kIOReturnNotReady;
+    const uint64_t limit=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+    if(!request->bytes || (request->bytes&4095) || request->bytes>limit ||
+        request->align_log2<12 || request->align_log2>24 || request->contiguous>1) {
+        volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
+        stats[2]=stats[2]+1;stats[3]=(uint32_t)kIOReturnBadArgument;stats[4]=(uint32_t)request->bytes;
+        return kIOReturnBadArgument;
+    }
+    Entry *entry=free();
+    if(!entry) {
+        volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
+        stats[2]=stats[2]+1;stats[3]=(uint32_t)kIOReturnNoResources;stats[4]=(uint32_t)request->bytes;
+        return kIOReturnNoResources;
+    }
+    IOReturn status=kIOReturnNoResources;
+    const bool zero_outside=NativeAdrenoKoptOn(NativeAdrenoKoptPoolZero);
+    {
+        NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
+        if(!keep_pool_ || NativeAdrenoMemory::poolFreeBytes()>=keep_pool_+(size_t)request->bytes) {
+            status=entry->memory.allocatePooled((size_t)request->bytes,output_bits_);
+            if(!status && !zero_outside)status=zeroPooled(*entry,clock);
+        }
+    }
+    if(status && status!=kIOReturnNoResources) {
+        NativeAdrenoSubmitGuard memory(entry->memory.pooled()?submit_:nullptr,NativeAdrenoSubmitLockMemory);
+        releaseEntry(*entry);
+        volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
+        stats[2]=stats[2]+1;stats[3]=(uint32_t)status;stats[4]=(uint32_t)request->bytes;
+        return status;
+    }
+    entry->busy_op=true;
+    op->slot=(uint32_t)(entry-entries_);
+    op->bytes=(size_t)request->bytes;
+    op->contiguous=request->contiguous;
+    op->pooled=(status==kIOReturnSuccess);
+    op->need_zero=(op->pooled && zero_outside);
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::allocBoWork(const AllocOp &op,const NativeAdrenoRingClock *clock)
+{
+    Entry &entry=entries_[op.slot];
+    IOReturn status=kIOReturnSuccess;
+    if(!op.pooled) {
+        __atomic_fetch_add(&native_adreno_meter_contig[2],1u,__ATOMIC_RELAXED);
+        status=kIOReturnUnsupported;
+        if(op.contiguous==0 && contiguousAllowed(op.bytes,clock)) {
+            __atomic_fetch_add(&native_adreno_meter_contig[0],1u,__ATOMIC_RELAXED);
+            status=entry.memory.allocate(op.bytes,output_bits_,true,op.bytes);
+            if(status)contiguousFailed(op.bytes,clock);
+            if(status && !entry.memory.quarantined() && entry.memory.release()==kIOReturnSuccess)status=kIOReturnUnsupported;
+        }
+        if(status)status=entry.memory.allocate(op.bytes,output_bits_,op.contiguous!=0,op.bytes);
+    } else if(op.need_zero) {
+        status=zeroPooled(entry,clock);
+    }
+    if(!status && native_adreno_wc_enabled && NativeAdrenoVm::coherence()<NativeAdrenoCoherenceCached)
+        status=entry.memory.makeWriteCombined();
+    return status;
+}
+IOReturn NativeAdrenoUserClient::allocBoCommit(const AllocOp &op,IOReturn work_status,bool closing,
+    NativeAdrenoAbiBoAllocReply *reply)
+{
+    Entry &entry=entries_[op.slot];
+    entry.busy_op=false;
+    IOReturn status=work_status;
+    if(!status && (closing || !open_))status=kIOReturnNotReady;
+    if(status) {
+        NativeAdrenoSubmitGuard memory(entry.memory.pooled()?submit_:nullptr,NativeAdrenoSubmitLockMemory);
+        releaseEntry(entry);
+        volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
+        stats[2]=stats[2]+1;stats[3]=(uint32_t)status;stats[4]=(uint32_t)op.bytes;
+        if(entries_)noteLive(queue_base_,window_bytes_,liveObjects());
+        return status;
+    }
+    publish(entry);
+    entry.mapped=0;entry.iova=0;entry.mapped_state=false;
+    reply->handle=entry.handle;
+    if(entries_)noteLive(queue_base_,window_bytes_,liveObjects());
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::importBoBegin(const NativeAdrenoAbiBoImport *request,void *task,ImportOp *op)
+{
+    if(!request || !op)return kIOReturnBadArgument;
+    *op=ImportOp{};
+    if(!open_)return kIOReturnNotReady;
+    native_adreno_import_diag[0]=native_adreno_import_diag[0]+1;
+    const uint64_t limit=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+    if(!task || !request->address || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
+        noteImport(kIOReturnBadArgument,1,request->bytes,request->address);
+        return kIOReturnBadArgument;
+    }
+    uint64_t offset=0;
+    const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
+    Entry *entry=free();
+    if(!entry) {noteImport(kIOReturnNoResources,2,request->bytes,request->address);return kIOReturnNoResources;}
+    entry->busy_op=true;
+    op->slot=(uint32_t)(entry-entries_);
+    op->address=request->address;
+    op->bytes=request->bytes;
+    op->scanout_offset=offset;
+    op->scanout=scanout;
+    op->scanout_mem=scanout?scanout_.memory:nullptr;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::importBoWork(const ImportOp &op,void *task)
+{
+    Entry &entry=entries_[op.slot];
+    return op.scanout?entry.memory.importDevice(op.scanout_mem,op.scanout_offset,(size_t)op.bytes):
+        entry.memory.importTask(task,op.address,(size_t)op.bytes,output_bits_,(size_t)op.bytes);
+}
+IOReturn NativeAdrenoUserClient::importBoCommit(const ImportOp &op,IOReturn work_status,bool closing,
+    NativeAdrenoAbiBoAllocReply *reply)
+{
+    Entry &entry=entries_[op.slot];
+    entry.busy_op=false;
+    IOReturn status=work_status;
+    if(!status && (closing || !open_))status=kIOReturnNotReady;
+    if(status) {
+        releaseEntry(entry);
+        if(work_status)noteImport(work_status,op.scanout?5:4,op.bytes,op.address);
+        return status;
+    }
+    publish(entry);
+    entry.mapped=0;entry.iova=0;entry.mapped_state=false;entry.imported=true;entry.scanout=op.scanout;
+    reply->handle=entry.handle;
+    native_adreno_import_live[0]=native_adreno_import_live[0]+1;
+    {
+        const unsigned slot=3+(gImportNext++%8)*4;
+        native_adreno_import_live[slot]=op.address;native_adreno_import_live[slot+1]=(uint64_t)proc_selfpid()<<40|op.bytes;
+        native_adreno_import_live[slot+2]=entry.handle;native_adreno_import_live[slot+3]=op.scanout?4:1;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::mapBoBegin(const NativeAdrenoAbiBoMap *request,MapOp *op)
+{
+    if(!request || !op)return kIOReturnBadArgument;
+    *op=MapOp{};
+    if(!open_)return kIOReturnNotReady;
+    if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||
+        (request->shareability!=2 && request->shareability!=3) || request->reserved ||
+        (request->iova&4095))return kIOReturnBadArgument;
+    Entry *entry=find(request->handle);
+    if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+    if(entry->mapped_state || entry->busy_op)return kIOReturnBusy;
+    const uint64_t end=request->iova+entry->memory.bytes();
+    if(window_bytes_ && (request->iova<window_start_ || end<request->iova || end>window_start_+window_bytes_)) {
+        const uint32_t slot=queue_base_/NativeAdrenoAbiMaxQueues;
+        if(slot<NativeAdrenoSubmitRanges) {
+            native_adreno_window_overflow[slot][0]=native_adreno_window_overflow[slot][0]+1;
+            native_adreno_window_overflow[slot][1]=uint32_t(entry->memory.bytes()>>10);
+            native_adreno_window_overflow[slot][2]=uint32_t(end>>20);
+        }
+        return kIOReturnBadArgument;
+    }
+    if(entry->scanout && !(request->permissions&2u))return kIOReturnBadArgument;
+    entry->busy_op=true;
+    op->slot=(uint32_t)(entry-entries_);
+    op->handle=request->handle;
+    op->iova=request->iova;
+    op->end=end;
+    op->permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
+    op->writeback=request->writeback;
+    op->shareability=request->shareability;
+    op->keep_objects=keep_objects_;
+    op->keep_spans=keep_spans_;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::mapBoWork(const MapOp &op,uint64_t *vm_handle)
+{
+    return vm_->mapClient(&entries_[op.slot].memory,op.iova,op.permissions,op.writeback,op.shareability,
+        vm_handle,op.keep_objects,op.keep_spans);
+}
+IOReturn NativeAdrenoUserClient::mapBoCommit(const MapOp &op,IOReturn work_status,uint64_t vm_handle,
+    NativeAdrenoAbiBoMapReply *reply)
+{
+    Entry &entry=entries_[op.slot];
+    entry.busy_op=false;
+    if(work_status) {
+        unsigned at=0;while(at<4 && native_adreno_map_fail[at][0] && native_adreno_map_fail[at][0]!=(uint32_t)work_status)++at;
+        native_adreno_map_fail[at][0]=(uint32_t)work_status;native_adreno_map_fail[at][1]=native_adreno_map_fail[at][1]+1;
+        native_adreno_map_fail[5][0]=(uint32_t)(op.iova>>12);native_adreno_map_fail[5][1]=(uint32_t)(op.handle);
+        return work_status;
+    }
+    entry.mapped=vm_handle;entry.iova=op.iova;entry.mapped_state=true;
+    if(op.end>window_peak_)window_peak_=op.end;
+    if(window_bytes_ && window_peak_>window_start_)clientStats(queue_base_,window_bytes_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
+    reply->iova=op.iova;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::freeBoBegin(const NativeAdrenoAbiBoFree *request,FreeOp *op)
+{
+    if(!request || !op)return kIOReturnBadArgument;
+    *op=FreeOp{};
+    if(!open_)return kIOReturnNotReady;
+    Entry *entry=find(request->handle);
+    if(!entry)return kIOReturnBadArgument;
+    if(entry->unreleasable || entry->mapping_leases || entry->busy_op || entry->submit_pins) {
+        noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);
+        return kIOReturnBusy;
+    }
+    entry->busy_op=true;
+    op->slot=(uint32_t)(entry-entries_);
+    op->handle=entry->handle;
+    op->mapped=entry->mapped;
+    op->bytes=entry->memory.bytes();
+    op->mapped_state=entry->mapped_state;
+    op->imported=entry->imported;
+    op->scanout=entry->scanout;
+    op->pooled=entry->memory.pooled();
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::freeBoWork(const FreeOp &op,bool *unmapped_ok)
+{
+    *unmapped_ok=false;
+    if(op.mapped_state) {
+        bool needs_retire=false;
+        IOReturn unmap=vm_->unmap(op.mapped,&needs_retire);
+        if(unmap==kIOReturnBusy && needs_retire) {
+            submit_->retireCompleted();
+            unmap=vm_->unmap(op.mapped);
+        }
+        if(unmap)return unmap;
+        *unmapped_ok=true;
+    }
+    NativeAdrenoSubmitGuard memory(op.pooled?submit_:nullptr,NativeAdrenoSubmitLockMemory);
+    return entries_[op.slot].memory.release();
+}
+IOReturn NativeAdrenoUserClient::freeBoCommit(const FreeOp &op,IOReturn work_status,bool unmapped_ok)
+{
+    Entry &entry=entries_[op.slot];
+    entry.busy_op=false;
+    if(op.mapped_state && unmapped_ok) {entry.mapped_state=false;entry.mapped=0;entry.iova=0;}
+    if(work_status) {noteFreeRefused(op.imported,op.handle,work_status);return work_status;}
+    accountBytes(op.bytes,op.imported || op.scanout,op.pooled,false);
+    if(op.imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(op.handle,2);}
+    clear(entry);
+    noteLive(queue_base_,window_bytes_,liveObjects());
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::submitBegin(const NativeAdrenoAbiSubmit *request,SubmitOp *op)
+{
+    if(!request || !op)return kIOReturnBadArgument;
+    *op=SubmitOp{};
+    retry_fence_=0;
+    if(!open_)return kIOReturnNotReady;
+    if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers || request->reserved)return kIOReturnBadArgument;
+    if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)return kIOReturnBadArgument;
+    const IOReturn waitable=validateWaitFence(request->wait_fence);
+    if(waitable)return waitable;
+    if(request->buffer_count<=SubmitOp::InlineCap) {
+        op->bufs=op->inline_bufs;op->slots=op->inline_slots;op->heap=false;
+    } else {
+        op->bufs=IONewData(NativeAdrenoSubmitBuffer,request->buffer_count);
+        op->slots=IONewData(uint32_t,request->buffer_count);
+        if(!op->bufs || !op->slots) {
+            if(op->bufs)IODeleteData(op->bufs,NativeAdrenoSubmitBuffer,request->buffer_count);
+            if(op->slots)IODeleteData(op->slots,uint32_t,request->buffer_count);
+            op->bufs=nullptr;op->slots=nullptr;
+            return kIOReturnNoMemory;
+        }
+        op->heap=true;
+    }
+    for(uint32_t i=0;i<request->buffer_count;++i) {
+        const NativeAdrenoAbiSubmitBuffer &wire=request->buffers[i];
+        Entry *entry=(!wire.bytes || (wire.bytes&3))?nullptr:find(wire.handle);
+        if(!entry || !entry->mapped_state || entry->busy_op) {
+            for(uint32_t j=0;j<i;++j)--entries_[op->slots[j]].submit_pins;
+            if(op->heap) {
+                IODeleteData(op->bufs,NativeAdrenoSubmitBuffer,request->buffer_count);
+                IODeleteData(op->slots,uint32_t,request->buffer_count);
+                op->bufs=nullptr;op->slots=nullptr;op->heap=false;
+            }
+            return entry && entry->busy_op?kIOReturnBusy:kIOReturnBadArgument;
+        }
+        ++entry->submit_pins;
+        op->slots[i]=(uint32_t)(entry-entries_);
+        op->bufs[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
+    }
+    used_=true;
+    op->count=request->buffer_count;
+    op->queue_id=queue_base_+static_cast<uint32_t>(request->queue);
+    op->context=context_;
+    op->source=source_;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::submitWork(const SubmitOp &op,uint32_t *fence,uint32_t *retry)
+{
+    return submit_->submit(op.bufs,op.count,op.queue_id,fence,retry,op.context,op.source);
+}
+IOReturn NativeAdrenoUserClient::submitCommit(SubmitOp &op,IOReturn work_status,uint32_t fence,uint32_t retry,
+    NativeAdrenoAbiSubmitReply *reply)
+{
+    for(uint32_t i=0;i<op.count;++i)--entries_[op.slots[i]].submit_pins;
+    if(op.heap) {
+        IODeleteData(op.bufs,NativeAdrenoSubmitBuffer,op.count);
+        IODeleteData(op.slots,uint32_t,op.count);
+        op.bufs=nullptr;op.slots=nullptr;op.heap=false;
+    }
+    if(work_status==NativeAdrenoSubmitRetry)retry_fence_=retry;
+    if(!work_status && reply)reply->fence=fence;
+    return work_status;
 }

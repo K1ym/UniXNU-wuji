@@ -529,6 +529,8 @@ wuji_aw88480_init(struct wuji_aw88480_dev *dev,
 	if (rc != 0) return rc;
 
 	(void)aw_rd16(dev, WUJI_AW88480_REG_SYSST, &dev->last_sysst);
+	(void)aw_rd16(dev, WUJI_AW88480_REG_SYSCTRL, &dev->last_sysctrl);
+	(void)aw_rd16(dev, WUJI_AW88480_REG_NGCTRL, &dev->last_ngctrl);
 	(void)aw_rd16(dev, WUJI_AW88480_REG_I2SCTRL1, &dev->i2sctrl1);
 	(void)aw_rd16(dev, WUJI_AW88480_REG_I2SCTRL2, &dev->i2sctrl2);
 
@@ -588,7 +590,7 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 		return WUJI_AWPA_ERR_TIMEDOUT;
 	}
 
-	/* Step 3: Clear AMPPD while keeping HMUTE | ULS_HMUTE set. */
+	/* Step 3: Clear AMPPD while keeping HMUTE | ULS_HMUTE set, then settle 1 ms. */
 	uint16_t ctrl_amp = (uint16_t)(dev->sysctrl_base |
 	                               WUJI_AW88480_SYSCTRL_HMUTE |
 	                               WUJI_AW88480_SYSCTRL_ULS_HMUTE);
@@ -598,11 +600,27 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 		dev->state = WUJI_AW88480_ST_STANDBY;
 		return rc;
 	}
+	dev->last_sysctrl = ctrl_amp;
+	dev_delay(dev, WUJI_AW88480_AMPPD_WAIT_US);
 
-	/* Step 4: Poll SYSST & 0x0311 (SWS | BSTS | PLLS | CLKS) for switching + boost ready. */
+	/* Step 4: Match stock Wuji aw882xx_dlkm.ko aw_dev_sysst_check (0x68b8..0x6998):
+	 * Read NGCTRL (REG 0x52). When Noise Gate BIT(0) is enabled, Class-D switching (SWS)
+	 * stays 0 during silence/HMUTE, so healthy SYSST requires 0x0211 (BSTS | CLKS | PLLS).
+	 * When Noise Gate is disabled, SWS must assert -> require 0x0311 (SWS | BSTS | CLKS | PLLS). */
+	uint16_t ngctrl = 0U;
+	rc = aw_rd16(dev, WUJI_AW88480_REG_NGCTRL, &ngctrl);
+	if (rc != 0) {
+		aw_force_safe_off(dev);
+		dev->state = WUJI_AW88480_ST_STANDBY;
+		return rc;
+	}
+	dev->last_ngctrl = ngctrl;
+	const uint16_t ready_bits = ((ngctrl & WUJI_AW88480_NGCTRL_EN) != 0U)
+	                                ? WUJI_AW88480_SYSST_NG_READY
+	                                : WUJI_AW88480_SYSST_FULL_READY;
+
 	bool pwr_ok = false;
 	for (uint32_t i = 0U; i < WUJI_AW88480_PLL_POLL_TRIES; ++i) {
-		dev_delay(dev, WUJI_AW88480_PLL_POLL_STEP_US);
 		rc = aw_rd16(dev, WUJI_AW88480_REG_SYSST, &st);
 		if (rc != 0) {
 			aw_force_safe_off(dev);
@@ -610,10 +628,18 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 			return rc;
 		}
 		dev->last_sysst = st;
-		if ((st & WUJI_AW88480_SYSST_FULL_READY) == WUJI_AW88480_SYSST_FULL_READY) {
+		if ((st & WUJI_AW88480_SYSST_FAULT_MASK) != 0U) {
+			dev->last_fault_mask = (uint16_t)(st & WUJI_AW88480_SYSST_FAULT_MASK);
+			aw_force_safe_off(dev);
+			dev->state = WUJI_AW88480_ST_FAULT;
+			dev->last_err = WUJI_AWPA_ERR_FAULT;
+			return WUJI_AWPA_ERR_FAULT;
+		}
+		if ((st & ready_bits) == ready_bits) {
 			pwr_ok = true;
 			break;
 		}
+		dev_delay(dev, WUJI_AW88480_PLL_POLL_STEP_US);
 	}
 	if (!pwr_ok) {
 		aw_force_safe_off(dev);
@@ -622,7 +648,7 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 		return WUJI_AWPA_ERR_TIMEDOUT;
 	}
 
-	/* Step 5: Mandatory fault check (SYSST & 0x4B3B == 0) before unmuting! */
+	/* Step 5: Mandatory fault check (SYSST & 0x482A == 0) before unmuting! */
 	uint16_t faults = (uint16_t)(st & WUJI_AW88480_SYSST_FAULT_MASK);
 	dev->last_fault_mask = faults;
 	if (faults != 0U) {
@@ -632,7 +658,8 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 		return WUJI_AWPA_ERR_FAULT;
 	}
 
-	/* Step 6: Start at safe -32 dB (or quieter target), clear HMUTE | ULS_HMUTE, then ramp smoothly. */
+	/* Step 6: Start at safe -32 dB (or quieter target), clear ULS_HMUTE then HMUTE
+	 * (matching stock aw882xx_device_start order), then ramp smoothly to target. */
 	uint16_t clamped_target = wuji_aw88480_clamp_atten(dev->target_atten);
 	uint16_t initial_atten = (clamped_target > WUJI_AW88480_DEFAULT_ATTEN) ?
 	                         clamped_target : WUJI_AW88480_DEFAULT_ATTEN;
@@ -644,12 +671,17 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 	}
 
 	if (!dev->muted && clamped_target < WUJI_AW88480_VOL_MUTE) {
-		rc = aw_wr16(dev, WUJI_AW88480_REG_SYSCTRL, dev->sysctrl_base);
+		uint16_t ctrl_nouls = (uint16_t)(dev->sysctrl_base | WUJI_AW88480_SYSCTRL_HMUTE);
+		rc = aw_wr16(dev, WUJI_AW88480_REG_SYSCTRL, ctrl_nouls);
+		if (rc == 0) {
+			rc = aw_wr16(dev, WUJI_AW88480_REG_SYSCTRL, dev->sysctrl_base);
+		}
 		if (rc != 0) {
 			aw_force_safe_off(dev);
 			dev->state = WUJI_AW88480_ST_STANDBY;
 			return rc;
 		}
+		dev->last_sysctrl = dev->sysctrl_base;
 		rc = aw_ramp_atten(dev, clamped_target);
 		if (rc != 0) {
 			aw_force_safe_off(dev);
@@ -657,6 +689,7 @@ wuji_aw88480_start(struct wuji_aw88480_dev *dev)
 			return rc;
 		}
 	}
+	(void)aw_rd16(dev, WUJI_AW88480_REG_SYSST, &dev->last_sysst);
 
 	dev->state = WUJI_AW88480_ST_RUNNING;
 	dev->last_err = 0;

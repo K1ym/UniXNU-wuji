@@ -554,8 +554,9 @@ mock_frpc_xchg(void *ctx, const struct wuji_fastrpc_msg *msg, int32_t *dsp_retva
 	struct mock_frpc_dsp *d = (struct mock_frpc_dsp *)ctx;
 	d->last_msg = *msg;
 	d->call_count++;
-	/* Verify SM8850 PD_SENSORS = 2 in ctx low nibble */
-	assert((msg->ctx & 0xFULL) == WUJI_FASTRPC_PD_SENSORS);
+	/* Verify SM8850 PD_SENSORS = 2 in ctx low 6 bits (frpc-adsprpc.ko 0xbb18..0xbb3c + 0xd23c..0xd258) */
+	assert((msg->ctx & 0x3FULL) == WUJI_FASTRPC_PD_SENSORS);
+	assert(((msg->ctx >> 6) & 0x3FFULL) == 1ULL);
 	if (msg->size > 0ULL) {
 		/* Verify SM8850 SID=6 at bit 56 (0x0600000010000000ULL)! */
 		assert((msg->addr >> 56) == WUJI_FASTRPC_CB_SID);
@@ -591,7 +592,28 @@ static void
 test_fastrpc_and_sscpack(void)
 {
 	assert(wuji_fastrpc_dsp_addr(0x10000000U) == 0x0600000010000000ULL);
-	assert(wuji_fastrpc_make_ctx(1ULL) == 0x12ULL);
+	assert(wuji_fastrpc_make_ctx(1ULL) == 0x00010042ULL);
+	assert(wuji_fastrpc_make_ctx(2ULL) == 0x00020042ULL);
+	assert((wuji_fastrpc_make_ctx(99ULL) & 0x3FULL) == WUJI_FASTRPC_PD_SENSORS);
+	assert(wuji_fastrpc_ctx_matches(0x00010042ULL, 0x00010042ULL));
+	assert(wuji_fastrpc_ctx_matches(0x00010040ULL, 0x00010042ULL));
+	assert(!wuji_fastrpc_ctx_matches(0x00020042ULL, 0x00010042ULL));
+
+	/* Verify 24B fastrpc_invoke_rspv2 early-wakeup hint detection */
+	uint8_t rsp_raw[24];
+	memset(rsp_raw, 0, sizeof(rsp_raw));
+	wr32_le(rsp_raw + 0U, 0x00010042U);
+	wr32_le(rsp_raw + 4U, 0U);
+	wr32_le(rsp_raw + 8U, 0U);
+	wr32_le(rsp_raw + 12U, 1U); /* rsp_flags = FASTRPC_EARLY_WAKEUP_INDICATION */
+	wr32_le(rsp_raw + 16U, 500U);
+	wr32_le(rsp_raw + 20U, 2U); /* version = 2 */
+	struct wuji_fastrpc_rsp rsp_chk;
+	assert(wuji_fastrpc_parse_rsp(rsp_raw, sizeof(rsp_raw), &rsp_chk) == 0);
+	assert(rsp_chk.is_early_wakeup);
+	wr32_le(rsp_raw + 12U, 0U); /* normal completion */
+	assert(wuji_fastrpc_parse_rsp(rsp_raw, sizeof(rsp_raw), &rsp_chk) == 0);
+	assert(!rsp_chk.is_early_wakeup && rsp_chk.version == 2U);
 
 	/* Build a synthetic SSCPACK1 buffer with 2 files */
 	const char *p0 = "/mnt/vendor/persist/sensors/test.txt";
@@ -629,22 +651,32 @@ test_fastrpc_and_sscpack(void)
 	assert(wuji_fastrpc_init(&rpc, arena, WUJI_SNS_IOVA_BASE, WUJI_SNS_IOVA_SIZE,
 	                         mock_frpc_xchg, &mdsp, fs) == 0);
 
-	/* Forward startup sequence */
+	/* Forward startup sequence matching stock frpc-adsprpc.ko + libadsprpc.so order */
 	int32_t rv = -1;
 	assert(wuji_fastrpc_init_attach(&rpc, &rv) == 0 && rv == 0);
-	assert(wuji_fastrpc_register_default_listener(&rpc, &rv) == 0 && rv == 0);
-	assert(wuji_fastrpc_listener_init2(&rpc, &rv) == 0 && rv == 0);
+	/* Binary-verified stock frpc-adsprpc.ko INIT_ATTACH wire check:
+	 * handle=1, sc=0x00010000 (nin=1), pid=0, size=4096, arg0=4-byte LE tgid(1000)! */
+	assert(mdsp.last_msg.handle == WUJI_FASTRPC_HDL_INIT);
+	assert(mdsp.last_msg.sc == WUJI_FRPC_SC_INIT_ATTACH && mdsp.last_msg.sc == 0x00010000U);
+	assert(mdsp.last_msg.pid == 0 && mdsp.last_msg.tid == WUJI_FASTRPC_CLIENT_ID);
+	assert(mdsp.last_msg.size == WUJI_FRPC_META_PAGE_SZ);
+	assert(rd32_le(arena + WUJI_FRPC_ARGS_OFF) == (uint32_t)WUJI_FASTRPC_CLIENT_ID);
 
-	/* Reverse-RPC: remotectl_open("apps_std") -> handle=1 */
+	assert(wuji_fastrpc_listener_init2(&rpc, &rv) == 0 && rv == 0);
+	assert(mdsp.last_msg.pid == WUJI_FASTRPC_CLIENT_ID && mdsp.last_msg.handle == WUJI_FASTRPC_HDL_LISTENER);
+	assert(wuji_fastrpc_register_default_listener(&rpc, &rv) == 0 && rv == 0);
+
+	/* Reverse-RPC: remotectl_open("apps_std") -> handle=1 (8-byte aligned adsp_listener_next2 format!) */
 	uint8_t inb[1024], outb[1024];
 	uint32_t inlen = 0U, outlen = 0U;
-	uint8_t r_in0[8]; wr32_le(r_in0, 9U); wr32_le(r_in0 + 4U, 32U);
+	uint8_t r_in0[8]; wr32_le(r_in0, 9U); wr32_le(r_in0 + 4U, 128U);
 	struct wuji_fastrpc_buf rb[2] = { { r_in0, 8U }, { (void *)"apps_std", 9U } };
-	uint32_t rout_lens[2] = { 8U, 32U };
+	uint32_t rout_lens[2] = { 8U, 128U };
 	assert(wuji_fastrpc_pack_bufs(rb, 2U, rout_lens, 2U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 0U, WUJI_FRPC_SC_REMOTECTL_OPEN,
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	assert(rd32_le(outb + 4U) == WUJI_FASTRPC_HDL_APPS_STD);
+	assert(rd32_le(outb + 0U) == 8U && rd32_le(outb + 8U) == WUJI_FASTRPC_HDL_APPS_STD);
+	assert(rd32_le(outb + 16U) == 128U && outlen == 24U + 128U);
 
 	/* Reverse-RPC: apps_std fopen_with_env("ADSP_LIBRARY_PATH", ";", "sns_tppe.so", "rb") */
 	uint8_t fwe0[16];
@@ -657,27 +689,38 @@ test_fastrpc_and_sscpack(void)
 	assert(wuji_fastrpc_pack_bufs(fweb, 5U, fwe_ol, 1U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(19U, 5U, 1U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	uint32_t fd = rd32_le(outb + 4U);
+	assert(rd32_le(outb + 0U) == 4U && outlen == 12U);
+	uint32_t fd = rd32_le(outb + 8U);
 	assert(fd >= 1U);
 
-	/* Reverse-RPC: apps_std fread -> "\x7fELF_MOCK_SNS" */
+	/* Reverse-RPC: apps_std fread -> "\x7fELF_MOCK_SNS" (preserves full out_len[1]=64, 8B aligned @ +24) */
 	uint8_t fr0[8]; wr32_le(fr0, fd); wr32_le(fr0 + 4U, 64U);
 	struct wuji_fastrpc_buf frb[1] = { { fr0, 8U } };
 	uint32_t fr_ol[2] = { 8U, 64U };
 	assert(wuji_fastrpc_pack_bufs(frb, 1U, fr_ol, 2U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(4U, 1U, 2U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	assert(rd32_le(outb + 4U) == (uint32_t)strlen(d1));
-	assert(memcmp(outb + 16U, d1, strlen(d1)) == 0);
+	assert(rd32_le(outb + 0U) == 8U && rd32_le(outb + 8U) == (uint32_t)strlen(d1));
+	assert(rd32_le(outb + 16U) == 64U && outlen == 24U + 64U);
+	assert(memcmp(outb + 24U, d1, strlen(d1)) == 0);
 
-	/* Reverse-RPC: apps_std fileExists (1-byte out) + extended M31 stat (96-byte out) */
+	/* Reverse-RPC: apps_std feof -> 1 now that fd reached EOF */
+	uint8_t eof0[4]; wr32_le(eof0, fd);
+	struct wuji_fastrpc_buf eofb[1] = { { eof0, 4U } };
+	uint32_t eof_ol[1] = { 4U };
+	assert(wuji_fastrpc_pack_bufs(eofb, 1U, eof_ol, 1U, inb, sizeof(inb), &inlen) == 0);
+	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(12U, 1U, 1U),
+	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
+	assert(rd32_le(outb + 8U) == 1U);
+
+	/* Reverse-RPC: apps_std fileExists (1-byte out @ +8) + extended M31 stat (96-byte out @ +8) */
 	uint8_t fe0[4]; wr32_le(fe0, (uint32_t)strlen(p0) + 1U);
 	struct wuji_fastrpc_buf feb[2] = { { fe0, 4U }, { (void *)p0, (uint32_t)strlen(p0) + 1U } };
 	uint32_t fe_ol[1] = { 1U };
 	assert(wuji_fastrpc_pack_bufs(feb, 2U, fe_ol, 1U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(22U, 2U, 1U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	assert(rd32_le(outb + 0U) == 1U && outb[4] == 1U);
+	assert(rd32_le(outb + 0U) == 1U && outb[8] == 1U && outlen == 9U);
 
 	uint8_t st0[8]; wr32_le(st0 + 0U, 0x1FU); wr32_le(st0 + 4U, (uint32_t)strlen(p0) + 1U);
 	struct wuji_fastrpc_buf stb[2] = { { st0, 8U }, { (void *)p0, (uint32_t)strlen(p0) + 1U } };
@@ -685,16 +728,18 @@ test_fastrpc_and_sscpack(void)
 	assert(wuji_fastrpc_pack_bufs(stb, 2U, st_ol, 1U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(31U, 2U, 1U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	assert(rd32_le(outb + 0U) == 96U && rd64_le(outb + 4U + 40U) == strlen(d0));
+	assert(rd32_le(outb + 0U) == 96U && outlen == 104U);
+	assert(rd32_le(outb + 8U + 24U) == 0100644U && rd32_le(outb + 8U + 28U) == 1U);
+	assert(rd64_le(outb + 8U + 40U) == strlen(d0));
 
-	/* Reverse-RPC: apps_std opendir + readdir (264B out) + closedir */
+	/* Reverse-RPC: apps_std opendir + readdir (264B out @ +8, name @ +8+4=+12) + closedir */
 	uint8_t od0[4]; wr32_le(od0, 28U);
 	struct wuji_fastrpc_buf odb[2] = { { od0, 4U }, { (void *)"/mnt/vendor/persist/sensors", 28U } };
 	uint32_t od_ol[1] = { 8U };
 	assert(wuji_fastrpc_pack_bufs(odb, 2U, od_ol, 1U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(26U, 2U, 1U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	uint64_t dh = rd64_le(outb + 4U);
+	uint64_t dh = rd64_le(outb + 8U);
 	assert(dh >= 1ULL);
 	uint8_t rd0[8]; wr32_le(rd0, (uint32_t)dh); wr32_le(rd0 + 4U, (uint32_t)(dh >> 32));
 	struct wuji_fastrpc_buf rdb[1] = { { rd0, 8U } };
@@ -702,7 +747,7 @@ test_fastrpc_and_sscpack(void)
 	assert(wuji_fastrpc_pack_bufs(rdb, 1U, rd_ol, 1U, inb, sizeof(inb), &inlen) == 0);
 	assert(wuji_fastrpc_dispatch_reverse(&rpc, 1U, WUJI_FRPC_SCALARS_MAKE(28U, 1U, 1U),
 	                                     inb, inlen, outb, sizeof(outb), &outlen) == 0);
-	assert(rd32_le(outb + 0U) == 264U && strcmp((const char *)(outb + 8U), "test.txt") == 0);
+	assert(rd32_le(outb + 0U) == 264U && strcmp((const char *)(outb + 12U), "test.txt") == 0);
 
 	/* Overlay write -> rename -> readback -> remove */
 	uint32_t wfd = 0U, wrn = 0U, rdn = 0U;

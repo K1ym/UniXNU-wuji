@@ -48,6 +48,8 @@ struct FakeEnv {
     uint32_t voteCalls = 0;
     int32_t tsensDeci = 450; /* 45.0 C */
     uint32_t seqno = 0;
+    uint32_t hostDdrKbps = 0;
+    uint32_t hostDdrCalls = 0;
 };
 
 uint64_t fakeNow(void *c) { return static_cast<FakeEnv *>(c)->nowNs; }
@@ -85,6 +87,14 @@ IOReturn fakePerfVote(void *c, uint8_t level, uint32_t bw)
     e->votedLevel = level;
     e->votedBus = uint8_t(bw & 0xffu);
     ++e->voteCalls;
+    return kIOReturnSuccess;
+}
+
+IOReturn fakeHostDdr(void *c, uint32_t kbps)
+{
+    auto *e = static_cast<FakeEnv *>(c);
+    e->hostDdrKbps = kbps;
+    ++e->hostDdrCalls;
     return kIOReturnSuccess;
 }
 
@@ -129,9 +139,11 @@ int main()
     cfg.acd = true;
     cfg.initialLevel = 3;
     cfg.initialBus = 2;
+    cfg.hostFloorKbps = ddrKbps[6];
+    cfg.hostBootKbps = ddrKbps[11];
 
     A830DcvsTable tbl{wujiGpuBin0, WUJI_GPU_BIN0_COUNT, ddrKbps, 12};
-    A830DcvsOps dops{&env, fakePerfVote, nullptr, nullptr, nullptr, nullptr};
+    A830DcvsOps dops{&env, fakePerfVote, fakeHostDdr, nullptr, nullptr, nullptr};
 
     A830Dcvs dcvs{};
     assert(dcvs.init(cfg, tbl, io, penv, dops, &power, nullptr, &tsens) == kIOReturnSuccess);
@@ -206,12 +218,42 @@ int main()
     assert(env.votedLevel == 15); /* 1000 MHz (level 13 + 2) */
     assert(dcvs.stats().lateBoosts == lateBefore + 1);
 
-    /* 6. Verify emergency thermal cap (106 C -> 389 MHz) still overrides touch/late boosts! */
+    /* 6. Verify noteDisplayWait() wakes DCVS immediately and lifts idle GPU to >= 646 MHz (level 11). */
+    env.nowNs += 1700ull * kNsPerMs;
+    dcvs.serviceTick(env.nowNs);
+    assert(env.votedLevel == 3);
+    uint32_t wDisp = env.wakeCount;
+    dcvs.noteDisplayWait();
+    assert(env.wakeCount == wDisp + 1);
+    dcvs.serviceTick(env.nowNs);
+    assert(env.votedLevel >= 11); /* >= 646 MHz wakeBoostKhz */
+    assert(dcvs.stats().displayWaits == 1);
+
+    /* 7. Verify screen-OFF drops GPU to Level 1 AND host DDR floor to darkFloorLevel (3),
+     *    ignores noteDisplayWait() while dark, and restores bright host DDR floor (6) on wake! */
+    pagani_screen_state = 1;
+    env.nowNs += 16ull * kNsPerMs;
+    dcvs.serviceTick(env.nowNs);
+    assert(env.votedLevel == 1);
+    assert(env.hostDdrKbps == ddrKbps[3]);
+    assert(env.hostDdrCalls == 1);
+    uint32_t wDark = env.wakeCount;
+    dcvs.noteDisplayWait();
+    assert(env.wakeCount == wDark); /* ignored while dark */
+    pagani_screen_state = 0;
+    env.nowNs += 16ull * kNsPerMs;
+    dcvs.serviceTick(env.nowNs);
+    assert(env.hostDdrKbps == ddrKbps[6]);
+    assert(env.hostDdrCalls == 2);
+    assert(env.votedLevel >= 13); /* wake touch boost restored */
+
+    /* 8. Verify emergency thermal cap (106 C -> 389 MHz) still overrides touch/late/display-wait boosts! */
     env.tsensDeci = 1060;
     env.nowNs += 8333333ull;
     dcvs.noteVsync();
     pagani_input_touch_events = 3;
     dcvs.noteLateFrame(9000u);
+    dcvs.noteDisplayWait();
     dcvs.serviceTick(env.nowNs);
     assert(env.votedLevel <= 6); /* <= 382 MHz emergency cap */
 

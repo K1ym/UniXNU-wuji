@@ -511,6 +511,80 @@ static void test_packet_classifier(void) {
 	printf("[PASS] test_packet_classifier\n");
 }
 
+static void test_rssi_bounds_event27_and_scan_watchdog(void) {
+	/* 24A446 APPLE80211_IOC_RSSI_BOUNDS (ioctl 106, 16 B) */
+	assert(WUJI_WIFI_IOC_RSSI_BOUNDS == 106);
+	assert(sizeof(struct wuji_wifi_rssi_bounds) == 16U);
+	assert(offsetof(struct wuji_wifi_rssi_bounds, version) == 0U);
+	assert(offsetof(struct wuji_wifi_rssi_bounds, rssi_min) == 4U);
+	assert(offsetof(struct wuji_wifi_rssi_bounds, rssi_max) == 8U);
+	assert(offsetof(struct wuji_wifi_rssi_bounds, rssi_threshold) == 12U);
+	wuji_wifi_fill_rssi_bounds(NULL); /* NULL-safe */
+	struct wuji_wifi_rssi_bounds rb;
+	memset(&rb, 0xAA, sizeof(rb));
+	wuji_wifi_fill_rssi_bounds(&rb);
+	assert(rb.version == 1U);
+	assert(rb.rssi_min == -100);
+	assert(rb.rssi_max == -20);
+	assert(rb.rssi_threshold == -80);
+
+	/* 24A446 APPLE80211_M_RSSI_CHANGED (event 39, >= 592 B) */
+	assert(sizeof(struct wuji_wifi_rssi_event27) == 592U);
+	assert(sizeof(struct wuji_wifi_rssi_event27) == WUJI_WIFI_RSSI_EVENT27_BYTES);
+	assert(offsetof(struct wuji_wifi_rssi_event27, rssi_valid) == 0U);
+	assert(offsetof(struct wuji_wifi_rssi_event27, rssi) == 4U);
+	wuji_wifi_fill_rssi_event27(NULL, -55); /* NULL-safe */
+	struct wuji_wifi_rssi_event27 ev;
+	memset(&ev, 0xCC, sizeof(ev));
+	wuji_wifi_fill_rssi_event27(&ev, -54);
+	assert(ev.rssi_valid == 1U && ev.rssi == -54);
+	assert(ev.reserved[0] == 0U && ev.reserved[1] == 0U && ev.reserved[2] == 0U);
+	for (size_t i = 0U; i < sizeof(ev.optional_measurements); ++i) {
+		assert(ev.optional_measurements[i] == 0U);
+	}
+
+	/* Scan planner: cached scan (type 3) must schedule fast SCAN_DONE when fresh BSSs exist,
+	 * and fall through to on-air scan when cache is empty/stale. */
+	struct wuji_wifi_air_state air;
+	memset(&air, 0, sizeof(air));
+	uint32_t freqs[2] = { 2412U, 5180U };
+	uint32_t delay_ms = 999U;
+
+	assert(wuji_wifi_scan_plan(WUJI_WIFI_SCAN_TYPE_CACHED, &air, WUJI_WIFI_LINK_NONE, 0ULL,
+	                           true, freqs, 2U, 10000ULL, &delay_ms) == WUJI_SCAN_MODE_CACHED_FAST);
+	assert(delay_ms == WUJI_WIFI_CACHED_SCAN_FAST_MS && delay_ms == 50U);
+
+	assert(wuji_wifi_scan_plan(WUJI_WIFI_SCAN_TYPE_CACHED, &air, WUJI_WIFI_LINK_NONE, 0ULL,
+	                           false, freqs, 2U, 10000ULL, &delay_ms) == WUJI_SCAN_MODE_ON_AIR);
+	assert(delay_ms == 0U);
+
+	assert(wuji_wifi_scan_plan(1U, &air, WUJI_WIFI_LINK_NONE, 0ULL,
+	                           true, freqs, 2U, 10000ULL, &delay_ms) == WUJI_SCAN_MODE_ON_AIR);
+	assert(delay_ms == 0U);
+
+	assert(wuji_wifi_scan_plan(1U, &air, WUJI_WIFI_LINK_JOINING, 0ULL,
+	                           true, freqs, 2U, 10000ULL, &delay_ms) == WUJI_SCAN_MODE_CACHED_COOLDOWN);
+	assert(delay_ms == WUJI_WIFI_CACHED_SCAN_COOLDOWN_MS && delay_ms == 1500U);
+
+	assert(wuji_wifi_scan_plan(1U, &air, WUJI_WIFI_LINK_UP, 5000ULL,
+	                           true, freqs, 2U, 10000ULL, &delay_ms) == WUJI_SCAN_MODE_CACHED_COOLDOWN);
+	assert(delay_ms == WUJI_WIFI_CACHED_SCAN_COOLDOWN_MS);
+
+	assert(wuji_wifi_scan_plan(1U, &air, WUJI_WIFI_LINK_UP, 25000ULL,
+	                           true, freqs, 2U, 30000ULL, &delay_ms) == WUJI_SCAN_MODE_ON_AIR);
+	assert(delay_ms == 0U);
+
+	/* Stuck-scan watchdog (> 15s without onScanDone) */
+	assert(!wuji_wifi_scan_watchdog_expired(false, 1000ULL, 50000ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+	assert(!wuji_wifi_scan_watchdog_expired(true, 0ULL, 50000ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+	assert(!wuji_wifi_scan_watchdog_expired(true, 20000ULL, 19999ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+	assert(!wuji_wifi_scan_watchdog_expired(true, 10000ULL, 24999ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+	assert(wuji_wifi_scan_watchdog_expired(true, 10000ULL, 25000ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+	assert(wuji_wifi_scan_watchdog_expired(true, 10000ULL, 100000ULL, WUJI_WIFI_SCAN_WATCHDOG_MS));
+
+	printf("[PASS] test_rssi_bounds_event27_and_scan_watchdog\n");
+}
+
 int main(void) {
 	test_dma_arena();
 	test_imsi_controller_and_storm_guard();
@@ -518,6 +592,7 @@ int main(void) {
 	test_scan_ring_and_net_helpers();
 	test_lun4_wait_and_ctl_policy();
 	test_packet_classifier();
+	test_rssi_bounds_event27_and_scan_watchdog();
 	printf("ALL wuji_wifi_stage2 TESTS PASSED!\n");
 	return 0;
 }

@@ -67,12 +67,12 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;gScreenDark=false;
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
-    submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=lateMaxUs_=underrunTotal_=seenUnderruns_=0;
+    submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=lateMaxUs_=displayWait_=seenDisplayWait_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
-    underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
+    underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=darkDdrDropped_=false;
     power_->setTarget(level_,bus_);
     updateWakeTargets();
     initialized_=true;started_=false;
@@ -212,6 +212,13 @@ void A830Dcvs::noteLateFrame(uint32_t lateUs)
     if(lateUs>=5500u && power_ && power_->phase()==A830PowerActive && env_.wake)env_.wake(env_.context);
 }
 
+void A830Dcvs::noteDisplayWait()
+{
+    if((__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0)return;
+    __atomic_fetch_add(&displayWait_,1u,__ATOMIC_RELEASE);
+    if(power_ && power_->phase()==A830PowerActive && env_.wake)env_.wake(env_.context);
+}
+
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
 
 void A830Dcvs::park()
@@ -245,6 +252,17 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     const bool dark=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
     if(!dark && gScreenDark)touchUntil_=now+ms(config_.touchHoldMs);
     gScreenDark=dark;
+    /* Screen-OFF DDR floor drop (fix23): keep host DDR floor at bright level (e.g. level 6) while screen is ON,
+     * and drop host DDR floor to darkFloorLevel (level 3) only while dark; restore immediately on wake. */
+    if(ops_.hostDdr && config_.hostFloorKbps && config_.darkFloorLevel<table_.ddrLevels) {
+        const uint32_t darkKbps=table_.ddrKbps[config_.darkFloorLevel];
+        if(dark && !darkDdrDropped_ && darkKbps && darkKbps<config_.hostFloorKbps) {
+            if(ops_.hostDdr(ops_.context,darkKbps)==kIOReturnSuccess)darkDdrDropped_=true;
+        } else if(!dark && darkDdrDropped_) {
+            const uint32_t restoreKbps=floorRaised_?table_.ddrKbps[config_.underrunFloorLevel]:config_.hostFloorKbps;
+            if(ops_.hostDdr(ops_.context,restoreKbps)==kIOReturnSuccess)darkDdrDropped_=false;
+        }
+    }
     if(power_->config().screenSlumber!=A830SlumberOff) {
         if(!dark && power_->screenOff())touchUntil_=now+ms(config_.touchHoldMs);
         power_->setScreenOff(dark,now);
@@ -459,6 +477,18 @@ void A830Dcvs::steer(uint64_t now)
             ++stats_.wakeBoosts;
         }
     }
+    /* Immediate display fence-wait demand hint (upstream GopFramebuffer f768618): lift idle/low GPU
+     * to at least wakeBoostKhz right when direct scanout enters a producer fence wait. */
+    const uint32_t dispWait=__atomic_load_n(&displayWait_,__ATOMIC_ACQUIRE);
+    if(dispWait!=seenDisplayWait_) {
+        seenDisplayWait_=dispWait;
+        if(!dark) {
+            const uint64_t until=now+ms(config_.wakeBoostMs);
+            if(until>wakeUntil_)wakeUntil_=until;
+            __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
+            ++stats_.displayWaits;
+        }
+    }
     /* Immediate severe late-frame boost (>= 5.5 ms): honor noteLateFrame() mid-window wake
      * without waiting up to 8-16 ms for the next window() boundary. Mild late signals
      * (< 5.5 ms) remain queued for window() where GPU busy is measured. */
@@ -668,7 +698,7 @@ void A830Dcvs::periodic(uint64_t now)
         underrunAt_=now;
         ++underrunStreak_;
         const uint32_t raised=table_.ddrKbps[config_.underrunFloorLevel];
-        if(ops_.hostDdr && !floorRaised_ && config_.hostFloorKbps<raised &&
+        if(ops_.hostDdr && !floorRaised_ && !darkDdrDropped_ && config_.hostFloorKbps<raised &&
            ops_.hostDdr(ops_.context,raised)==kIOReturnSuccess) {
             floorRaised_=true;
             ++stats_.floorRaises;
@@ -679,7 +709,7 @@ void A830Dcvs::periodic(uint64_t now)
         if(underrunAt_ && now-underrunAt_>=ms(config_.underrunHoldMs)) {
             underrunAt_=0;
             busMax_=false;
-            if(floorRaised_ && ops_.hostDdr && ops_.hostDdr(ops_.context,config_.hostFloorKbps)==kIOReturnSuccess)
+            if(floorRaised_ && !darkDdrDropped_ && ops_.hostDdr && ops_.hostDdr(ops_.context,config_.hostFloorKbps)==kIOReturnSuccess)
                 floorRaised_=false;
         }
     }
@@ -717,6 +747,11 @@ extern "C" void adreno830_dcvs_vsync(void)
 extern "C" void adreno830_dcvs_late_frame(uint32_t late_us)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteLateFrame(late_us);
+}
+
+extern "C" void adreno830_dcvs_display_wait(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteDisplayWait();
 }
 
 extern "C" void adreno830_dcvs_underruns(uint32_t total)

@@ -59,6 +59,8 @@ class NativeAdrenoUserClient final {
         bool unreleasable=false;
         bool imported=false;
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
+        bool busy_op=false;           /* an off-lock BoAlloc/BoImport/BoMap/BoFree owns this slot right now */
+        uint32_t submit_pins=0;       /* concurrent off-lock Submit calls referencing this slot */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
@@ -77,6 +79,7 @@ class NativeAdrenoUserClient final {
      * publish shell's once-a-second tick without it (relaxed atomics). */
     uint64_t pool_bytes_=0,other_bytes_=0,import_bytes_=0;
     void account(const Entry &,bool add);
+    void accountBytes(uint64_t bytes,bool is_import,bool is_pooled,bool add);
     Queue queues_[NativeAdrenoAbiMaxQueues]{};
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoSubmit *submit_=nullptr;
@@ -217,5 +220,57 @@ public:
     /* Backing object of a live handle, for the IOKit wrapper's clientMemoryForType and for kernel self-tests;
      * null for an unknown or unreleasable handle. The client keeps ownership. */
     NativeAdrenoMemory *memoryOf(uint64_t handle);
+    /* fix23: Split-phase lock-release operations for AGXDeviceUserClient (NativeAdrenoPublish.cpp) so conn->lock_
+     * is held only for microsecond table updates, never across bzero/allocate/importTask/VM map/VM unmap/submit. */
+    struct AllocOp {
+        uint32_t slot=UINT32_MAX;
+        size_t bytes=0;
+        uint32_t contiguous=0;
+        bool pooled=false;
+        bool need_zero=false;
+    };
+    IOReturn allocBoBegin(const NativeAdrenoAbiBoAlloc *,const NativeAdrenoRingClock *,AllocOp *);
+    IOReturn allocBoWork(const AllocOp &,const NativeAdrenoRingClock *);
+    IOReturn allocBoCommit(const AllocOp &,IOReturn work_status,bool closing,NativeAdrenoAbiBoAllocReply *);
+    struct ImportOp {
+        uint32_t slot=UINT32_MAX;
+        uint64_t address=0,bytes=0,scanout_offset=0;
+        bool scanout=false;
+        IOMemoryDescriptor *scanout_mem=nullptr;
+    };
+    IOReturn importBoBegin(const NativeAdrenoAbiBoImport *,void *task,ImportOp *);
+    IOReturn importBoWork(const ImportOp &,void *task);
+    IOReturn importBoCommit(const ImportOp &,IOReturn work_status,bool closing,NativeAdrenoAbiBoAllocReply *);
+    struct MapOp {
+        uint32_t slot=UINT32_MAX;
+        uint64_t handle=0,iova=0,end=0;
+        unsigned permissions=0;
+        uint32_t writeback=0,shareability=0;
+        size_t keep_objects=0,keep_spans=0;
+    };
+    IOReturn mapBoBegin(const NativeAdrenoAbiBoMap *,MapOp *);
+    IOReturn mapBoWork(const MapOp &,uint64_t *vm_handle);
+    IOReturn mapBoCommit(const MapOp &,IOReturn work_status,uint64_t vm_handle,NativeAdrenoAbiBoMapReply *);
+    struct FreeOp {
+        uint32_t slot=UINT32_MAX;
+        uint64_t handle=0,mapped=0,bytes=0;
+        bool mapped_state=false,imported=false,scanout=false,pooled=false;
+    };
+    IOReturn freeBoBegin(const NativeAdrenoAbiBoFree *,FreeOp *);
+    IOReturn freeBoWork(const FreeOp &,bool *unmapped_ok);
+    IOReturn freeBoCommit(const FreeOp &,IOReturn work_status,bool unmapped_ok);
+    struct SubmitOp {
+        enum : uint32_t {InlineCap=16};
+        uint32_t count=0,queue_id=0,context=0,source=0;
+        NativeAdrenoSubmitBuffer inline_bufs[InlineCap]{};
+        uint32_t inline_slots[InlineCap]{};
+        NativeAdrenoSubmitBuffer *bufs=nullptr;
+        uint32_t *slots=nullptr;
+        bool heap=false;
+    };
+    IOReturn submitBegin(const NativeAdrenoAbiSubmit *,SubmitOp *);
+    IOReturn submitWork(const SubmitOp &,uint32_t *fence,uint32_t *retry);
+    IOReturn submitCommit(SubmitOp &,IOReturn work_status,uint32_t fence,uint32_t retry,NativeAdrenoAbiSubmitReply *);
+    static void noteMethodStat(uint32_t method,IOReturn status);
 };
 #endif

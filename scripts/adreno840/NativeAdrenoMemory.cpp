@@ -338,7 +338,7 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
         else spans_[span_count_++]={offset,physical,4096};
     }
     native_adreno_import_stage=19;
-    native_adreno_pool_stats[7]=native_adreno_pool_stats[7]+(uint32_t)span_count_;
+    __atomic_fetch_add(&native_adreno_pool_stats[7],(uint32_t)span_count_,__ATOMIC_RELAXED);
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);live_import_=true;
     return kIOReturnSuccess;
 failed:

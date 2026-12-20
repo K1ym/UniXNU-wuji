@@ -359,6 +359,7 @@ disp_patches = [
         'extern "C" void wuji_display_power_changed(uint32_t state,int32_t status);\n'
         'extern "C" void wuji_backlight_note_frame(void);\n'
         'extern "C" void adreno830_dcvs_late_frame(uint32_t late_us);\n'
+        'extern "C" void adreno830_dcvs_display_wait(void);\n'
         'extern "C" void adreno830_dcvs_vsync(void);\n'
         'struct wuji_dpu_vsync_snap {\n'
         '    uint64_t abs_time,cont_time,count;\n'
@@ -439,7 +440,7 @@ disp_patches = [
     ),
     (
         '            fenceTimer->setTimeoutUS(12000);',
-        '            fenceTimer->setTimeoutUS(1000);'
+        '            fenceTimer->setTimeoutUS(8000);'
     ),
     (
         '        const uint32_t flush=mdp[kCtlFlush/4];\n'
@@ -614,6 +615,124 @@ disp_patches = [
     (
         '        startVsync();startDirect();return true;',
         '        startVsync();startDirect();startWujiVsyncIrq();return true;'
+    ),
+    # Upstream GopFramebuffer e8cb5e1: lock-free ring fence fallback when fence query is contended
+    (
+        'extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));',
+        'extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));\n'
+        'extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch) __attribute__((weak_import));'
+    ),
+    (
+        '        NativeAdrenoSurfaceFenceInfo sfi={};\n'
+        '        bool known=false;\n'
+        '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);\n'
+        '        if(useE1Query) {\n'
+        '            known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);\n'
+        '            submitted=sfi.global_submitted;retired=sfi.global_retired;\n'
+        '            detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;\n'
+        '        } else {',
+        '        NativeAdrenoSurfaceFenceInfo sfi={};\n'
+        '        bool known=false;\n'
+        '        bool lockFreeOnly=false;\n'
+        '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);\n'
+        '        if(useE1Query) {\n'
+        '            known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);\n'
+        '            submitted=sfi.global_submitted;retired=sfi.global_retired;\n'
+        '            detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;\n'
+        '            if(!known && sfi.detail_state==1 && fenceCaptured && gopSurfaceFence && e1HaveSurf &&\n'
+        '               !(e1Flags&((1u<<0)|(1u<<4))) && &native_adreno_ring_done_lockfree!=nullptr) {\n'
+        '                uint32_t lfDone[2]={0,0},lfEpoch=0;\n'
+        '                if(native_adreno_ring_done_lockfree(lfDone,&lfEpoch) && lfEpoch==e1SurfEpoch) {\n'
+        '                    sfi.ring_done[0]=lfDone[0];sfi.ring_done[1]=lfDone[1];\n'
+        '                    sfi.recovery_epoch=lfEpoch;\n'
+        '                    detail[0]=lfDone[0];detail[1]=lfDone[1];detail[2]=2;\n'
+        '                    known=true;\n'
+        '                    lockFreeOnly=true;\n'
+        '                }\n'
+        '            }\n'
+        '        } else {'
+    ),
+    (
+        '        const bool globalDone=known && fenceCaptured && int32_t(retired-fenceTarget)>=0;',
+        '        const bool globalDone=!lockFreeOnly && known && fenceCaptured && int32_t(retired-fenceTarget)>=0;'
+    ),
+    # Upstream GopFramebuffer f768618: signal GPU DCVS immediately when direct-scanout swap enters fence wait
+    (
+        '        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}',
+        '        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);adreno830_dcvs_display_wait();}'
+    ),
+    # Upstream GopFramebuffer 33e1ccb: avoid wedging transferred when retireSwap fails
+    (
+        '                if(d->retireSwap(req,true,rel.retireTime)) {\n'
+        '                    if(d->stagedRequest) {\n'
+        '                        if(d->stagedReady)d->flipStagedNow();\n'
+        '                    } else {\n'
+        '                        d->transferred=false;\n'
+        '                        d->timedKickDeferred=false;\n'
+        '                        d->kickSwapQueue();\n'
+        '                    }\n'
+        '                }',
+        '                const bool retired=d->retireSwap(req,true,rel.retireTime);\n'
+        '                if(!retired)d->removeValidated(req);\n'
+        '                if(d->stagedRequest) {\n'
+        '                    if(d->stagedReady)d->flipStagedNow();\n'
+        '                } else {\n'
+        '                    d->transferred=false;\n'
+        '                    d->timedKickDeferred=false;\n'
+        '                    const auto *head=d->pendingSwapRequest();\n'
+        '                    if(retired || (head && head!=req))d->kickSwapQueue();\n'
+        '                }'
+    ),
+    (
+        '        if(!retireSwap(request,true,confirmedTime))return;',
+        '        if(!retireSwap(request,true,confirmedTime)) {\n'
+        '            removeValidated(request);\n'
+        '            if(stagedRequest) {\n'
+        '                if(stagedReady)flipStagedNow();\n'
+        '                return;\n'
+        '            }\n'
+        '            transferred=false;\n'
+        '            timedKickDeferred=false;\n'
+        '            const OriginalLegacySwapRequest *head=pendingSwapRequest();\n'
+        '            if(head && head!=request)kickSwapQueue();\n'
+        '            return;\n'
+        '        }'
+    ),
+    (
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n'
+        '        unsigned retire=0,cpuPresent=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+        '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+        '        if(!(retire==1 || cpuPresent==1 || force))return false;',
+        '    bool retirementEnabled(bool force) const {\n'
+        '        if(force)return true;\n'
+        '        unsigned retire=0,cpuPresent=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+        '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+        '        return retire==1 || cpuPresent==1;\n'
+        '    }\n'
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n'
+        '        if(!retirementEnabled(force))return false;'
+    ),
+    (
+        '        if(!retireSwap(request,force,confirmedTime))return;',
+        '        if(!retireSwap(request,force,confirmedTime)) {\n'
+        '            if(!retirementEnabled(force))return;\n'
+        '            removeValidated(request);\n'
+        '            transferred=false;\n'
+        '            timedKickDeferred=false;\n'
+        '            const OriginalLegacySwapRequest *head=pendingSwapRequest();\n'
+        '            if(head && head!=request)kickSwapQueue();\n'
+        '            return;\n'
+        '        }'
+    ),
+    # Upstream GopFramebuffer da567c5: conditional protectionBits() -> 0 parity
+    (
+        '    bool isMainDisplay() override {return primary;}',
+        '    bool isMainDisplay() override {return primary;}\n'
+        '#if defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS\n'
+        '    uint64_t protectionBits() override {return 0;}\n'
+        '#endif'
     ),
 ]
 for old_s, new_s in disp_patches:
@@ -1254,6 +1373,256 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_wuji_usb_xdci.cpp', usb_xdci_obj, usb_xdci_late])
 board_objs += [usb_xdci_late, *usb_bind_objs, usb_probe_obj]
 print(f'USB XDCI: {len(usb_bindings)} original bindings, {usb_vt} matches all {len(usb_slots)} PAC diversities')
+
+# ==============================================================================
+# 5e. ArmCpu 3c6a409 (Retarget Peripheral SPIs off CPU0 to Online P-cores)
+# ==============================================================================
+armcpu_dir = ROOT / 'drivers/ArmCpu'
+armcpu_orig = armcpu_dir / 'ArmCpu.cpp'
+if armcpu_orig.is_file():
+    armcpu_text = armcpu_orig.read_text()
+    if 'retargetSpisAfterSmp' not in armcpu_text:
+        armcpu_patches = [
+            (
+                'struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};\n'
+                'static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];\n'
+                'static uint32_t gSpiRoutes[1024];\n'
+                'static volatile uint32_t gSpiUsed = 0;\n'
+                'static uint64_t gBootAffinity = 0;\n'
+                'static IOLock *gSpiRegistrationLock;',
+                'struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count; uint64_t targetAffinity;};\n'
+                'static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];\n'
+                'static uint32_t gSpiRoutes[1024];\n'
+                'static volatile uint32_t gSpiUsed = 0;\n'
+                'static uint64_t gBootAffinity = 0;\n'
+                'static uint32_t gBootLogicalId = 0;\n'
+                'static uint64_t gCoreAffinity[ARMCPU_SMP_SLOTS];\n'
+                'static uint8_t gCoreClusterType[ARMCPU_SMP_SLOTS];\n'
+                'static volatile uint32_t gCoreOnlineMask = 0;\n'
+                'static uint32_t gExpectedOnlineMask = 0;\n'
+                'static int32_t gSpiCpuArg = -1;\n'
+                'static volatile uint32_t gSmpSpiReady = 0;\n'
+                'static volatile uint32_t gSpiSleepPendingRestore = 0;\n'
+                'static uint32_t gSpiRrCursor = 0;\n'
+                'static IOLock *gSpiRegistrationLock;\n'
+                'extern "C" {\n'
+                'volatile uint32_t armcpu_spi_target_mask = 0;\n'
+                'volatile uint32_t armcpu_spi_retargeted = 0;\n'
+                '}\n'
+                'static uint64_t spiSelectAffinity (uint32_t rrIndex, uint32_t *targetMaskOut)\n'
+                '{\n'
+                '  const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);\n'
+                '  if (gSpiCpuArg == 0 || __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) == 0) {\n'
+                '    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }\n'
+                '    return gBootAffinity;\n'
+                '  }\n'
+                '  if (gSpiCpuArg > 0 && gSpiCpuArg < ARMCPU_SMP_SLOTS) {\n'
+                '    const uint32_t c = static_cast<uint32_t> (gSpiCpuArg);\n'
+                '    if ((online & (1U << c)) != 0) {\n'
+                '      if (targetMaskOut != nullptr) { *targetMaskOut = 1U << c; }\n'
+                '      return gCoreAffinity[c];\n'
+                '    }\n'
+                '    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }\n'
+                '    return gBootAffinity;\n'
+                '  }\n'
+                '  uint32_t targets[ARMCPU_SMP_SLOTS];\n'
+                '  unsigned count = 0;\n'
+                '  for (uint32_t c = 0; c < ARMCPU_SMP_SLOTS; c++) {\n'
+                '    if (c == gBootLogicalId || (online & (1U << c)) == 0) { continue; }\n'
+                '    if (gCoreClusterType[c] == static_cast<uint8_t> (CLUSTER_TYPE_P)) {\n'
+                '      targets[count++] = c;\n'
+                '    }\n'
+                '  }\n'
+                '  if (count >= 2) { --count; }\n'
+                '  if (count == 0) {\n'
+                '    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }\n'
+                '    return gBootAffinity;\n'
+                '  }\n'
+                '  if (targetMaskOut != nullptr) {\n'
+                '    uint32_t mask = 0;\n'
+                '    for (unsigned i = 0; i < count; i++) { mask |= 1U << targets[i]; }\n'
+                '    *targetMaskOut = mask;\n'
+                '  }\n'
+                '  return gCoreAffinity[targets[rrIndex % count]];\n'
+                '}'
+            ),
+            (
+                '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;',
+                '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;\n'
+                '  int32_t spiCpu = -1;\n'
+                '  if (PE_parse_boot_argn ("armcpu-spi-cpu", &spiCpu, sizeof (spiCpu))) { gSpiCpuArg = spiCpu; }'
+            ),
+            (
+                '  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }\n'
+                '  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '  setCPUNumber (info.log_id);',
+                '  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }\n'
+                '  gBootLogicalId = logicalId & 7;\n'
+                '  gCoreAffinity[logicalId & 7] = static_cast<uint64_t> (physical) & 0xff00ffffffULL;\n'
+                '  gCoreClusterType[logicalId & 7] = static_cast<uint8_t> (info.cluster_type);\n'
+                '  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '  setCPUNumber (info.log_id);'
+            ),
+            (
+                '  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }\n'
+                '  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '  perfmon_interrupt_handler_func pmi = nullptr;',
+                '  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }\n'
+                '  gCoreAffinity[logicalId & 7] = affinity & 0xff00ffffffULL;\n'
+                '  gCoreClusterType[logicalId & 7] = static_cast<uint8_t> (info.cluster_type);\n'
+                '  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '  perfmon_interrupt_handler_func pmi = nullptr;'
+            ),
+            (
+                'void ArmCpu::startThread (void *argument, wait_result_t)',
+                'static void retargetSpisAfterSmp (void)\n'
+                '{\n'
+                '  if (gDist == 0 || armcpu_gic_ready == 0) { return; }\n'
+                '  IOLock *lock = spiRegistrationLock ();\n'
+                '  if (lock == nullptr) { return; }\n'
+                '  IOLockLock (lock);\n'
+                '  gExpectedOnlineMask = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);\n'
+                '  __atomic_store_n (&gSmpSpiReady, 1U, __ATOMIC_RELEASE);\n'
+                '  uint32_t targetMask = 0;\n'
+                '  (void)spiSelectAffinity (0, &targetMask);\n'
+                '  armcpu_spi_target_mask = targetMask;\n'
+                '  if (gSpiCpuArg != 0) {\n'
+                '    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);\n'
+                '    uint32_t moved = 0;\n'
+                '    for (uint32_t slot = 0; slot < used; slot++) {\n'
+                '      const uint32_t intid = gSpi[slot].id;\n'
+                '      bool dup = false;\n'
+                '      for (uint32_t prev = 0; prev < slot; prev++) {\n'
+                '        if (gSpi[prev].id == intid) { gSpi[slot].targetAffinity = gSpi[prev].targetAffinity; dup = true; break; }\n'
+                '      }\n'
+                '      if (dup) { continue; }\n'
+                '      const uint64_t target = spiSelectAffinity (gSpiRrCursor++, nullptr);\n'
+                '      gSpi[slot].targetAffinity = target;\n'
+                '      if (target != gBootAffinity) {\n'
+                '        write64 (gDist, 0x6000 + 8 * intid, target);\n'
+                '        ++moved;\n'
+                '      }\n'
+                '    }\n'
+                '    if (moved != 0) { __asm__ volatile ("dsb sy" ::: "memory"); }\n'
+                '    armcpu_spi_retargeted = moved;\n'
+                '  }\n'
+                '  IOLockUnlock (lock);\n'
+                '}\n'
+                'static void restoreSpisAfterSleep (void)\n'
+                '{\n'
+                '  if (gDist == 0 || armcpu_gic_ready == 0 || gSpiCpuArg == 0) { return; }\n'
+                '  const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);\n'
+                '  if (gExpectedOnlineMask == 0 || (online & gExpectedOnlineMask) != gExpectedOnlineMask) { return; }\n'
+                '  uint32_t pending = 1;\n'
+                '  if (!__atomic_compare_exchange_n (&gSpiSleepPendingRestore, &pending, 0U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { return; }\n'
+                '  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);\n'
+                '  for (uint32_t slot = 0; slot < used; slot++) {\n'
+                '    const uint32_t intid = gSpi[slot].id;\n'
+                '    bool dup = false;\n'
+                '    for (uint32_t prev = 0; prev < slot; prev++) {\n'
+                '      if (gSpi[prev].id == intid) { dup = true; break; }\n'
+                '    }\n'
+                '    if (dup) { continue; }\n'
+                '    const uint64_t target = gSpi[slot].targetAffinity;\n'
+                '    if (target != 0 && target != gBootAffinity) { write64 (gDist, 0x6000 + 8 * intid, target); }\n'
+                '  }\n'
+                '  __asm__ volatile ("dsb sy" ::: "memory");\n'
+                '}\n'
+                'void ArmCpu::startThread (void *argument, wait_result_t)'
+            ),
+            (
+                '  if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {\n'
+                '    ml_cpu_init_completed ();\n'
+                '    armcpu_cpu_init_completed = 1;\n'
+                '  }',
+                '  if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus) {\n'
+                '    if (edge != 0) {\n'
+                '      ml_cpu_init_completed ();\n'
+                '      armcpu_cpu_init_completed = 1;\n'
+                '    }\n'
+                '    retargetSpisAfterSmp ();\n'
+                '  }'
+            ),
+            (
+                '    if (boot) { armcpu_smp_running = armcpu_smp_running + 1; }',
+                '    if (boot) { armcpu_smp_running = armcpu_smp_running + 1; }\n'
+                '    gCoreAffinity[logicalId & 7] = affinity & 0xff00ffffffULL;\n'
+                '    __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '    if (!boot) { restoreSpisAfterSleep (); }'
+            ),
+            (
+                '  setCPUState (kIOCPUStateRunning);\n'
+                '  bootInitialized = true;',
+                '  setCPUState (kIOCPUStateRunning);\n'
+                '  gCoreAffinity[logicalId & 7] = gBootAffinity;\n'
+                '  __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & 7), __ATOMIC_RELEASE);\n'
+                '  bootInitialized = true;'
+            ),
+            (
+                '  uint64_t tickAt = tickTicks != 0 ? start + tickTicks : ARMCPU_SLEEP_NEVER;\n'
+                '  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }\n'
+                '  (void)waitClear (gDist, 0, 1U << 31);',
+                '  uint64_t tickAt = tickTicks != 0 ? start + tickTicks : ARMCPU_SLEEP_NEVER;\n'
+                '  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }\n'
+                '  (void)waitClear (gDist, 0, 1U << 31);\n'
+                '  if (gSpiCpuArg != 0 && __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0) {\n'
+                '    __atomic_store_n (&gCoreOnlineMask, 1U << (gBootLogicalId & 7), __ATOMIC_RELEASE);\n'
+                '    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);\n'
+                '    for (uint32_t slot = 0; slot < used; slot++) {\n'
+                '      write64 (gDist, 0x6000 + 8 * gSpi[slot].id, gBootAffinity);\n'
+                '    }\n'
+                '    __asm__ volatile ("dsb sy" ::: "memory");\n'
+                '    __atomic_store_n (&gSpiSleepPendingRestore, 1U, __ATOMIC_RELEASE);\n'
+                '  }'
+            ),
+            (
+                '  write64 (gDist, 0x6000 + 8 * intid, gBootAffinity);\n'
+                '  gSpi[used] = {intid, handler, context, 0};\n'
+                '  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);\n'
+                '  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);',
+                '  const uint64_t targetAffinity = (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0 && gSpiCpuArg != 0)\n'
+                '                                    ? spiSelectAffinity (gSpiRrCursor++, nullptr)\n'
+                '                                    : gBootAffinity;\n'
+                '  write64 (gDist, 0x6000 + 8 * intid, targetAffinity);\n'
+                '  gSpi[used] = {intid, handler, context, 0, targetAffinity};\n'
+                '  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);\n'
+                '  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);\n'
+                '  if (targetAffinity != gBootAffinity) { armcpu_spi_retargeted = armcpu_spi_retargeted + 1; }'
+            ),
+            (
+                '    gSpi[used] = {intid, handler, context, 0};\n'
+                '    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);',
+                '    uint64_t existingTarget = gBootAffinity;\n'
+                '    for (uint32_t slot = 0; slot < used; ++slot) {\n'
+                '      if (gSpi[slot].id == intid) { existingTarget = gSpi[slot].targetAffinity; break; }\n'
+                '    }\n'
+                '    gSpi[used] = {intid, handler, context, 0, existingTarget};\n'
+                '    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);'
+            ),
+            (
+                '    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",\n'
+                '              static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),\n'
+                '              static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,\n'
+                '              gIdleLatencyNs / 1000U);',
+                '    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | spi_mask=0x%x moved=%u | psci ",\n'
+                '              static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),\n'
+                '              static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,\n'
+                '              gIdleLatencyNs / 1000U, armcpu_spi_target_mask, armcpu_spi_retargeted);'
+            ),
+        ]
+        for old_a, new_a in armcpu_patches:
+            require(armcpu_text.count(old_a) == 1, f'ArmCpu patch anchor mismatch: {old_a[:80]!r}')
+            armcpu_text = armcpu_text.replace(old_a, new_a, 1)
+        armcpu_out = ROOT / 'build/armcpu'
+        armcpu_out.mkdir(parents=True, exist_ok=True)
+        armcpu_src = armcpu_out / 'ArmCpu.wuji.cpp'
+        armcpu_src.write_text(armcpu_text)
+        armcpu_obj = armcpu_out / 'ArmCpu.o'
+        compile_cpp(armcpu_src, armcpu_obj, extra=('-I', str(armcpu_dir)), size_opt=False)
+        armcpu_archive = armcpu_out / 'libArmCpu.a'
+        armcpu_archive.unlink(missing_ok=True)
+        run(['xcrun', 'ar', 'rcs', armcpu_archive, armcpu_obj])
+        print('ArmCpu: applied upstream 3c6a409 P-core SPI IRQ retargeting -> build/armcpu/libArmCpu.a')
 
 # ==============================================================================
 # 6. Archive into libNativeLegacyDisplay.late.a & libNativeLegacyDisplay.a

@@ -74,10 +74,8 @@ class NativeAdrenoSubmit final {
     bool attached_=false,poisoned_=false,halted_=false;
     /* Latest emitted fence seqno from RenderServer (NativeAdrenoRingSourceRender), read lock-free by display scanout. */
     uint32_t last_rs_fence_=0;
-    /* submit()'s distinct buffers, VM checks and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
-    NativeAdrenoVmSubmitCheck scratch_checks_[NativeAdrenoSubmitMaxBuffers]{};
-    uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
-    uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
+    /* Count of retireCompleted() batches currently executing vm_->retireJobsAfterCompletion() outside ring_lock. */
+    mutable uint32_t pending_retire_=0;
     /* The client range of the latest NativeAdrenoSubmitHistory fences this object issued, at fence % NativeAdrenoSubmitHistory:
      * fence | range << 32 | 1 << 63 (0: none). Written and read under the Ring lock; kept across completion and recovery. */
     uint64_t history_[NativeAdrenoSubmitHistory]{};
@@ -90,6 +88,7 @@ class NativeAdrenoSubmit final {
     IOReturn retireCompletedLocked();
     IOReturn poison();
     void dropReferences(const uint64_t *handles,size_t count);
+    void waitPendingRetire() const;
     /* The CP's completed fence (memptrs + 4) and a fence's state without waiting: Complete, Timeout (not yet) or Argument (never
      * issued). Lock-free reads: the ring publishes its issued count atomically. */
     uint32_t completedValue() const;
@@ -162,7 +161,7 @@ public:
     void resume();
     bool halted() const {return __atomic_load_n(&halted_,__ATOMIC_ACQUIRE);}
     IOReturn recover(uint32_t *abandoned_ranges);
-    bool poisoned() const {return poisoned_;}
+    bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}
 };

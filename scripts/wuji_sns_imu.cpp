@@ -444,9 +444,11 @@ fastrpcReceiveCb(void *ctx, const uint8_t *data, uint32_t length)
 	if (!rt || !rt->frpcWait.lock) return;
 	struct wuji_fastrpc_rsp rsp;
 	if (wuji_fastrpc_parse_rsp(data, length, &rsp) != 0) return;
+	/* Ignore v2 early-wakeup hints (version==2, rsp_flags==1); wait for completion. */
+	if (rsp.is_early_wakeup) return;
 
 	IOLockLock(rt->frpcWait.lock);
-	if (rt->frpcWait.waiting && rsp.ctx == rt->frpcWait.wantCtx) {
+	if (rt->frpcWait.waiting && wuji_fastrpc_ctx_matches(rsp.ctx, rt->frpcWait.wantCtx)) {
 		rt->frpcWait.retval = rsp.retval;
 		rt->frpcWait.done   = true;
 		IOLockWakeup(rt->frpcWait.lock, &rt->frpcWait.done, true);
@@ -689,9 +691,11 @@ fastrpcThread(void *arg, wait_result_t)
 		return;
 	}
 
-	/* INIT_ATTACH (handle=1, PD=2) — retry up to 30 x 500 ms while ADSP spawns sensor_pd */
+	/* INIT_ATTACH (handle=1, sc=0x00010000, in[0]=tgid, msg.pid=0, PD=2) */
 	int32_t rv = -1;
+	unsigned attachAttempt = 0U;
 	for (unsigned attempt = 0U; attempt < 30U; ++attempt) {
+		attachAttempt = attempt + 1U;
 		rc = wuji_fastrpc_init_attach(&rt->rpc, &rv);
 		rt->lastAttachRv = rv;
 		if (rc == 0 && rv == 0) break;
@@ -699,28 +703,35 @@ fastrpcThread(void *arg, wait_result_t)
 	}
 	if (rc != 0 || rv != 0) {
 		rt->lastErr = (rc != 0) ? rc : rv;
-		wuji_boot_log("wuji: sns: FastRPC INIT_ATTACH(PD=2) failed rc=%d rv=%d\r\n", rc, rv);
+		wuji_boot_log("wuji: sns: FastRPC INIT_ATTACH(PD=2) failed rc=%d rv=0x%x\r\n", rc, (unsigned)rv);
 		return;
 	}
 	__atomic_store_n(&rt->stage, kSnsFrpcAttach, __ATOMIC_RELEASE);
+	wuji_boot_log("wuji: sns: FastRPC INIT_ATTACH(PD=2) ok (try=%u)\r\n", attachAttempt);
 
-	/* Register default listener & init2 */
-	rc = wuji_fastrpc_register_default_listener(&rt->rpc, &rv);
-	if (rc == 0 && rv == 0) {
-		rc = wuji_fastrpc_listener_init2(&rt->rpc, &rv);
-		rt->lastInit2Rv = rv;
-	}
+	/* Stock libadsprpc.so order: adsp_listener_init2 FIRST, then adsp_default_listener_register */
+	rc = wuji_fastrpc_listener_init2(&rt->rpc, &rv);
+	rt->lastInit2Rv = rv;
 	if (rc != 0 || rv != 0) {
 		rt->lastErr = (rc != 0) ? rc : rv;
-		wuji_boot_log("wuji: sns: FastRPC listener init2 failed rc=%d rv=%d\r\n", rc, rv);
+		wuji_boot_log("wuji: sns: FastRPC listener init2 failed rc=%d rv=0x%x\r\n", rc, (unsigned)rv);
+		return;
+	}
+	rc = wuji_fastrpc_register_default_listener(&rt->rpc, &rv);
+	if (rc != 0 || rv != 0) {
+		rt->lastErr = (rc != 0) ? rc : rv;
+		wuji_boot_log("wuji: sns: FastRPC register_default_listener failed rc=%d rv=0x%x\r\n", rc, (unsigned)rv);
 		return;
 	}
 	__atomic_store_n(&rt->stage, kSnsFrpcListen, __ATOMIC_RELEASE);
 	wuji_boot_log("wuji: sns: FastRPC sensor_pd listener active (SID=6 @ bit 56)\r\n");
+	/* Wake qmiSnsThread so it refreshes SUID queries once sensor_pd loads SSCPACK1 configs */
+	__atomic_store_n(&rt->qmiWake, 1U, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&rt->qmiWake);
 
-	/* Reverse-RPC service loop serving remotectl + apps_std */
+	/* Reverse-RPC service loop serving remotectl + apps_std (initial prevRes = -1 per libadsprpc) */
 	uint32_t prevCtx = 0U;
-	int32_t  prevRes = 0;
+	int32_t  prevRes = -1;
 	uint32_t prevOutLen = 0U;
 	for (;;) {
 		uint32_t ctx = 0U, hdl = 0U, sc = 0U, inLen = 0U;
@@ -786,6 +797,7 @@ qmiSnsThread(void *arg, wait_result_t)
 	static const struct wuji_ssc_ind_cbs kCbs = { onSuidFound, onSensorSample };
 	uint32_t suidRetryTicks = 0U;
 	uint32_t suidRetries = 0U;
+	bool     frpcListenSeen = false;
 
 	for (;;) {
 		/* Drain queued QMI packets */
@@ -811,9 +823,16 @@ qmiSnsThread(void *arg, wait_result_t)
 			applySensorRates(rt);
 		}
 
-		/* Re-query missing accel/gyro SUIDs every ~2 s (up to 10x) in case LSM6DSV finishes probing late */
+		/* Immediately refresh SUID queries once FastRPC apps_std listener starts feeding SSCPACK1 */
+		if (!frpcListenSeen && __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) >= kSnsFrpcListen) {
+			frpcListenSeen = true;
+			suidRetryTicks = 4U;
+			suidRetries = 0U;
+		}
+
+		/* Re-query missing accel/gyro SUIDs every ~2 s (up to 60x = 120 s) while LSM6DSV probes */
 		if ((!wuji_ssc_suid_valid(rt->suidAccel) || !wuji_ssc_suid_valid(rt->suidGyro)) &&
-		    suidRetries < 10U && ++suidRetryTicks >= 4U) {
+		    suidRetries < 60U && ++suidRetryTicks >= 4U) {
 			suidRetryTicks = 0U;
 			suidRetries++;
 			uint8_t req[160];

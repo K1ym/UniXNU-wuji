@@ -487,9 +487,9 @@ static void test_qup3_se5_clocks(void) {
 		assert(decoded == p.se_hz);
 		assert(p.se_hz / (p.geni_div * 16U) == kBauds[i]);
 		if (kBauds[i] == 3000000U) {
-			assert(p.se_hz == 96000000U && p.m_reg == 8U && p.geni_div == 2U);
+			assert(p.se_hz == 48000000U && p.m_reg == 4U && p.geni_div == 1U);
 		} else if (kBauds[i] == 3200000U) {
-			assert(p.se_hz == 102400000U && p.m_reg == 128U && p.geni_div == 2U);
+			assert(p.se_hz == 51200000U && p.m_reg == 64U && p.geni_div == 1U);
 		}
 	}
 	struct wuji_bt_clk_plan bad;
@@ -694,15 +694,148 @@ static void test_wifi_coex_wait_fsm(void) {
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-start-fail err=-5 nw_stage=0(err=0)\r\n"));
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-imsi-arm err=-5 nw_stage=0(err=0)\r\n"));
 
-	/* Bounded automatic retry & baud fallback schedule */
+	/* Single-attempt clean boot schedule (115200 baud on attempt 0; zero extra BT_EN pulses) */
 	uint32_t rb = 0U, rbo = 999U;
-	assert(wuji_bt_auto_retry_plan(0U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
-	assert(wuji_bt_auto_retry_plan(1U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
-	assert(wuji_bt_auto_retry_plan(2U, &rb, &rbo) && rb == 115200U  && rbo == 5000U);
+	assert(wuji_bt_auto_retry_plan(0U, &rb, &rbo) && rb == 115200U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
 	assert(!wuji_bt_auto_retry_plan(3U, &rb, &rbo) && rb == 0U && rbo == 0U);
 	assert(!wuji_bt_auto_retry_plan(99U, NULL, NULL));
 
 	printf("[PASS] test_wifi_coex_wait_fsm\n");
+}
+
+/* ---- 8. In-Kernel HCI TX Filter (0x2001 BLE 5.x Mask + 0x200B/0x2041 Coex Clamp) ---- */
+
+struct tx_cap {
+	uint8_t  out[512];
+	size_t   len;
+	uint32_t cmd_hooks;
+	uint32_t widened_hooks;
+	uint32_t clamped_hooks;
+	uint16_t ops[16];
+};
+
+static int tx_cap_emit(void *ctx, const uint8_t *data, size_t len) {
+	struct tx_cap *c = (struct tx_cap *)ctx;
+	assert(c->len + len <= sizeof(c->out));
+	memcpy(c->out + c->len, data, len);
+	c->len += len;
+	return 0;
+}
+
+static void tx_cap_hook(void *ctx, uint16_t op, const uint8_t *h4, size_t h4_len,
+                        bool widened, uint64_t orig_m, uint64_t new_m, bool clamped) {
+	struct tx_cap *c = (struct tx_cap *)ctx;
+	assert(h4 != NULL && h4_len >= 4U && h4[0] == 1U);
+	if (c->cmd_hooks < 16U) c->ops[c->cmd_hooks] = op;
+	c->cmd_hooks++;
+	if (widened) {
+		assert(op == WUJI_BT_HCI_OP_LE_SET_EVENT_MASK);
+		assert((new_m & WUJI_BT_LE_EVENT_MASK_BLE5) == WUJI_BT_LE_EVENT_MASK_BLE5);
+		assert(new_m != orig_m);
+		c->widened_hooks++;
+	}
+	if (clamped) {
+		assert(op == WUJI_BT_HCI_OP_LE_SET_SCAN_PARAMS || op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS);
+		c->clamped_hooks++;
+	}
+}
+
+static void test_hci_tx_filter(void) {
+	/* 1) HCI_LE_Set_Event_Mask (0x2001) widening */
+	uint8_t mask_cmd[11] = { 0x01, 0x20, 0x08, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	uint64_t orig_m = 0ULL, new_m = 0ULL;
+	assert(wuji_bt_hci_widen_le_event_mask(mask_cmd, sizeof(mask_cmd), &orig_m, &new_m));
+	assert(orig_m == 0x1FULL && new_m == 0x0086FA7FULL);
+	assert(mask_cmd[3] == 0x7FU && mask_cmd[4] == 0xFAU && mask_cmd[5] == 0x86U && mask_cmd[6] == 0x00U);
+	/* Second call on already-widened mask is a no-op */
+	assert(!wuji_bt_hci_widen_le_event_mask(mask_cmd, sizeof(mask_cmd), &orig_m, &new_m));
+	assert(orig_m == 0x0086FA7FULL && new_m == 0x0086FA7FULL);
+	/* Preserve host-requested high bits */
+	uint8_t hi_mask[11] = { 0x01, 0x20, 0x08, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 };
+	assert(wuji_bt_hci_widen_le_event_mask(hi_mask, sizeof(hi_mask), &orig_m, &new_m));
+	assert(new_m == 0x800000000086FA7FULL && hi_mask[10] == 0x80U);
+	/* Reject malformed/wrong opcode */
+	assert(!wuji_bt_hci_widen_le_event_mask(mask_cmd, 10U, NULL, NULL));
+	uint8_t wrong_op[11] = { 0x02, 0x20, 0x08, 0x1F, 0, 0, 0, 0, 0, 0, 0 };
+	assert(!wuji_bt_hci_widen_le_event_mask(wrong_op, sizeof(wrong_op), NULL, NULL));
+
+	/* 2) Legacy HCI_LE_Set_Scan_Parameters (0x200B) coex clamp */
+	uint8_t leg_pass[10] = { 0x0B, 0x20, 0x07, 0x00, 0x60, 0x00, 0x30, 0x00, 0x01, 0x00 };
+	assert(!wuji_bt_hci_coex_clamp_le_scan(leg_pass, sizeof(leg_pass), false));
+	assert(wuji_bt_hci_coex_clamp_le_scan(leg_pass, sizeof(leg_pass), true));
+	/* Passive: win 48 -> 16 (10ms), interval 96 -> 160 (0x00A0, <=10% duty) */
+	assert(leg_pass[4] == 0xA0U && leg_pass[5] == 0x00U && leg_pass[6] == 0x10U && leg_pass[7] == 0x00U);
+	assert(!wuji_bt_hci_coex_clamp_le_scan(leg_pass, sizeof(leg_pass), true));
+
+	uint8_t leg_act[10] = { 0x0B, 0x20, 0x07, 0x01, 0x20, 0x00, 0x20, 0x00, 0x01, 0x00 };
+	assert(wuji_bt_hci_coex_clamp_le_scan(leg_act, sizeof(leg_act), true));
+	/* Active: win 32 -> 16 (10ms), interval 32 -> 80 (0x0050, <=20% duty) */
+	assert(leg_act[4] == 0x50U && leg_act[5] == 0x00U && leg_act[6] == 0x10U && leg_act[7] == 0x00U);
+
+	/* Tiny nonzero window floored to 4 (2.5ms) -> passive interval >= 40 (0x0028) */
+	uint8_t leg_tiny[10] = { 0x0B, 0x20, 0x07, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00 };
+	assert(wuji_bt_hci_coex_clamp_le_scan(leg_tiny, sizeof(leg_tiny), true));
+	assert(leg_tiny[4] == 0x28U && leg_tiny[5] == 0x00U && leg_tiny[6] == 0x04U && leg_tiny[7] == 0x00U);
+
+	/* 3) Extended HCI_LE_Set_Extended_Scan_Parameters (0x2041) dual PHY (1M + Coded) */
+	uint8_t ext_dual[16] = {
+		0x41, 0x20, 0x0D, 0x01, 0x00, 0x05,
+		0x00, 0x60, 0x00, 0x30, 0x00, /* 1M passive: 96/48 -> 160/16 */
+		0x01, 0x20, 0x00, 0x20, 0x00, /* Coded active: 32/32 -> 80/16 */
+	};
+	assert(wuji_bt_hci_coex_clamp_le_scan(ext_dual, sizeof(ext_dual), true));
+	assert(ext_dual[7] == 0xA0U && ext_dual[8] == 0x00U && ext_dual[9] == 0x10U && ext_dual[10] == 0x00U);
+	assert(ext_dual[12] == 0x50U && ext_dual[13] == 0x00U && ext_dual[14] == 0x10U && ext_dual[15] == 0x00U);
+	/* Reject unsupported PHY bit 0x02 or bad length */
+	uint8_t ext_bad[11] = { 0x41, 0x20, 0x08, 0x01, 0x00, 0x02, 0x01, 0x20, 0x00, 0x20, 0x00 };
+	assert(!wuji_bt_hci_coex_clamp_le_scan(ext_bad, sizeof(ext_bad), true));
+
+	/* 4) Streaming H4 TX filter across 1-byte chunks with interleaved CMD + ACL + SCO + ISO */
+	const uint8_t stream[] = {
+		/* HCI_Reset (4 B) */
+		0x01, 0x03, 0x0C, 0x00,
+		/* HCI_LE_Set_Event_Mask 0x1F (12 B) -> widened to 0x0086FA7F */
+		0x01, 0x01, 0x20, 0x08, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		/* ACL frame whose payload mimics 0x01 0x01 0x20 0x08 ... (16 B) -> untouched! */
+		0x02, 0x01, 0x20, 0x0B, 0x00,
+		0x01, 0x01, 0x20, 0x08, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		/* HCI_LE_Set_Extended_Scan_Parameters 1M active (12 B) -> clamped to 80/16 */
+		0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00,
+		/* SCO (6 B) + ISO (7 B) + unknown byte (1 B) */
+		0x03, 0x10, 0x00, 0x02, 0xAA, 0xBB,
+		0x05, 0x20, 0x00, 0x02, 0x00, 0xCC, 0xDD,
+		0x99,
+	};
+	struct wuji_bt_tx_filter f;
+	wuji_bt_tx_filter_init(&f);
+	struct tx_cap cap;
+	memset(&cap, 0, sizeof(cap));
+	for (size_t i = 0U; i < sizeof(stream); ++i) {
+		assert(wuji_bt_tx_filter_feed(&f, stream + i, 1U, true, tx_cap_emit, tx_cap_hook, &cap) == 0);
+	}
+	assert(cap.len == sizeof(stream));
+	assert(f.cmds_seen == 3U && f.le_mask_widens == 1U && f.coex_clamps == 1U);
+	assert(cap.cmd_hooks == 3U && cap.widened_hooks == 1U && cap.clamped_hooks == 1U);
+	assert(cap.ops[0] == 0x0C03U && cap.ops[1] == 0x2001U && cap.ops[2] == 0x2041U);
+	/* Verify 0x2001 widened at offset 8..10 */
+	assert(cap.out[8] == 0x7FU && cap.out[9] == 0xFAU && cap.out[10] == 0x86U);
+	/* Verify ACL payload at offset 21..31 was NOT modified */
+	assert(memcmp(cap.out + 16, stream + 16, 16U) == 0);
+	/* Verify 0x2041 clamped at offset 32..43 (interval=0x0050, win=0x0010) */
+	assert(cap.out[40] == 0x50U && cap.out[41] == 0x00U && cap.out[42] == 0x10U && cap.out[43] == 0x00U);
+	/* Verify SCO + ISO + unknown byte preserved verbatim */
+	assert(memcmp(cap.out + 44, stream + 44, 14U) == 0);
+
+	/* Partial command followed by disconnect reset preserves cumulative stats */
+	const uint8_t partial[3] = { 0x01, 0x01, 0x20 };
+	assert(wuji_bt_tx_filter_feed(&f, partial, sizeof(partial), true, tx_cap_emit, tx_cap_hook, &cap) == 0);
+	assert(f.cmd_len == 3U && f.type == 1U);
+	wuji_bt_tx_filter_reset_frame(&f);
+	assert(f.cmd_len == 0U && f.type == 0U && f.cmds_seen == 3U && f.le_mask_widens == 1U && f.coex_clamps == 1U);
+
+	printf("[PASS] test_hci_tx_filter (0x2001 BLE 5.x mask + 0x200B/0x2041 coex + streaming H4)\n");
 }
 
 int main(void) {
@@ -715,6 +848,7 @@ int main(void) {
 	test_tlmm_mac_edl_and_scan();
 	test_console_bt_cmd();
 	test_wifi_coex_wait_fsm();
+	test_hci_tx_filter();
 	printf("test_wuji_bt: ALL PASSED\n");
 	return 0;
 }

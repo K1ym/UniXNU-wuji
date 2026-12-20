@@ -134,6 +134,7 @@ struct fake_aw_chip {
 	bool     present;
 	bool     bclk_live;
 	bool     fail_pll;
+	bool     silence_sws_off;
 	uint16_t inject_fault;
 	uint16_t regs[256];
 	uint32_t srst_count;
@@ -169,7 +170,12 @@ fake_aw_update_sysst(struct fake_aw_chip *c)
 	if ((ctrl & WUJI_AW88480_SYSCTRL_PWDN) == 0U && c->bclk_live && !c->fail_pll) {
 		st |= WUJI_AW88480_SYSST_PLL_LOCK;
 		if ((ctrl & WUJI_AW88480_SYSCTRL_AMPPD) == 0U) {
-			st |= WUJI_AW88480_SYSST_PWR_READY;
+			if (c->silence_sws_off) {
+				/* Exact live Wuji hardware reading during silence/HMUTE: 0x0215 (BSTS|CLKS|PLLS|bit2, SWS=0) */
+				st |= WUJI_AW88480_SYSST_BSTS | 0x0004U;
+			} else {
+				st |= WUJI_AW88480_SYSST_PWR_READY;
+			}
 		}
 	}
 	st |= c->inject_fault;
@@ -318,11 +324,13 @@ test_aw88480_protocol(void)
 		prev = cur;
 	}
 
-	/* Verify SYSST check/fault bitmask math: 0x0311 | 0x482A == 0x4B3B, disjoint! */
+	/* Verify SYSST check/fault bitmask math: 0x0311 | 0x482A == 0x4B3B, NG ready == 0x0211, disjoint! */
 	CHECK(WUJI_AW88480_SYSST_CHECK_MASK == 0x4B3BU);
 	CHECK(WUJI_AW88480_SYSST_FULL_READY == 0x0311U);
+	CHECK(WUJI_AW88480_SYSST_NG_READY   == 0x0211U);
 	CHECK(WUJI_AW88480_SYSST_FAULT_MASK == 0x482AU);
 	CHECK((WUJI_AW88480_SYSST_FULL_READY & WUJI_AW88480_SYSST_FAULT_MASK) == 0U);
+	CHECK((WUJI_AW88480_SYSST_NG_READY & WUJI_AW88480_SYSST_FAULT_MASK) == 0U);
 
 	/* I2SCTRL1 builder matches verified Wuji 48kHz/32-bit/64fs (0x24E8) */
 	CHECK(wuji_aw88480_build_i2sctrl1(48000U, 32U) == WUJI_AW88480_I2SCTRL1_48K_32B);
@@ -405,6 +413,32 @@ test_aw88480_protocol(void)
 	CHECK(wuji_aw88480_start(&dev) == WUJI_AWPA_ERR_TIMEDOUT);
 	CHECK(dev.state == WUJI_AW88480_ST_FAULT);
 	CHECK((chip.regs[WUJI_AW88480_REG_SYSCTRL] & WUJI_AW88480_SYSCTRL_SAFE_OFF) == WUJI_AW88480_SYSCTRL_SAFE_OFF);
+
+	/* Live Wuji hardware fix23 regression: NGCTRL=0x0051 (Noise Gate ON) + silence -> SYSST=0x0215 (SWS=0)!
+	 * Must SUCCEED and unmute (matching stock aw882xx_dlkm.ko aw_dev_sysst_check 0x68b8..0x6998)! */
+	chip.bclk_live = true;
+	chip.silence_sws_off = true;
+	chip.regs[WUJI_AW88480_REG_NGCTRL] = WUJI_AW88480_NGCTRL_DEFAULT; /* 0x0051 */
+	CHECK(wuji_aw88480_start(&dev) == 0);
+	CHECK(dev.state == WUJI_AW88480_ST_RUNNING);
+	CHECK(dev.last_sysst == 0x0215U && dev.last_fault_mask == 0U);
+	CHECK((chip.regs[WUJI_AW88480_REG_SYSCTRL] & WUJI_AW88480_SYSCTRL_SAFE_OFF) == 0U);
+	CHECK(wuji_aw88480_stop(&dev) == 0);
+
+	/* When Noise Gate is OFF (NGCTRL BIT(0)==0), SWS=0 MUST timeout (-110) and safe-off! */
+	chip.regs[WUJI_AW88480_REG_NGCTRL] = 0x0050U;
+	CHECK(wuji_aw88480_start(&dev) == WUJI_AWPA_ERR_TIMEDOUT);
+	CHECK(dev.state == WUJI_AW88480_ST_FAULT);
+	CHECK((chip.regs[WUJI_AW88480_REG_SYSCTRL] & WUJI_AW88480_SYSCTRL_SAFE_OFF) == WUJI_AW88480_SYSCTRL_SAFE_OFF);
+
+	/* When Noise Gate is ON but a fault bit (NOCLKS=0x0020) asserts during start -> MUST fail FAULT! */
+	chip.regs[WUJI_AW88480_REG_NGCTRL] = WUJI_AW88480_NGCTRL_DEFAULT;
+	chip.inject_fault = WUJI_AW88480_SYSST_NOCLKS;
+	CHECK(wuji_aw88480_start(&dev) == WUJI_AWPA_ERR_FAULT);
+	CHECK(dev.state == WUJI_AW88480_ST_FAULT && dev.last_fault_mask == WUJI_AW88480_SYSST_NOCLKS);
+	CHECK((chip.regs[WUJI_AW88480_REG_SYSCTRL] & WUJI_AW88480_SYSCTRL_SAFE_OFF) == WUJI_AW88480_SYSCTRL_SAFE_OFF);
+	chip.inject_fault = 0U;
+	chip.silence_sws_off = false;
 
 	/* Runtime fault injection (OTHS/OCDS) -> check_health MUST auto-shutdown speaker! */
 	chip.bclk_live = true;

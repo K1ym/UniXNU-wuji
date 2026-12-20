@@ -1,0 +1,49 @@
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 18f764f..c3cf3f2 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1400,9 +1400,15 @@ sched_edge_prime_pset_id(void)
+ }
+ 
+ static pset_id_t
+-sched_edge_default_preferred_pset(sched_bucket_t bucket)
+-{
+-	if (bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) {
++sched_edge_default_preferred_pset(sched_clutch_t clutch, sched_bucket_t bucket)
++{
++	/* Elden R41 / wuji fix23: keep kernel_task and system TGs on E-cluster; allow
++	 * non-kernel user TGs' TH_BUCKET_FIXPRI (CARenderServer / Metal workers) on Prime
++	 * so steal-silo foreign rebalance pulls spilled user FIXPRI threads back to Prime. */
++	const bool user_fixpri = (bucket == TH_BUCKET_FIXPRI &&
++	    clutch != NULL && clutch->sc_tg != NULL &&
++	    thread_group_get_id(clutch->sc_tg) > THREAD_GROUP_CELLULAR);
++	if (!user_fixpri && bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) {
+ 		return sched_boot_pset->pset_id;
+ 	}
+ 	return sched_edge_prime_pset_id();
+@@ -1432,7 +1438,7 @@ sched_clutch_bucket_group_init(
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+ #if CONFIG_SCHED_EDGE
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(clutch, bucket), relaxed);
+ #else /* CONFIG_SCHED_EDGE */
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
+ #endif /* CONFIG_SCHED_EDGE */
+@@ -1466,13 +1472,13 @@ sched_clutch_init_with_thread_group(
+ {
+ 	os_atomic_store(&clutch->sc_thr_count, 0, relaxed);
+ 
++	/* Grouping specific fields (must precede bucket-group init so sc_tg is visible) */
++	clutch->sc_tg = tg;
++
+ 	/* Initialize all the clutch buckets */
+ 	for (uint32_t i = 0; i < TH_BUCKET_SCHED_MAX; i++) {
+ 		sched_clutch_bucket_group_init(&(clutch->sc_clutch_groups[i]), clutch, i);
+ 	}
+-
+-	/* Grouping specific fields */
+-	clutch->sc_tg = tg;
+ }
+ 
+ /*

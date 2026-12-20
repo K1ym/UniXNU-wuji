@@ -110,6 +110,10 @@ extern "C" {
 #define WUJI_AW88480_SYSST_UVLS        (1U << 14) /* 0x4000: Under-voltage lockout fault */
 #define WUJI_AW88480_SYSST_PLL_LOCK    (WUJI_AW88480_SYSST_PLLS | WUJI_AW88480_SYSST_CLKS)         /* 0x0011 */
 #define WUJI_AW88480_SYSST_PWR_READY   (WUJI_AW88480_SYSST_SWS | WUJI_AW88480_SYSST_BSTS)          /* 0x0300 */
+/* When NGCTRL BIT(0) (Noise Gate) is enabled and MI2S carries silence or HMUTE is active,
+ * AW88480 gates Class-D switching off (SWS=0) while PLL/CLK/Boost stay healthy (0x0211).
+ * Verified from stock Wuji aw882xx_dlkm.ko aw_dev_sysst_check (0x68b8..0x6998). */
+#define WUJI_AW88480_SYSST_NG_READY    (WUJI_AW88480_SYSST_PLL_LOCK | WUJI_AW88480_SYSST_BSTS)     /* 0x0211 */
 #define WUJI_AW88480_SYSST_FULL_READY  (WUJI_AW88480_SYSST_PLL_LOCK | WUJI_AW88480_SYSST_PWR_READY)/* 0x0311 */
 #define WUJI_AW88480_SYSST_FAULT_MASK  (WUJI_AW88480_SYSST_OTHS | WUJI_AW88480_SYSST_OCDS | \
                                         WUJI_AW88480_SYSST_NOCLKS | WUJI_AW88480_SYSST_BSTOCS | \
@@ -153,12 +157,14 @@ extern "C" {
 #define WUJI_AW88480_I2SCTRL3_RIGHT_RX 0x2448U /* TXEN=0 */
 
 /* REG 0x52 NGCTRL */
-#define WUJI_AW88480_NGCTRL_DEFAULT    0x0051U /* NOISE_GATE=BIT(0), DSMZTH=0x50 */
+#define WUJI_AW88480_NGCTRL_EN         (1U << 0) /* Noise gate enable (verified aw_pid_2418_dev_init) */
+#define WUJI_AW88480_NGCTRL_DEFAULT    0x0051U   /* NOISE_GATE=BIT(0), DSMZTH=0x50 */
 
 /* Reset & PLL timing (verified from aw882xx_dlkm.ko) */
 #define WUJI_AW88480_RST_LOW_US        1500U   /* >= 1 ms active-low pulse */
 #define WUJI_AW88480_RST_HIGH_US       3500U   /* >= 3 ms recovery after release */
 #define WUJI_AW88480_SRST_WAIT_US      2000U   /* 2 ms after 0x55AA soft reset */
+#define WUJI_AW88480_AMPPD_WAIT_US     1000U   /* 1 ms settle after clearing AMPPD (aw882xx_device_start) */
 #define WUJI_AW88480_PLL_POLL_TRIES    10U     /* 10 x 2 ms = 20 ms max */
 #define WUJI_AW88480_PLL_POLL_STEP_US  2000U
 #define WUJI_AW88480_STOP_MUTE_US      10000U  /* 10 ms de-pop delay after HMUTE */
@@ -224,6 +230,8 @@ struct wuji_aw88480_dev {
 	uint16_t cur_atten;        /* Last written attenuation steps */
 	uint16_t last_sysst;
 	uint16_t last_fault_mask;
+	uint16_t last_sysctrl;
+	uint16_t last_ngctrl;
 	uint16_t i2sctrl1;
 	uint16_t i2sctrl2;
 	uint32_t acf_regs_applied;

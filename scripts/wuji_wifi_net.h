@@ -46,10 +46,22 @@ extern "C" {
 #define WUJI_WIFI_SCAN_CH_READ_MAX      64U
 #define WUJI_WIFI_SCAN_FREQUENCIES_MAX  32U
 
-#define WUJI_WIFI_HELD_STALE_MS         60000U
-#define WUJI_WIFI_LINK_SETTLE_MS        20000U
-#define WUJI_WIFI_RESCAN_COOLDOWN_MS    15000U
-#define WUJI_WIFI_AIR_CHANNELS_CAP      64U
+#define WUJI_WIFI_HELD_STALE_MS           60000U
+#define WUJI_WIFI_LINK_SETTLE_MS          20000U
+#define WUJI_WIFI_RESCAN_COOLDOWN_MS      15000U
+#define WUJI_WIFI_CACHED_SCAN_FAST_MS     50U
+#define WUJI_WIFI_CACHED_SCAN_COOLDOWN_MS 1500U
+#define WUJI_WIFI_SCAN_WATCHDOG_MS        15000U
+#define WUJI_WIFI_AIR_CHANNELS_CAP        64U
+
+/* iPadOS 27.0.1 (24A446) APPLE80211_IOC_RSSI_BOUNDS (ioctl 106, 16 B) */
+#define WUJI_WIFI_IOC_RSSI_BOUNDS         106
+#define WUJI_WIFI_RSSI_MIN_DBM            (-100)
+#define WUJI_WIFI_RSSI_MAX_DBM            (-20)
+#define WUJI_WIFI_RSSI_THRESHOLD_DBM      (-80)
+
+/* iPadOS 27.0.1 (24A446) APPLE80211_M_RSSI_CHANGED (event 39) requires >= 592 B */
+#define WUJI_WIFI_RSSI_EVENT27_BYTES      592U
 
 #define WUJI_WIFI_UC_INLINE_SMALL       0x3C00U
 #define WUJI_WIFI_UC_INLINE_LARGE       0x3C000U
@@ -176,6 +188,22 @@ struct wuji_wifi_link_event {
 	uint32_t reason;
 	uint32_t subreason;
 	uint8_t  unused3[4];
+};
+
+/* iPadOS 27.0.1 (24A446) APPLE80211_IOC_RSSI_BOUNDS (16 B) */
+struct wuji_wifi_rssi_bounds {
+	uint32_t version;
+	int32_t  rssi_min;
+	int32_t  rssi_max;
+	int32_t  rssi_threshold;
+};
+
+/* iPadOS 27.0.1 (24A446) APPLE80211_M_RSSI_CHANGED (event 39, 592 B) */
+struct wuji_wifi_rssi_event27 {
+	uint8_t rssi_valid;
+	uint8_t reserved[3];
+	int32_t rssi;
+	uint8_t optional_measurements[584];
 };
 
 struct wuji_wifi_scan_multiple {
@@ -350,6 +378,51 @@ static inline bool wuji_wifi_scan_on_air(const struct wuji_wifi_air_state *air,
 	return false;
 }
 
+static inline void wuji_wifi_fill_rssi_bounds(struct wuji_wifi_rssi_bounds *out) {
+	if (!out) return;
+	out->version        = 1U;
+	out->rssi_min       = WUJI_WIFI_RSSI_MIN_DBM;
+	out->rssi_max       = WUJI_WIFI_RSSI_MAX_DBM;
+	out->rssi_threshold = WUJI_WIFI_RSSI_THRESHOLD_DBM;
+}
+
+static inline void wuji_wifi_fill_rssi_event27(struct wuji_wifi_rssi_event27 *ev, int32_t rssi_dbm) {
+	if (!ev) return;
+	memset(ev, 0, sizeof(*ev));
+	ev->rssi_valid = 1U;
+	ev->rssi       = rssi_dbm;
+}
+
+enum wuji_wifi_scan_mode {
+	WUJI_SCAN_MODE_ON_AIR          = 0,
+	WUJI_SCAN_MODE_CACHED_FAST     = 1,
+	WUJI_SCAN_MODE_CACHED_COOLDOWN = 2,
+};
+
+static inline enum wuji_wifi_scan_mode
+wuji_wifi_scan_plan(uint32_t scan_type, const struct wuji_wifi_air_state *air,
+                    enum wuji_wifi_link_phase link, uint64_t link_ms,
+                    bool has_fresh, const uint32_t *mhz, size_t count,
+                    uint64_t now_ms, uint32_t *delay_ms_out) {
+	if (scan_type == WUJI_WIFI_SCAN_TYPE_CACHED && has_fresh) {
+		if (delay_ms_out) *delay_ms_out = WUJI_WIFI_CACHED_SCAN_FAST_MS;
+		return WUJI_SCAN_MODE_CACHED_FAST;
+	}
+	if (!wuji_wifi_scan_on_air(air, link, link_ms, has_fresh, mhz, count, now_ms)) {
+		if (delay_ms_out) *delay_ms_out = WUJI_WIFI_CACHED_SCAN_COOLDOWN_MS;
+		return WUJI_SCAN_MODE_CACHED_COOLDOWN;
+	}
+	if (delay_ms_out) *delay_ms_out = 0U;
+	return WUJI_SCAN_MODE_ON_AIR;
+}
+
+static inline bool
+wuji_wifi_scan_watchdog_expired(bool scanning, uint64_t start_ms, uint64_t now_ms,
+                                uint32_t timeout_ms) {
+	if (!scanning || start_ms == 0ULL || now_ms < start_ms) return false;
+	return (now_ms - start_ms) >= (uint64_t)timeout_ms;
+}
+
 /* ---- Lightweight Ethernet Frame Classification (DHCP / ARP / EAPOL / IPv4 / IPv6) ---- */
 enum wuji_wifi_pkt_kind {
 	WUJI_PKT_OTHER = 0,
@@ -482,6 +555,7 @@ wuji_wifi_pkt_stats_add(struct wuji_wifi_pkt_stats *st, enum wuji_wifi_pkt_kind 
 /* ---- Kernel Runtime Entry Points (wuji_wifi_net.cpp, late-init object) ---- */
 void   wuji_wifi_net_start(const uint8_t mac[6]);
 void   wuji_wifi_net_stop(void);
+void   wuji_wifi_net_poll(void);
 size_t wuji_wifi_net_format_status(char *buf, size_t len);
 
 #ifdef __cplusplus

@@ -195,13 +195,14 @@ struct wuji_rcg2_row {
 	uint16_t n;
 };
 
-/* Verified against stock SM8850 gcc-canoe.ko ftbl_gcc_qupv3_wrap3_s5_clk_src */
+/* Verified against stock SM8850 gcc-canoe.ko ftbl_gcc_qupv3_wrap3_s5_clk_src
+ * (vdd_cx rate_max: LOW_SVS=60 MHz, SVS=75 MHz, SVS_L1=128 MHz; keep <=60 MHz for 115.2k..3.2M!). */
 static const struct wuji_rcg2_row kWujiQup3Se5Ftbl[] = {
-	{  115200U,   7372800U, 6U, 1U, 384U, 15625U }, /* 300M * 384 / 15625 = 7.3728 MHz (div=4) */
-	{ 2000000U,  32000000U, 6U, 1U,   8U,    75U }, /* 300M * 8 / 75 = 32 MHz (div=1) */
-	{ 3000000U,  96000000U, 6U, 1U,   8U,    25U }, /* 300M * 8 / 25 = 96 MHz (div=2) */
-	{ 3200000U, 102400000U, 6U, 1U, 128U,   375U }, /* 300M * 128 / 375 = 102.4 MHz (div=2) */
-	{ 4000000U,  64000000U, 6U, 1U,  16U,    75U }, /* 300M * 16 / 75 = 64 MHz (div=1) */
+	{  115200U,   7372800U, 6U, 1U, 384U, 15625U }, /* 300M * 384 / 15625 = 7.3728 MHz (div=4, LOW_SVS) */
+	{ 2000000U,  32000000U, 6U, 1U,   8U,    75U }, /* 300M * 8 / 75 = 32.0 MHz (div=1, LOW_SVS) */
+	{ 3000000U,  48000000U, 6U, 1U,   4U,    25U }, /* 300M * 4 / 25 = 48.0 MHz (div=1, LOW_SVS) */
+	{ 3200000U,  51200000U, 6U, 1U,  64U,   375U }, /* 300M * 64 / 375 = 51.2 MHz (div=1, LOW_SVS) */
+	{ 4000000U,  64000000U, 6U, 1U,  16U,    75U }, /* 300M * 16 / 75 = 64.0 MHz (div=1, SVS) */
 };
 
 bool
@@ -746,9 +747,9 @@ wuji_bt_auto_retry_plan(uint32_t consec_fails,
                         uint32_t *backoff_ms_out)
 {
 	static const uint32_t kBauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
-		WUJI_BT_OPER_BAUD, /* 3200000 */
-		3000000U,
-		WUJI_BT_BOOT_BAUD, /* 115200 */
+		WUJI_BT_SAFE_BOOT_BAUD, /* 115200: proven clean 1-attempt boot, zero extra BT_EN pulses */
+		WUJI_BT_SAFE_BOOT_BAUD,
+		WUJI_BT_SAFE_BOOT_BAUD,
 	};
 	static const uint32_t kBackoffMs[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
 		0U,
@@ -763,4 +764,243 @@ wuji_bt_auto_retry_plan(uint32_t consec_fails,
 	if (baud_out) *baud_out = kBauds[consec_fails];
 	if (backoff_ms_out) *backoff_ms_out = kBackoffMs[consec_fails];
 	return true;
+}
+
+/* ---- In-Kernel HCI TX Filter (BLE 5.x LE Event Mask + 2.4 GHz Wi-Fi Coex Clamp) ---- */
+
+bool
+wuji_bt_hci_widen_le_event_mask(uint8_t *cmd,
+                                size_t len,
+                                uint64_t *orig_mask_out,
+                                uint64_t *new_mask_out)
+{
+	if (orig_mask_out) *orig_mask_out = 0ULL;
+	if (new_mask_out)  *new_mask_out  = 0ULL;
+	if (!cmd || len != 11U) {
+		return false;
+	}
+	const uint16_t op = rd_le16(cmd);
+	if (op != WUJI_BT_HCI_OP_LE_SET_EVENT_MASK || cmd[2] != 8U) {
+		return false;
+	}
+	uint64_t mask = 0ULL;
+	for (unsigned i = 0U; i < 8U; ++i) {
+		mask |= ((uint64_t)cmd[3U + i]) << (8U * i);
+	}
+	const uint64_t expanded = mask | WUJI_BT_LE_EVENT_MASK_BLE5;
+	if (orig_mask_out) *orig_mask_out = mask;
+	if (new_mask_out)  *new_mask_out  = expanded;
+	if (expanded == mask) {
+		return false;
+	}
+	for (unsigned i = 0U; i < 8U; ++i) {
+		cmd[3U + i] = (uint8_t)(expanded >> (8U * i));
+	}
+	return true;
+}
+
+static bool
+clamp_le_scan_entry(uint8_t scan_type,
+                    uint8_t *interval_le,
+                    uint8_t *window_le,
+                    uint16_t max_interval)
+{
+	const uint16_t orig_int = rd_le16(interval_le);
+	const uint16_t orig_win = rd_le16(window_le);
+	uint16_t win = orig_win;
+	uint16_t ivl = orig_int;
+
+	/* Cap scan window to 10 ms (16 * 0.625 ms); keep HCI minimum 4 (2.5 ms) if nonzero. */
+	if (win > WUJI_BT_COEX_SCAN_WIN_MAX) win = WUJI_BT_COEX_SCAN_WIN_MAX;
+	if (win > 0U && win < WUJI_BT_COEX_SCAN_WIN_MIN) win = WUJI_BT_COEX_SCAN_WIN_MIN;
+
+	/* Passive scan (type 0) <= 10% duty (interval >= 10 * window);
+	 * Active scan (type != 0) <= 20% duty (interval >= 5 * window). */
+	uint32_t min_ivl = (scan_type == 0U) ? ((uint32_t)win * 10U) : ((uint32_t)win * 5U);
+	if (min_ivl > (uint32_t)max_interval) min_ivl = (uint32_t)max_interval;
+	if ((uint32_t)ivl < min_ivl) ivl = (uint16_t)min_ivl;
+	if (win > ivl) win = ivl;
+
+	if (ivl == orig_int && win == orig_win) {
+		return false;
+	}
+	interval_le[0] = (uint8_t)(ivl & 0xFFU);
+	interval_le[1] = (uint8_t)(ivl >> 8);
+	window_le[0]   = (uint8_t)(win & 0xFFU);
+	window_le[1]   = (uint8_t)(win >> 8);
+	return true;
+}
+
+bool
+wuji_bt_hci_coex_clamp_le_scan(uint8_t *cmd, size_t len, bool coex_active)
+{
+	if (!coex_active || !cmd || len < 3U) {
+		return false;
+	}
+	const uint16_t op   = rd_le16(cmd);
+	const uint8_t  plen = cmd[2];
+	if (len != (size_t)plen + 3U) {
+		return false;
+	}
+	if (op == WUJI_BT_HCI_OP_LE_SET_SCAN_PARAMS) {
+		/* plen=7: type(1), interval(2), window(2), own(1), filter(1) */
+		if (plen != 7U) return false;
+		return clamp_le_scan_entry(cmd[3], cmd + 4U, cmd + 6U, 0x4000U);
+	}
+	if (op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS) {
+		/* own(1), filter(1), phys(1), then 5 B per PHY bit (0x01=1M, 0x04=Coded) */
+		if (plen < 3U) return false;
+		const uint8_t phys = cmd[5];
+		if ((phys & ~0x05U) != 0U) return false;
+		const unsigned count = ((phys & 0x01U) ? 1U : 0U) + ((phys & 0x04U) ? 1U : 0U);
+		if (plen != 3U + count * 5U) return false;
+		bool changed = false;
+		size_t off = 6U;
+		for (unsigned i = 0U; i < count; ++i, off += 5U) {
+			if (clamp_le_scan_entry(cmd[off], cmd + off + 1U, cmd + off + 3U, 0xFFFFU)) {
+				changed = true;
+			}
+		}
+		return changed;
+	}
+	return false;
+}
+
+void
+wuji_bt_tx_filter_init(struct wuji_bt_tx_filter *f)
+{
+	if (!f) return;
+	memset(f, 0, sizeof(*f));
+}
+
+void
+wuji_bt_tx_filter_reset_frame(struct wuji_bt_tx_filter *f)
+{
+	if (!f) return;
+	f->type    = 0U;
+	f->have    = 0U;
+	f->need    = 0U;
+	f->body    = 0U;
+	f->cmd_len = 0U;
+	memset(f->header, 0, sizeof(f->header));
+}
+
+static int
+tx_filter_finish_cmd(struct wuji_bt_tx_filter *f,
+                     bool coex_active,
+                     wuji_bt_tx_emit_fn emit,
+                     wuji_bt_tx_cmd_hook_fn on_cmd,
+                     void *ctx)
+{
+	uint16_t op = 0U;
+	bool widened = false;
+	bool clamped = false;
+	uint64_t orig_mask = 0ULL;
+	uint64_t new_mask  = 0ULL;
+	if (f->cmd_len >= 4U && f->cmd[0] == 1U) {
+		op = rd_le16(f->cmd + 1U);
+		f->cmds_seen++;
+		widened = wuji_bt_hci_widen_le_event_mask(f->cmd + 1U, f->cmd_len - 1U, &orig_mask, &new_mask);
+		if (widened) f->le_mask_widens++;
+		clamped = wuji_bt_hci_coex_clamp_le_scan(f->cmd + 1U, f->cmd_len - 1U, coex_active);
+		if (clamped) f->coex_clamps++;
+		if (on_cmd) {
+			on_cmd(ctx, op, f->cmd, f->cmd_len, widened, orig_mask, new_mask, clamped);
+		}
+	}
+	const uint32_t out_len = f->cmd_len;
+	f->cmd_len = 0U;
+	return emit(ctx, f->cmd, out_len);
+}
+
+int
+wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,
+                       const uint8_t *data,
+                       size_t len,
+                       bool coex_active,
+                       wuji_bt_tx_emit_fn emit,
+                       wuji_bt_tx_cmd_hook_fn on_cmd,
+                       void *ctx)
+{
+	if (!f || !emit || (!data && len > 0U)) {
+		return -22; /* -EINVAL */
+	}
+	size_t i = 0U;
+	while (i < len) {
+		if (f->type == 0U) {
+			const uint8_t t = data[i++];
+			if (t == 1U) {
+				f->type    = 1U;
+				f->have    = 0U;
+				f->need    = 3U;
+				f->body    = 0U;
+				f->cmd[0]  = 1U;
+				f->cmd_len = 1U;
+			} else if (t == 2U || t == 3U || t == 5U) {
+				f->type = t;
+				f->have = 0U;
+				f->need = (t == 3U) ? 3U : 4U;
+				f->body = 0U;
+				int rc = emit(ctx, &t, 1U);
+				if (rc != 0) return rc;
+			} else {
+				/* Preserve unknown H4 type so qbt_core reports -EPROTO identically. */
+				int rc = emit(ctx, &t, 1U);
+				if (rc != 0) return rc;
+			}
+		} else if (f->type == 1U) {
+			if (f->need > 0U) {
+				const uint8_t b = data[i++];
+				f->header[f->have++] = b;
+				if (f->cmd_len < sizeof(f->cmd)) {
+					f->cmd[f->cmd_len++] = b;
+				}
+				if (--f->need == 0U) {
+					f->body = f->header[2];
+					if (f->body == 0U) {
+						f->type = 0U;
+						int rc = tx_filter_finish_cmd(f, coex_active, emit, on_cmd, ctx);
+						if (rc != 0) return rc;
+					}
+				}
+			} else {
+				size_t take = len - i;
+				if (take > f->body) take = f->body;
+				if (f->cmd_len + take <= sizeof(f->cmd)) {
+					memcpy(f->cmd + f->cmd_len, data + i, take);
+					f->cmd_len += (uint32_t)take;
+				}
+				i += take;
+				f->body -= (uint32_t)take;
+				if (f->body == 0U) {
+					f->type = 0U;
+					int rc = tx_filter_finish_cmd(f, coex_active, emit, on_cmd, ctx);
+					if (rc != 0) return rc;
+				}
+			}
+		} else {
+			if (f->need > 0U) {
+				const uint8_t b = data[i++];
+				f->header[f->have++] = b;
+				int rc = emit(ctx, &b, 1U);
+				if (rc != 0) return rc;
+				if (--f->need == 0U) {
+					f->body = (f->type == 3U)
+					              ? (uint32_t)f->header[2]
+					              : (((uint32_t)f->header[2] | ((uint32_t)f->header[3] << 8)) &
+					                 (f->type == 5U ? 0x3FFFU : 0xFFFFU));
+					if (f->body == 0U) f->type = 0U;
+				}
+			} else {
+				size_t take = len - i;
+				if (take > f->body) take = f->body;
+				int rc = emit(ctx, data + i, take);
+				if (rc != 0) return rc;
+				i += take;
+				f->body -= (uint32_t)take;
+				if (f->body == 0U) f->type = 0U;
+			}
+		}
+	}
+	return 0;
 }

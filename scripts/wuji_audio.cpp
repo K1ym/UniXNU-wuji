@@ -51,7 +51,7 @@ constexpr uint32_t kGprClientPort    = WUJI_GPR_CLIENT_PORT;
 constexpr uint32_t kLeadFrames       = 2400U; /* 50 ms initial lead */
 constexpr uint32_t kIdleStopMs       = 5000U; /* 5 s idle power-down for speaker protection */
 constexpr uint32_t kToneDurationMs   = 1500U;
-constexpr uint16_t kToneGainQ15      = 1024U; /* -30 dBFS conservative safe test tone */
+constexpr uint16_t kToneGainQ15      = 8192U; /* -12 dBFS clear, safe test tone (above AW88480 NG floor) */
 constexpr int64_t  kDriftLimitFrames = 3 * (int64_t)WUJI_AUDIO_PERIOD_FRAMES;
 
 enum AudioStage : int32_t {
@@ -939,7 +939,11 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		}
 	}
 	if (amp_rc != 0) {
-		wuji_boot_log("wuji-audio: AW88480 start_amps failed rc=%d\r\n", amp_rc);
+		struct wuji_aw88480_drv_status as;
+		wuji_aw88480_drv_get_status(&as);
+		wuji_boot_log("wuji-audio: AW88480 start_amps failed rc=%d L(sysst=0x%04x,flt=0x%x) R(sysst=0x%04x,flt=0x%x)\r\n",
+		              amp_rc, (unsigned)as.left_sysst, (unsigned)as.left_faults,
+		              (unsigned)as.right_sysst, (unsigned)as.right_faults);
 		(void)wuji_aw88480_drv_stop_amps();
 		(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 		if (st->prmClkHeld) {
@@ -949,10 +953,27 @@ start_output_path(WujiAudioState *st, bool for_tone)
 			if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
 			st->prmClkHeld = false;
 		}
+		struct wuji_ar_answer a;
+		uint64_t drainEnd = now_ms() + 100ULL;
+		while (st->inFlight > 0U && now_ms() < drainEnd) {
+			if (pop_rx_answer(st, &a, 20U) && a.opcode == WUJI_AR_OP_WRITE_DONE) {
+				if (st->inFlight > 0U) st->inFlight--;
+				st->periodsDone++;
+			}
+		}
 		st->running     = false;
 		st->toneRunning = false;
 		st->inFlight    = 0U;
 		return false;
+	}
+
+	{
+		struct wuji_aw88480_drv_status as;
+		wuji_aw88480_drv_get_status(&as);
+		wuji_boot_log("wuji-audio: AW88480 active L(st=%u,sysst=0x%04x,att=%u) R(st=%u,sysst=0x%04x,att=%u) vol=%u%%\r\n",
+		              (unsigned)as.left_state, (unsigned)as.left_sysst, (unsigned)as.left_atten,
+		              (unsigned)as.right_state, (unsigned)as.right_sysst, (unsigned)as.right_atten,
+		              (unsigned)as.volume_pct);
 	}
 
 	if (st->ctl) {
@@ -1410,9 +1431,11 @@ wuji_audio_format_status(char *buf, size_t cap)
 		                 wuji_audio_adsp_ready() ? 1U : 0U, paBuf);
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
+	struct wuji_aw88480_drv_status as;
+	wuji_aw88480_drv_get_status(&as);
 	int n = snprintf(buf, cap,
 	                 "[wuji-audio] mode=%u stg=%d adsp=%u spf=%u grp=%u hdl=0x%x run=%u "
-	                 "per=%u/%u smmu=%u(%u/%u) hal=%d %s",
+	                 "per=%u/%u smmu=%u(%u/%u) hal=%d att=%u/%u %s",
 	                 (unsigned)st->bootMode, (int)st->stage,
 	                 wuji_audio_adsp_ready() ? 1U : 0U,
 	                 st->spfReady ? 1U : 0U,
@@ -1424,6 +1447,7 @@ wuji_audio_format_status(char *buf, size_t cap)
 	                 (unsigned)st->smmuPlan.entry[0].slot,
 	                 (unsigned)st->smmuPlan.entry[1].slot,
 	                 (int)wuji_audio_service_stats[0],
+	                 (unsigned)as.left_atten, (unsigned)as.right_atten,
 	                 paBuf);
 	if (n < 0) {
 		buf[0] = '\0';

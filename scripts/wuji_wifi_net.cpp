@@ -79,6 +79,12 @@ static_assert(sizeof(wuji_wifi_assoc_event27) == 540U &&
               "assoc_event 24A446 ABI");
 static_assert(sizeof(wuji_wifi_channels_list) == 4824U, "channels_list ABI");
 static_assert(sizeof(wuji_wifi_link_event) == 32U, "link_event ABI");
+static_assert(sizeof(wuji_wifi_rssi_bounds) == 16U &&
+              __builtin_offsetof(wuji_wifi_rssi_bounds, rssi_threshold) == 12U,
+              "rssi_bounds 24A446 ABI");
+static_assert(sizeof(wuji_wifi_rssi_event27) == WUJI_WIFI_RSSI_EVENT27_BYTES &&
+              __builtin_offsetof(wuji_wifi_rssi_event27, rssi) == 4U,
+              "rssi_event 24A446 ABI");
 static_assert(sizeof(wuji_apple80211_uc_hdr) == 8U, "uc_hdr ABI");
 static_assert(sizeof(wuji_apple80211_ring_hdr) == 0x30U &&
               __builtin_offsetof(wuji_apple80211_ring_hdr, payload_len) == 0x18U &&
@@ -123,9 +129,16 @@ enum {
 	kScanReqMultiple     = 86,
 	kScanCacheClear      = 90,
 	kCurrentNetwork      = 103,
+	kRssiBounds          = WUJI_WIFI_IOC_RSSI_BOUNDS,
 	kChannelsInfo        = 207,
 	kHwSupportedChannels = 254,
 	kAbortScan           = 382,
+	kHeartbeat           = 481,
+	kSetNoop482          = 482,
+	kExtPowerState       = 483,
+	kSetNoop484          = 484,
+	kSetNoop485          = 485,
+	kSetNoop566          = 566,
 };
 
 enum {
@@ -135,6 +148,7 @@ enum {
 	kEvLinkChanged  = 4,
 	kEvAssocDone    = 9,
 	kEvScanDone     = 10,
+	kEvRssiChanged  = 39,
 };
 
 enum {
@@ -167,6 +181,10 @@ bool                 gJoinPending = false;
 int                  gAssocResult = kAssocPending;
 uint32_t             gScanCursor = 0U;
 volatile uint32_t    gScanning = 0U;
+uint32_t             gScanOnAir = 0U;
+uint32_t             gScanGen = 0U;
+uint32_t             gCachedScanGen = 0U;
+uint64_t             gScanStartMs = 0ULL;
 wuji_wifi_air_state  gAir;
 uint64_t             gLinkUpMs = 0ULL;
 thread_call_t        gCachedScanCall = nullptr;
@@ -185,7 +203,11 @@ uint32_t gTxFrames = 0U;
 uint32_t gTxRefused = 0U;
 uint32_t gScanReqs = 0U;
 uint32_t gScanDones = 0U;
+uint32_t gScanCached = 0U;
+uint32_t gScanMerged = 0U;
+uint32_t gScanWatchdogs = 0U;
 uint32_t gScanStaleDrops = 0U;
+uint32_t gRssiBoundsHits = 0U;
 uint32_t gBpfInTaps = 0U;
 wuji_wifi_pkt_stats gPktsIn{};
 wuji_wifi_pkt_stats gPktsOut{};
@@ -265,6 +287,13 @@ void postLink(bool up) {
 	(void)wuji_kev_post(&msg);
 }
 
+void postRssiChanged(int32_t rssiDbm) {
+	if (rssiDbm >= 0) return;
+	wuji_wifi_rssi_event27 ev{};
+	wuji_wifi_fill_rssi_event27(&ev, rssiDbm);
+	postEvent(kEvRssiChanged, &ev, sizeof(ev));
+}
+
 void postLinkDown(bool involuntary, int reason) {
 	postLink(false);
 	wuji_wifi_link_event ev{};
@@ -327,14 +356,63 @@ void visibleStatus(nw_wifi_status &st) {
 /* ---- Station Callbacks From Ath12kWifi Worker ---- */
 
 void onScanDone() {
-	__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
+	if (gNetLock) lck_mtx_lock(gNetLock);
 	__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
-	gScanCursor = 0U;
+	gScanOnAir   = 0U;
+	gScanStartMs = 0ULL;
+	gScanGen++;
+	if (gNetLock) lck_mtx_unlock(gNetLock);
+	__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
 	postEvent(kEvScanDone, nullptr, 0U);
 }
 
 void cachedScanDoneCb(thread_call_param_t, thread_call_param_t) {
-	onScanDone();
+	bool fire = false;
+	if (gNetLock) lck_mtx_lock(gNetLock);
+	if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U &&
+	    gScanOnAir == 0U && gCachedScanGen == gScanGen) {
+		__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
+		gScanStartMs = 0ULL;
+		gScanGen++;
+		fire = true;
+	}
+	if (gNetLock) lck_mtx_unlock(gNetLock);
+	if (!fire) return;
+	__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
+	postEvent(kEvScanDone, nullptr, 0U);
+}
+
+void cancelPendingScan(bool postDoneIfActive) {
+	bool wasScanning = false;
+	if (gNetLock) lck_mtx_lock(gNetLock);
+	wasScanning  = (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U);
+	__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
+	gScanOnAir   = 0U;
+	gScanStartMs = 0ULL;
+	gScanGen++;
+	if (gNetLock) lck_mtx_unlock(gNetLock);
+	if (gCachedScanCall) {
+		thread_call_cancel(gCachedScanCall);
+	}
+	__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+	if (postDoneIfActive && wasScanning) {
+		__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
+		postEvent(kEvScanDone, nullptr, 0U);
+	}
+}
+
+int freshBssCount() {
+	int count = nw_wifi_bss_count();
+	int fresh = 0;
+	nw_bss_info b{};
+	for (int i = 0; i < count; ++i) {
+		if (nw_wifi_bss_get(i, &b) == 0 && b.age_ms <= WUJI_WIFI_HELD_STALE_MS) {
+			++fresh;
+		}
+	}
+	return fresh;
 }
 
 void onConnectDone(int result) {
@@ -363,6 +441,7 @@ void onConnectDone(int result) {
 		lev.noise = static_cast<uint16_t>(-95);
 		lev.snr   = static_cast<uint16_t>(snap.signal_dbm > -95 ? snap.signal_dbm + 95 : 0);
 		postEvent(kEvLinkChanged, &lev, sizeof(lev));
+		postRssiChanged(snap.signal_dbm);
 	}
 }
 
@@ -385,6 +464,7 @@ void onLinkUpdate(const nw_wifi_status *status) {
 	ev.noise = static_cast<uint16_t>(-95);
 	ev.snr   = static_cast<uint16_t>(status->signal_dbm > -95 ? status->signal_dbm + 95 : 0);
 	postEvent(kEvLinkChanged, &ev, sizeof(ev));
+	postRssiChanged(status->signal_dbm);
 }
 
 /* ---- Lightweight Packet-Type Observability (ARP / DHCP / EAPOL / IPv4 / IPv6) ---- */
@@ -795,7 +875,10 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 			if (copyIn(rq, in, sizeof(in)) != 0) return EFAULT;
 			gPower = (in[2] != 0U);
 			netLog(6, "power set %u", in[2]);
-			if (!gPower) disconnectUser();
+			if (!gPower) {
+				cancelPendingScan(true);
+				disconnectUser();
+			}
 			nw_wifi_power(gPower ? 1 : 0);
 			wuji_wifi_stage2_wake();
 			postEvent(kEvPowerChanged, nullptr, 0U);
@@ -803,7 +886,6 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		}
 		case kScanReq:
 		case kScanReqMultiple: {
-			__atomic_fetch_add(&gScanReqs, 1U, __ATOMIC_RELAXED);
 			if (!gPower) return ENETDOWN;
 			if (gLinkSuppressed) {
 				nw_wifi_status cur{};
@@ -837,39 +919,88 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 				wuji_wifi_scan_multiple_target(&names, &ssid, &ssidLen);
 			}
 
-			if (scanType == WUJI_WIFI_SCAN_TYPE_CACHED && nw_wifi_bss_count() > 0) {
-				gScanCursor = 0U;
-				return 0;
-			}
 			uint64_t now = continuousMs();
 			if (st.state != NW_STA_UP) gLinkUpMs = 0ULL;
 			else if (gLinkUpMs == 0ULL) gLinkUpMs = now;
 			wuji_wifi_link_phase lp = (st.state == NW_STA_UP) ? WUJI_WIFI_LINK_UP
 			    : (st.state >= NW_STA_AUTH ? WUJI_WIFI_LINK_JOINING : WUJI_WIFI_LINK_NONE);
-			if (!wuji_wifi_scan_on_air(&gAir, lp, now - gLinkUpMs, nw_wifi_bss_count() > 0,
-			                           mhz, freqCount, now)) {
+			bool hasFresh = (freshBssCount() > 0);
+			uint32_t delayMs = 0U;
+			wuji_wifi_scan_mode mode = wuji_wifi_scan_plan(
+			    scanType, &gAir, lp, now - gLinkUpMs, hasFresh, mhz, freqCount, now, &delayMs);
+
+			if (mode != WUJI_SCAN_MODE_ON_AIR) {
+				/* Cached/suppressed scans MUST still post APPLE80211_M_SCAN_DONE (event 10)
+				 * on 24A446 (CAP_SCAN_DONE_EVENT=46); returning 0 silently stalls wifid. */
 				if (!gCachedScanCall) {
 					gCachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
 				}
-				__atomic_store_n(&gScanning, 1U, __ATOMIC_RELEASE);
-				gScanCursor = 0U;
-				uint64_t dl = 0;
-				clock_interval_to_deadline(1500U, kMillisecondScale, &dl);
-				if (gCachedScanCall) thread_call_enter_delayed(gCachedScanCall, dl);
+				bool coalescedOnAir = false;
+				if (gNetLock) lck_mtx_lock(gNetLock);
+				if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U && gScanOnAir != 0U) {
+					coalescedOnAir = true;
+				} else {
+					__atomic_store_n(&gScanning, 1U, __ATOMIC_RELEASE);
+					gScanOnAir     = 0U;
+					gScanStartMs   = now;
+					gCachedScanGen = ++gScanGen;
+				}
+				if (gNetLock) lck_mtx_unlock(gNetLock);
+				__atomic_fetch_add(&gScanReqs, 1U, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&gScanCached, 1U, __ATOMIC_RELAXED);
+				__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+				if (coalescedOnAir) {
+					__atomic_fetch_add(&gScanMerged, 1U, __ATOMIC_RELAXED);
+				} else if (gCachedScanCall) {
+					uint64_t dl = 0;
+					clock_interval_to_deadline(delayMs, kMillisecondScale, &dl);
+					thread_call_enter_delayed(gCachedScanCall, dl);
+				} else {
+					onScanDone();
+				}
 				return 0;
 			}
-			bool merged = (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U);
-			__atomic_store_n(&gScanning, 1U, __ATOMIC_RELEASE);
-			gScanCursor = 0U;
+
+			bool mergedOnAir = false;
+			uint32_t myGen = 0U;
+			if (gNetLock) lck_mtx_lock(gNetLock);
+			if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U && gScanOnAir != 0U) {
+				mergedOnAir = true;
+			} else {
+				__atomic_store_n(&gScanning, 1U, __ATOMIC_RELEASE);
+				gScanOnAir   = 1U;
+				gScanStartMs = now;
+				myGen        = ++gScanGen;
+			}
+			if (gNetLock) lck_mtx_unlock(gNetLock);
+			if (!mergedOnAir && gCachedScanCall) {
+				thread_call_cancel(gCachedScanCall);
+			}
+
 			const uint8_t *useSsid = (ssid && ssidLen > 0U && ssidLen <= 32U) ? ssid : nullptr;
 			size_t useLen = useSsid ? ssidLen : 0U;
 			int rc = nw_wifi_scan_frequencies(useSsid, useLen,
 			                                  freqCount ? mhz : nullptr, freqCount);
 			if (rc != 0) {
-				__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
+				if (!mergedOnAir) {
+					if (gNetLock) lck_mtx_lock(gNetLock);
+					if (gScanGen == myGen) {
+						__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
+						gScanOnAir   = 0U;
+						gScanStartMs = 0ULL;
+						gScanGen++;
+					}
+					if (gNetLock) lck_mtx_unlock(gNetLock);
+				}
 				return ENETDOWN;
 			}
-			if (!merged) wuji_wifi_air_mark(&gAir, mhz, freqCount, now);
+			__atomic_fetch_add(&gScanReqs, 1U, __ATOMIC_RELAXED);
+			__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+			if (mergedOnAir) {
+				__atomic_fetch_add(&gScanMerged, 1U, __ATOMIC_RELAXED);
+			} else {
+				wuji_wifi_air_mark(&gAir, mhz, freqCount, now);
+			}
 			wuji_wifi_stage2_wake();
 			return 0;
 		}
@@ -948,7 +1079,16 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		case kPowerSave:
 		case kAuthType:
 		case kCipherKey:
+			return 0;
 		case kAbortScan:
+			cancelPendingScan(true);
+			return 0;
+		case kHeartbeat:
+		case kSetNoop482:
+		case kExtPowerState:
+		case kSetNoop484:
+		case kSetNoop485:
+		case kSetNoop566:
 			return 0;
 		default:
 			return EOPNOTSUPP;
@@ -960,8 +1100,13 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 	case kPower:
 		w[0] = 1U; w[1] = 1U; w[2] = (gPower && st.state != NW_STA_OFF) ? 1U : 0U;
 		return copyOut(rq, w, 24U);
-	case kState:
-		return answerValue(rq, gPower ? mapState(st.state) : 0U);
+	case kState: {
+		uint32_t s = gPower ? mapState(st.state) : 0U;
+		if (gPower && s == 0U && __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U) {
+			s = 1U;
+		}
+		return answerValue(rq, s);
+	}
 	case kOpMode:
 		return answerValue(rq, 1U);
 	case kAuthType:
@@ -995,6 +1140,15 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		w[0] = 1U; w[1] = 1U; w[2] = 0U;
 		for (unsigned i = 3U; i < 13U; ++i) w[i] = v;
 		return copyOut(rq, w, 13U * 4U);
+	}
+	case kRssiBounds: {
+		wuji_wifi_rssi_bounds bounds{};
+		wuji_wifi_fill_rssi_bounds(&bounds);
+		if (__atomic_fetch_add(&gRssiBoundsHits, 1U, __ATOMIC_RELAXED) == 0U) {
+			netLog(6, "rssi bounds v%u min=%d max=%d thr=%d",
+			       bounds.version, bounds.rssi_min, bounds.rssi_max, bounds.rssi_threshold);
+		}
+		return copyOut(rq, &bounds, sizeof(bounds));
 	}
 	case kRate:
 		return answerValue(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10U : 0U);
@@ -1610,6 +1764,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 	memcpy(gMac, mac, 6U);
 	if (!gLockGrp) gLockGrp = lck_grp_alloc_init("wuji-wifi-net", LCK_GRP_ATTR_NULL);
 	if (!gNetLock && gLockGrp) gNetLock = lck_mtx_alloc_init(gLockGrp, LCK_ATTR_NULL);
+	if (!gCachedScanCall) gCachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
 	if (gIf != nullptr) {
 		ifnet_set_lladdr(gIf, gMac, 6U);
 		ifnet_set_flags(gIf, IFF_UP, IFF_UP);
@@ -1679,14 +1834,42 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 void wuji_wifi_net_stop(void) {
 	if (!gStarted) return;
 	gStarted = false;
-	if (gCachedScanCall) {
-		thread_call_cancel(gCachedScanCall);
-	}
+	cancelPendingScan(false);
 	postLink(false);
 	freeMbufChain(gRxHead);
 	gRxHead = gRxTail = nullptr;
 	freeMbufChain(gRxSpare);
 	gRxSpare = nullptr;
+}
+
+void wuji_wifi_net_poll(void) {
+	if (!gStarted || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) == 0U) return;
+	uint64_t now = continuousMs();
+	bool timedOut = false;
+	uint64_t elapsed = 0ULL;
+	uint32_t wasOnAir = 0U;
+	if (gNetLock) lck_mtx_lock(gNetLock);
+	bool active = (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U);
+	if (wuji_wifi_scan_watchdog_expired(active, gScanStartMs, now, WUJI_WIFI_SCAN_WATCHDOG_MS)) {
+		elapsed      = now - gScanStartMs;
+		wasOnAir     = gScanOnAir;
+		__atomic_store_n(&gScanning, 0U, __ATOMIC_RELEASE);
+		gScanOnAir   = 0U;
+		gScanStartMs = 0ULL;
+		gScanGen++;
+		timedOut     = true;
+	}
+	if (gNetLock) lck_mtx_unlock(gNetLock);
+	if (!timedOut) return;
+	if (gCachedScanCall) {
+		thread_call_cancel(gCachedScanCall);
+	}
+	__atomic_store_n(&gScanCursor, 0U, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gScanWatchdogs, 1U, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&gScanDones, 1U, __ATOMIC_RELAXED);
+	netLog(4, "scan watchdog timeout after %llums (air=%u bss=%d); posting SCAN_DONE",
+	       static_cast<unsigned long long>(elapsed), wasOnAir, nw_wifi_bss_count());
+	postEvent(kEvScanDone, nullptr, 0U);
 }
 
 size_t wuji_wifi_net_format_status(char *buf, size_t len) {
@@ -1709,7 +1892,7 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 		}
 	}
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u st=%u bpf=%u\r\n"
+	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u(c=%u,m=%u,wd=%u) rb=%u st=%u bpf=%u\r\n"
 	    "  rx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u] tx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u]\r\n",
 	    gStarted ? 1 : 0, st.state, ipStr, st.signal_dbm, st.freq_mhz,
 	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
@@ -1719,6 +1902,10 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 	    __atomic_load_n(&gTxRefused, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanReqs, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanDones, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanCached, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanMerged, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gScanWatchdogs, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gRssiBoundsHits, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanStaleDrops, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gBpfInTaps, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPktsIn.arp, __ATOMIC_RELAXED),

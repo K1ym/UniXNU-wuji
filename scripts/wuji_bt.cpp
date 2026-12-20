@@ -174,6 +174,17 @@ struct WujiBtState {
 	uint32_t consecBootFails;
 	uint64_t faultLatchUntilNs;
 	uint32_t quietLog; /* non-zero on automatic retries (attempt > 1): IOLog only */
+
+	/* In-kernel HCI TX filter (0x2001 BLE 5.x mask + 2.4 GHz coex clamp) & first-16 TX/RX trace */
+	struct wuji_bt_tx_filter txFilter;
+	uint32_t hciLogSession;
+	uint32_t hciTxLogCount;
+	uint32_t hciRxLogCount;
+	uint32_t hciRxEvents;
+	uint16_t lastTxOp;
+	uint16_t lastRxOp;
+	uint8_t  lastRxEvt;
+	uint8_t  lastRxStatus;
 };
 
 /* Tiny static __DATA footprint (~24 bytes total; WujiBtState is heap-allocated lazily). */
@@ -862,13 +873,81 @@ size_t geniRxCb(void *ctx, const uint8_t *bytes, size_t n) {
 	return st->core ? qbt_receive(st->core, bytes, n) : n;
 }
 
+int txFilterEmitCb(void *ctx, const uint8_t *bytes, size_t n) {
+	WujiBtState *st = static_cast<WujiBtState *>(ctx);
+	if (!st || !st->core || !bytes || n == 0U) return 0;
+	return qbt_transmit(st->core, bytes, n);
+}
+
+void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4Len,
+                       bool leMaskWidened, uint64_t leMaskOrig, uint64_t leMaskNew,
+                       bool coexClamped) {
+	WujiBtState *st = static_cast<WujiBtState *>(ctx);
+	if (!st || !h4 || h4Len < 4U) return;
+	st->lastTxOp = opcode;
+	const uint8_t plen = h4[3];
+	if (leMaskWidened && st->hciLogSession <= 3U) {
+		IOLog("wuji: bt: hci-tx widen 0x2001 mask=0x%llx->0x%llx\r\n",
+		      static_cast<unsigned long long>(leMaskOrig),
+		      static_cast<unsigned long long>(leMaskNew));
+	}
+	if ((st->hciTxLogCount < 16U || leMaskWidened || coexClamped) && st->hciLogSession <= 3U) {
+		const uint32_t idx = ++st->hciTxLogCount;
+		if (idx <= 32U) {
+			const uint8_t b0 = (h4Len > 4U) ? h4[4] : 0U;
+			const uint8_t b1 = (h4Len > 5U) ? h4[5] : 0U;
+			const uint8_t b2 = (h4Len > 6U) ? h4[6] : 0U;
+			const uint8_t b3 = (h4Len > 7U) ? h4[7] : 0U;
+			IOLog("wuji: bt: hci-tx #%u op=0x%04x plen=%u p=[%02x %02x %02x %02x]%s%s\r\n",
+			      idx, opcode, plen, b0, b1, b2, b3,
+			      leMaskWidened ? " [LE_MASK]" : "",
+			      coexClamped ? " [COEX_CLAMP]" : "");
+		}
+	}
+}
+
 size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (st && st->scanMode) {
 		(void)wuji_bt_scan_ring_feed_h4(&st->scanRing, bytes, n);
 		return n;
 	}
-	return qbt_transport_receive(bytes, static_cast<uint32_t>(n));
+	size_t taken = qbt_transport_receive(bytes, static_cast<uint32_t>(n));
+	if (st && taken > 0U && bytes && n >= 3U && bytes[0] == 0x04U &&
+	    static_cast<size_t>(bytes[2]) + 3U == n) {
+		const uint8_t evt  = bytes[1];
+		const uint8_t plen = bytes[2];
+		st->hciRxEvents++;
+		st->lastRxEvt = evt;
+		uint16_t op = 0U;
+		uint8_t  rs = 0U;
+		if (evt == 0x0EU && n >= 7U) {
+			op = static_cast<uint16_t>(bytes[4] | (static_cast<uint16_t>(bytes[5]) << 8));
+			rs = bytes[6];
+			st->lastRxOp = op;
+			st->lastRxStatus = rs;
+		} else if (evt == 0x0FU && n >= 7U) {
+			op = static_cast<uint16_t>(bytes[5] | (static_cast<uint16_t>(bytes[6]) << 8));
+			rs = bytes[3];
+			st->lastRxOp = op;
+			st->lastRxStatus = rs;
+		}
+		if (st->hciRxLogCount < 16U && st->hciLogSession <= 3U) {
+			const uint32_t idx = ++st->hciRxLogCount;
+			if (evt == 0x0EU || evt == 0x0FU) {
+				IOLog("wuji: bt: hci-rx #%u evt=0x%02x plen=%u op=0x%04x st=0x%02x\r\n",
+				      idx, evt, plen, op, rs);
+			} else if (evt == 0x3EU && n >= 4U) {
+				IOLog("wuji: bt: hci-rx #%u evt=0x3e sub=0x%02x plen=%u\r\n",
+				      idx, bytes[3], plen);
+			} else {
+				const uint8_t b0 = (n > 3U) ? bytes[3] : 0U;
+				IOLog("wuji: bt: hci-rx #%u evt=0x%02x plen=%u b0=0x%02x\r\n",
+				      idx, evt, plen, b0);
+			}
+		}
+	}
+	return taken;
 }
 
 size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
@@ -1160,6 +1239,7 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	if (st->core) {
 		qbt_set_service(st->core, false);
 	}
+	wuji_bt_tx_filter_reset_frame(&st->txFilter);
 	st->service = false;
 
 	int e = 0;
@@ -1293,7 +1373,7 @@ void logBootFailureTelemetry(WujiBtState *st, const char *tag, int rc,
 /* ---- Hardware Bring-Up (Stage 1 or Full Stage 2/3) ---- */
 
 int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
-                    uint32_t targetBaud = WUJI_BT_OPER_BAUD) {
+                    uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD) {
 	if (st->powered) {
 		if (st->stage1Only == stage1Only) return 0;
 		(void)powerOffInternal(st, "mode-switch");
@@ -1439,10 +1519,13 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 
 	__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
-	qbt_transport_power_result(true, 0, info.firmware, info.baud);
+	/* Advertise WUJI_BT_OPER_BAUD (3200000) to Skywalk UART.SK so bluetoothd TIOCSETA
+	 * matches /arm-io/bluetooth transport-speed regardless of physical UART baud. */
+	qbt_transport_power_result(true, 0, info.firmware, WUJI_BT_OPER_BAUD);
 	setStage(st, "READY", 0);
-	wlog("wuji: bt: qbt-boot-ok READY baud=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
-	     info.baud, info.product, info.soc, info.rom, info.patch, info.firmware, wuji_wcn_power_owners());
+	wlog("wuji: bt: qbt-boot-ok READY uart=%u sk=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
+	     info.baud, WUJI_BT_OPER_BAUD, info.product, info.soc, info.rom, info.patch,
+	     info.firmware, wuji_wcn_power_owners());
 	return 0;
 }
 
@@ -1470,6 +1553,13 @@ int autoBringupWithFallback(WujiBtState *st) {
 		uint32_t backoffMs  = 0U;
 		if (!wuji_bt_auto_retry_plan(fails, &targetBaud, &backoffMs)) {
 			return lastRc;
+		}
+		if (fails == 0U) {
+			unsigned reqBaud = 0U;
+			if (PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud)) &&
+			    (reqBaud == 115200U || reqBaud == 3000000U || reqBaud == 3200000U || reqBaud == 4000000U)) {
+				targetBaud = reqBaud;
+			}
 		}
 
 		/* Stepped backoff between attempts (abort immediately if screen turns off or manual cmd arrives) */
@@ -1623,6 +1713,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 		return;
 	}
 
+	wuji_bt_tx_filter_init(&st->txFilter);
 	struct qbt_transport_ops tops = { st, wakeWorker, transportPowerCb };
 	if (qbt_transport_init(&tops) == 0) {
 		st->transportInited = true;
@@ -1643,7 +1734,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 		if (brc != 0 && st->core) {
 			struct qbt_info info;
 			qbt_get_info(st->core, &info);
-			qbt_transport_power_result(false, brc < 0 ? -brc : brc, info.firmware, info.baud);
+			qbt_transport_power_result(false, brc < 0 ? -brc : brc, info.firmware, WUJI_BT_OPER_BAUD);
 		}
 	}
 
@@ -1670,7 +1761,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 				rc = powerOffInternal(st, "cmd");
 				struct qbt_info info;
 				qbt_get_info(st->core, &info);
-				qbt_transport_power_result(false, rc < 0 ? -rc : rc, info.firmware, info.baud);
+				qbt_transport_power_result(false, rc < 0 ? -rc : rc, info.firmware, WUJI_BT_OPER_BAUD);
 			} else if (req == kReqScan) {
 				rc = runKernelScan(st);
 			}
@@ -1688,14 +1779,14 @@ void btWorkerThread(void *arg, wait_result_t) {
 			if (rc != 0 || alreadyReady) {
 				struct qbt_info info;
 				qbt_get_info(st->core, &info);
-				qbt_transport_power_result(rc == 0, rc < 0 ? -rc : rc, info.firmware, info.baud);
+				qbt_transport_power_result(rc == 0, rc < 0 ? -rc : rc, info.firmware, WUJI_BT_OPER_BAUD);
 			}
 			closeAt = 0ULL;
 		} else if (tp == 2U) {
 			int rc = powerOffInternal(st, "userland");
 			struct qbt_info info;
 			qbt_get_info(st->core, &info);
-			qbt_transport_power_result(false, rc < 0 ? -rc : rc, info.firmware, info.baud);
+			qbt_transport_power_result(false, rc < 0 ? -rc : rc, info.firmware, WUJI_BT_OPER_BAUD);
 			closeAt = 0ULL;
 		}
 
@@ -1705,15 +1796,30 @@ void btWorkerThread(void *arg, wait_result_t) {
 			bool active = qbt_transport_active();
 			if (active != st->service) {
 				st->service = active;
+				wuji_bt_tx_filter_reset_frame(&st->txFilter);
 				qbt_set_service(st->core, active);
+				if (active && st->hciLogSession < 3U) {
+					st->hciLogSession++;
+					st->hciTxLogCount = 0U;
+					st->hciRxLogCount = 0U;
+					IOLog("wuji: bt: session #%u active (uart=%u sk=%u)\r\n",
+					      st->hciLogSession, st->baud, WUJI_BT_OPER_BAUD);
+				}
 				closeAt = active ? 0ULL : (nowNs(nullptr) + 2000000000ULL);
 			}
 			uint8_t txBuf[512];
 			size_t room = qbt_transmit_capacity(st->core);
-			if (room > sizeof(txBuf)) room = sizeof(txBuf);
-			if (room > 0U) {
-				uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(room));
-				if (n > 0U) (void)qbt_transmit(st->core, txBuf, n);
+			if (room > st->txFilter.cmd_len) {
+				size_t avail = room - st->txFilter.cmd_len;
+				if (avail > sizeof(txBuf)) avail = sizeof(txBuf);
+				uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(avail));
+				if (n > 0U) {
+					const bool wifiCoex =
+					    ((wuji_wcn_power_owners() & WUJI_WCN_WLAN) != 0U) &&
+					    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U);
+					(void)wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
+					                             txFilterEmitCb, txFilterCmdHookCb, st);
+				}
 			}
 			qbt_step(st->core);
 
@@ -1723,7 +1829,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 				int err = (info.state == 3U) ? info.error : st->geni.error;
 				logBootFailureTelemetry(st, "runtime fault", err, st->baud, info);
 				(void)powerOffInternal(st, "fault");
-				qbt_transport_power_result(false, err < 0 ? -err : err, info.firmware, info.baud);
+				qbt_transport_power_result(false, err < 0 ? -err : err, info.firmware, WUJI_BT_OPER_BAUD);
 				closeAt = 0ULL;
 			} else if (closeAt != 0ULL && !active && st->bootMode >= WUJI_BT_MODE_STAGE3 &&
 			           nowNs(nullptr) >= closeAt) {
@@ -1864,31 +1970,40 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    : 0U;
 
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-bt] stage=%s err=%d pwr=%u gate=%u clk=%u baud=%u dfs=%u(slot=%u,se=%ukHz) "
-	    "owners=0x%x rails=0x%02x smmu=%u/%u loop=%u(%uB) sw=%u fails=%u latch=%us\r\n"
-	    "          edl(prod=0x%08x soc=0x%08x rom=0x%04x patch=0x%04x bid=0x%04x) "
-	    "qbt(st=%u fw=%s tx=%llu rx=%llu irq=%llu dma_e=%llu line_e=%llu sleep=%llu wake=%llu) "
-	    "lun4=%s(fw=%u)\r\n",
+	    "\r\n[wuji-bt] stage=%s err=%d pwr=%u gate=%u clk=%u baud=%u/%u dfs=%u(%ukHz) "
+	    "owners=0x%x rails=0x%02x smmu=%u/%u sw=%u fails=%u latch=%us\r\n"
+	    "          edl(prod=0x%x soc=0x%x rom=0x%x patch=0x%x) "
+	    "qbt(st=%u fw=%s tx=%llu rx=%llu irq=%llu dma_e=%llu line_e=%llu) lun4=%s(%u)\r\n"
+	    "          ibs(wi=%llu wa=%llu sl=%llu mal=%llu unm=%llu) "
+	    "hci(tx=%u rx=%u mask=%u coex=%u last=%04x/%02x disc=%u/%u/%u)\r\n",
 	    st->lastStage[0] ? st->lastStage : "idle", static_cast<int>(st->lastErr),
 	    st->powered ? 1U : 0U, st->gated ? 1U : 0U, st->clocked ? 1U : 0U,
-	    st->baud, st->dfsEn, st->dfsSlot, st->activeSeHz / 1000U,
+	    st->baud, WUJI_BT_OPER_BAUD, st->dfsEn, st->activeSeHz / 1000U,
 	    wuji_wcn_power_owners(), wuji_wcn_power_rail_mask(),
-	    st->smmuPlan.slot, st->smmuPlan.bank, st->loopOk ? 1U : 0U, st->loopRxLen,
+	    st->smmuPlan.slot, st->smmuPlan.bank,
 	    st->swCtrlIo & 1U, fails, latchRemS,
 	    info.product ? info.product : st->edlVer.product_id,
 	    info.soc ? info.soc : st->edlVer.soc_id,
 	    info.rom ? info.rom : st->edlVer.rom_ver,
 	    info.patch ? info.patch : st->edlVer.patch_ver,
-	    st->edlBoardIdValid ? st->edlBoardId : 0U,
 	    info.state, info.firmware[0] ? info.firmware : "-",
 	    static_cast<unsigned long long>(stats.tx_bytes),
 	    static_cast<unsigned long long>(stats.rx_bytes),
 	    static_cast<unsigned long long>(st->geni.stats.interrupts),
 	    static_cast<unsigned long long>(st->geni.stats.dma_errors),
 	    static_cast<unsigned long long>(st->geni.stats.line_errors),
-	    static_cast<unsigned long long>(stats.clock_sleeps),
-	    static_cast<unsigned long long>(st->ibsWakes),
-	    st->btSlot[0] ? st->btSlot : "-", st->fwLoads);
+	    st->btSlot[0] ? st->btSlot : "-", st->fwLoads,
+	    static_cast<unsigned long long>(stats.wake_ind),
+	    static_cast<unsigned long long>(stats.wake_ack),
+	    static_cast<unsigned long long>(stats.sleep_ind),
+	    static_cast<unsigned long long>(stats.malformed),
+	    static_cast<unsigned long long>(stats.unmatched_events),
+	    st->txFilter.cmds_seen, st->hciRxEvents,
+	    st->txFilter.le_mask_widens, st->txFilter.coex_clamps,
+	    st->lastTxOp, st->lastRxEvt,
+	    stats.discovery.inquiry_results,
+	    stats.discovery.le_reports,
+	    stats.discovery.le_extended_reports);
 	return (r > 0) ? (static_cast<size_t>(r) < len ? static_cast<size_t>(r) : len - 1U) : 0U;
 }
 

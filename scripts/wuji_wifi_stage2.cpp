@@ -999,6 +999,9 @@ void stage2Worker(void *, wait_result_t) {
 			}
 			pPoll();
 			int busy = nw_wifi_step();
+			if (gS2.netStarted) {
+				wuji_wifi_net_poll();
+			}
 
 			if (nw_wifi_stats.stage >= 4U) {
 				if (gS2.mode >= WUJI_WIFI_MODE_STAGE3 && !gS2.netStarted) {
