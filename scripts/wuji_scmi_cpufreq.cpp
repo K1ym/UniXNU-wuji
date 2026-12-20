@@ -17,6 +17,7 @@ extern volatile uint32_t pagani_screen_state;
 int32_t  adreno830_thermal_state(uint32_t *flags);
 uint32_t adreno830_cpu_hint(void);
 uint32_t wuji_measure_cpu_mhz_core(uint32_t *core_out);
+uint64_t wuji_cpu_idle_mach(int cpu);
 __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 }
 
@@ -52,6 +53,9 @@ struct WujiCpuFreqState {
 	volatile uint32_t   govRunning;
 	volatile uint32_t   govRerun;
 	uint64_t            lastTouchKickAbs;
+	uint64_t            lastIdleSampleAbs;
+	uint64_t            lastCpuIdle[WUJI_CPUFREQ_NUM_CPUS];
+	uint16_t            lastBusyPm[WUJI_SCMI_MAX_DOMAINS];
 	int32_t             probeRc;
 	int32_t             lastScmiSt;
 	uint32_t            protoVer;
@@ -249,6 +253,12 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		}
 
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
+		gCf.lastIdleSampleAbs = mach_absolute_time();
+		for (uint32_t c = 0U; c < WUJI_CPUFREQ_NUM_CPUS; c++) {
+			gCf.lastCpuIdle[c] = wuji_cpu_idle_mach((int)c);
+		}
+		gCf.lastBusyPm[0] = 0U;
+		gCf.lastBusyPm[1] = 0U;
 		gCf.initMeasMhz = wuji_measure_cpu_mhz_core(&gCf.initMeasCore);
 
 		/* Map SM8850 CPU cluster TSENS blocks (canoe_v2.dts: tsens1@0c22a000, tsens3@0c22c000). */
@@ -403,9 +413,32 @@ wuji_cpufreq_gov_cb(thread_call_param_t, thread_call_param_t)
 		tflags |= WUJI_THERM_SCREEN_OFF;
 	}
 
+	const uint64_t sample_abs = mach_absolute_time();
+	if (gCf.lastIdleSampleAbs == 0ULL || sample_abs < gCf.lastIdleSampleAbs) {
+		gCf.lastIdleSampleAbs = sample_abs;
+		for (uint32_t c = 0U; c < WUJI_CPUFREQ_NUM_CPUS; c++) {
+			gCf.lastCpuIdle[c] = wuji_cpu_idle_mach((int)c);
+		}
+		gCf.lastBusyPm[0] = 0U;
+		gCf.lastBusyPm[1] = 0U;
+	} else {
+		const uint64_t dt_abs = sample_abs - gCf.lastIdleSampleAbs;
+		uint64_t dt_ns = 0ULL;
+		absolutetime_to_nanoseconds(dt_abs, &dt_ns);
+		/* Skip micro-windows (< 2 ms, e.g. immediate touch-kick rerun) to avoid noisy spikes. */
+		if (dt_ns >= 2000000ULL) {
+			uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS];
+			for (uint32_t c = 0U; c < WUJI_CPUFREQ_NUM_CPUS; c++) {
+				cur_idle[c] = wuji_cpu_idle_mach((int)c);
+			}
+			wuji_cpufreq_compute_cluster_busy(dt_abs, cur_idle, gCf.lastCpuIdle, gCf.lastBusyPm);
+			gCf.lastIdleSampleAbs = sample_abs;
+		}
+	}
+
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
-	wuji_cpufreq_gov_step(&gCf.gov, gCf.domains, gCf.numDomains, now_ms(),
-	                      touch_ev, gpu_hint, max_temp_dc, tflags, want);
+	wuji_cpufreq_gov_step_ex(&gCf.gov, gCf.domains, gCf.numDomains, now_ms(),
+	                         touch_ev, gpu_hint, max_temp_dc, tflags, gCf.lastBusyPm, want);
 
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
 		if (gCf.domains[d].opp_count == 0U) continue;
@@ -531,7 +564,7 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	uint32_t p1_top = (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 	                  ? gCf.domains[1].opp_perf[gCf.domains[1].opp_count - 1U] : 0U;
 	int r = snprintf(buf, cap,
-	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) tcpu=%d/%ddC tgpu=%ddC tier=%u ghz=%u set=%u/%u boost=%u\r\n"
+	    "  CPUF scmi=ok(v%x) mode=%u live=%uMHz(c%u) d0=%u/%uMHz(boot=%u %u/%u) d1=%u/%uMHz(boot=%u %u/%u) busy=%u/%u%% tcpu=%d/%ddC tgpu=%ddC tier=%u ghz=%u set=%u/%u boost=%u\r\n"
 	    "  CPUF-HW meas=%u(c%u)->%u(c%u)MHz d0[at=%x li=%u/%u p=%u..%u fc=%llx/db=%llx(a=%x,m=%llx) lim=%u..%u(%d) get=%u fcw=%u] d1[p=%u..%u fc=%llx/db=%llx(a=%x) lim=%u..%u(%d) get=%u fcw=%u]\r\n",
 	    gCf.protoVer, gCf.gov.mode, live_mhz, live_core,
 	    gCf.domains[0].cur_mhz, d0_max, gCf.domains[0].boot_mhz, gCf.domains[0].cur_idx, gCf.domains[0].opp_count,
@@ -539,6 +572,8 @@ wuji_cpufreq_format_diag(char *buf, size_t cap)
 	    (gCf.numDomains > 1U) ? gCf.domains[1].boot_mhz : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].cur_idx : 0U,
 	    (gCf.numDomains > 1U) ? gCf.domains[1].opp_count : 0U,
+	    (unsigned)(gCf.gov.last_busy_pm[0] / 10U),
+	    (unsigned)(gCf.gov.last_busy_pm[1] / 10U),
 	    (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (int)gCf.lastGpuTempDc, (unsigned)gCf.gov.therm_tier, (unsigned)gCf.gov.gpu_rate_hz,
 	    gCf.gov.set_ok, gCf.gov.set_err, gCf.gov.boost_count,
 	    gCf.initMeasMhz, gCf.initMeasCore, gCf.boostMeasMhz, gCf.boostMeasCore,

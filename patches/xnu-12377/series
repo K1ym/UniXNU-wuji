@@ -16,3 +16,4 @@
 0018-wuji-adsp-audio-xnu.patch
 0019-wuji-bluetooth-xnu.patch
 0020-wuji-compositor-prime.patch
+0021-wuji-cpu-idle-mach.patch

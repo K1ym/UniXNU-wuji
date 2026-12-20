@@ -41,6 +41,7 @@ ABI_PATH = SCRIPTS_DIR / f'legacy-display-{BUILD}.json'
 HID_ABI_PATH = SCRIPTS_DIR / f'hid-device-{BUILD}.json'
 HID_ES_ABI_PATH = SCRIPTS_DIR / f'hid-event-service-{BUILD}.json'
 ACCEL_ABI_PATH = ROOT / f'scripts/data/ioaccelerator-base-abi-{BUILD}.json'
+AES_ABI_PATH = SCRIPTS_DIR / f'software-aes-{BUILD}.json'
 
 
 def run(cmd, timeout=300, **kw):
@@ -1375,6 +1376,63 @@ board_objs += [usb_xdci_late, *usb_bind_objs, usb_probe_obj]
 print(f'USB XDCI: {len(usb_bindings)} original bindings, {usb_vt} matches all {len(usb_slots)} PAC diversities')
 
 # ==============================================================================
+# 5d. SoftwareAES (NativeAES.cpp + 24A446 IOAESAccelerator arm64e PAC ABI)
+# ==============================================================================
+require(AES_ABI_PATH.is_file(), f'Missing SoftwareAES ABI fixture: {AES_ABI_PATH}')
+aes_abi = json.loads(AES_ABI_PATH.read_text())
+require(aes_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'SoftwareAES fixture kernelcache SHA mismatch')
+require(aes_abi.get('collection_slide') == abi['collection_slide'], 'SoftwareAES fixture collection_slide mismatch')
+require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size must be 0x120 (OriginalAESABI.h)')
+aes_base = aes_abi.get('base_slots', BASE)
+require(aes_base == BASE, f'SoftwareAES base_slots mismatch: {aes_base} != {BASE}')
+aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
+aes_pure = int(aes_abi['pure_target'], 16)
+aes_out = OUT / 'software-aes'
+aes_out.mkdir(parents=True, exist_ok=True)
+aes_src = ROOT / 'drivers/SoftwareAES/NativeAES.cpp'
+require(aes_src.is_file(), f'Missing SoftwareAES source: {aes_src}')
+aes_obj = aes_out / 'NativeAES.o'
+compile_cpp(aes_src, aes_obj, extra=('-DNATIVE_AES_DARWIN26=1', '-I', str(aes_src.parent)))
+
+aes_raw = aes_obj.read_bytes()
+aes_found = object_symbols(aes_raw)
+aes_bindings = {n: int(v, 16) + slide for n, v in aes_abi['bindings'].items()}
+aes_vt = '__ZTV9NativeAES'
+aes_family = ('19IOCryptoAccelerator', '16IOAESAccelerator')
+aes_own = ('__ZN9NativeAES', '__ZNK9NativeAES')
+aes_entries = object_vtable(aes_raw, aes_found, aes_vt, len(aes_slots) + 1)
+require(all(aes_entries[:len(aes_slots)]) and not aes_entries[len(aes_slots)],
+        f'{aes_vt}: expected exactly {len(aes_slots)} IOAESAccelerator entries')
+for i, (name, word) in enumerate(aes_entries[:len(aes_slots)]):
+    require(word >> 63 and (word >> 48) & 1 and (word >> 49) & 3 == 0 and ((word >> 32) & 0xffff) == aes_slots[i][1],
+            f'{aes_vt} slot {i} ({name}) PAC diversity mismatch (want {aes_slots[i][1]:#x})')
+    if name.startswith(aes_own):
+        continue
+    if any(c in name for c in aes_family):
+        require(aes_slots[i][0] != aes_pure, f'{aes_vt} slot {i} ({name}) inherits an abstract original slot')
+        require(aes_bindings.setdefault(name, aes_slots[i][0] + slide) == aes_slots[i][0] + slide,
+                f'{aes_vt} slot {i} ({name}): address mismatch against fixture')
+    else:
+        require(i < aes_base, f'{aes_vt} slot {i} ({name}) not inherited within IOService base slots')
+
+aes_used = {n for n, _, k in aes_found if k == 1 and any(c in n for c in aes_family)}
+require(not (aes_used - set(aes_bindings)), f'SoftwareAES unresolved imports: {sorted(aes_used - set(aes_bindings))}')
+aes_used |= {e[0] for e in aes_entries[:len(aes_slots)] if not e[0].startswith(aes_own) and any(c in e[0] for c in aes_family)}
+aes_bind_objs = emit_pac_bindings(
+    'aes',
+    {n: aes_bindings[n] for n in aes_used},
+    {n for n in aes_used if n.endswith('10gMetaClassE') or n.startswith('__ZTV')},
+    sdk,
+)
+aes_late = aes_out / 'NativeAES.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp', aes_obj, aes_late])
+aes_probe_obj = aes_out / 'wuji_software_aes_probe.o'
+compile_cpp(SCRIPTS_DIR / 'wuji_software_aes_probe.cpp', aes_probe_obj)
+board_objs += [aes_late, *aes_bind_objs, aes_probe_obj]
+print(f'SoftwareAES: {len(aes_used)} original bindings, {aes_vt} matches all {len(aes_slots)} PAC diversities')
+
+# ==============================================================================
 # 5e. ArmCpu 3c6a409 (Retarget Peripheral SPIs off CPU0 to Online P-cores)
 # ==============================================================================
 armcpu_dir = ROOT / 'drivers/ArmCpu'
@@ -1400,7 +1458,7 @@ if armcpu_orig.is_file():
                 'static uint8_t gCoreClusterType[ARMCPU_SMP_SLOTS];\n'
                 'static volatile uint32_t gCoreOnlineMask = 0;\n'
                 'static uint32_t gExpectedOnlineMask = 0;\n'
-                'static int32_t gSpiCpuArg = -1;\n'
+                'static int32_t gSpiCpuArg = 0;\n'
                 'static volatile uint32_t gSmpSpiReady = 0;\n'
                 'static volatile uint32_t gSpiSleepPendingRestore = 0;\n'
                 'static uint32_t gSpiRrCursor = 0;\n'
@@ -1449,7 +1507,7 @@ if armcpu_orig.is_file():
             (
                 '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;',
                 '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;\n'
-                '  int32_t spiCpu = -1;\n'
+                '  int32_t spiCpu = 0;\n'
                 '  if (PE_parse_boot_argn ("armcpu-spi-cpu", &spiCpu, sizeof (spiCpu))) { gSpiCpuArg = spiCpu; }'
             ),
             (
@@ -1639,12 +1697,17 @@ for a in (archive, early):
     'archive_sha256': sha(archive),
     'source_sha256': {
         'drivers/GopFramebuffer/NativeLegacyDisplay.cpp': sha(ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'),
+        'drivers/SoftwareAES/NativeAES.cpp': sha(ROOT / 'drivers/SoftwareAES/NativeAES.cpp'),
+        'drivers/SoftwareAES/OriginalAESABI.h': sha(ROOT / 'drivers/SoftwareAES/OriginalAESABI.h'),
+        'scripts/wuji_software_aes_probe.cpp': sha(SCRIPTS_DIR / 'wuji_software_aes_probe.cpp'),
+        f'scripts/software-aes-{BUILD}.json': sha(AES_ABI_PATH),
     },
     'objects': len(board_objs),
     'display_abi_sha256': sha(ABI_PATH),
     'hid_abi_sha256': sha(HID_ABI_PATH),
     'hid_es_abi_sha256': sha(HID_ES_ABI_PATH),
     'accel_abi_sha256': sha(ACCEL_ABI_PATH),
+    'software_aes_abi_sha256': sha(AES_ABI_PATH),
     'gpu_fw_embedded': has_real_gpu_fw,
 }, indent=2) + '\n')
 print(f'PASS: wuji 24A446 arm64e stack archived ({len(board_objs)} objects -> {archive.name})')

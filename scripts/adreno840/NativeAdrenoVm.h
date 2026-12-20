@@ -68,8 +68,8 @@ class NativeAdrenoVm final {
     NativeAdrenoHandleIndex<NativeAdrenoVmMaxObjects> index_;   /* live handle -> its mappings_ slot */
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
-    size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
-    size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
+    size_t class_spans_[16]{};   /* mapped spans per alias class, so a map counts the other classes without a walk */
+    size_t import_spans_[16]{};   /* the imported mappings' spans per alias class */
     uint32_t maintained_head_=UINT32_MAX;
     size_t maintained_count_=0;
     NativeAdrenoVmRegion regions_[2]{};
@@ -89,20 +89,21 @@ class NativeAdrenoVm final {
     size_t window_count_=0;
     const volatile uint32_t *fence_=nullptr;
     void *lock_=nullptr;
-    ArmSmmu4KRange *ranges_=nullptr;
-    size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
+    uint32_t *iova_order_=nullptr;   /* live mappings_ slots sorted by IOVA (lower region [0..lower_objects_), upper [lower_objects_..iova_count_)) */
+    ArmSmmu4KRange *scratch_=nullptr;   /* per-transaction changes[0..spans-1] batch buffer (no global flat span array) */
+    size_t scratch_capacity_=0,iova_count_=0,lower_objects_=0,lower_count_=0,upper_count_=0,objects_=0;
     uint64_t bytes_=0;   /* bytes of every live mapping (own, pooled, imported, scanout): the MEM row's vm */
     unsigned budget_=0;
     uint64_t next_handle_=1;
     bool attached_=false,poisoned_=false,distrust_write_combined_=false,coherent_walk_=false;
     NativeAdrenoVmResult result_{};
-    ArmSmmu4KLiveRegion region(unsigned) const;
+    ArmSmmu4KLiveRegion region(unsigned,const ArmSmmu4KRange *ranges,size_t count) const;
     IOReturn fail(ArmSmmu4KStatus);
     Mapping *find(uint64_t);
     const Mapping *find(uint64_t) const;
-    size_t rangeAt(uint64_t iova) const;
-    void insert(size_t,unsigned);
-    void erase(size_t,size_t,unsigned);
+    size_t objectAt(uint64_t iova) const;
+    void insertObject(uint32_t slot,size_t spans,unsigned upper,unsigned cls);
+    void eraseObjectAt(size_t at,size_t spans,unsigned upper,unsigned cls);
     IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
     bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
     bool forbidden(uint64_t iova,uint64_t bytes) const;
@@ -145,9 +146,13 @@ public:
      * kIOReturnNoResources and native_adreno_vm_reserve_refused counts it. */
     IOReturn mapClient(NativeAdrenoMemory *,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,
         uint64_t *handle,size_t keep_objects=0,size_t keep_spans=0);
-    /* Live mapping records and table ranges this VM can still take (no lock: a figure for the status rows and tests). */
+    /* Live mapping records and hardware page-table leaf budget this VM can still take (no lock: a figure for status rows and tests). */
     size_t freeObjects() const {return NativeAdrenoVmMaxObjects>objects_?NativeAdrenoVmMaxObjects-objects_:0;}
-    size_t freeSpans() const {return capacity_>spanCount()?capacity_-spanCount():0;}
+    size_t freeSpans() const {
+        size_t budget=0;
+        for(unsigned u=0;u<2;++u)if(regions_[u].arena)budget+=regions_[u].arena->config.leaf_budget;
+        return budget>spanCount()?budget-spanCount():0;
+    }
     /* ARCHITECTURE 4.14.1: own BOs (pool or scattered) non-cacheable, unless the level is 2 and the client asked write-back;
      * GPU-read-only imports write-back inner-shareable from level 1; GPU-written imports write-back from level 2; the scanout
      * import always non-cacheable. Non-cacheable mappings are outer shareable. */

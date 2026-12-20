@@ -91,6 +91,13 @@ static_assert(sizeof(wuji_apple80211_ring_hdr) == 0x30U &&
               __builtin_offsetof(wuji_apple80211_ring_hdr, event_code) == 0x1CU &&
               __builtin_offsetof(wuji_apple80211_ring_hdr, ifname) == 0x20U,
               "ring_hdr ABI");
+static_assert(sizeof(nw_wifi_status) == 72U &&
+              __builtin_offsetof(nw_wifi_status, phy_mode) == 68U &&
+              __builtin_offsetof(nw_wifi_status, bw_code) == 71U,
+              "nw_wifi_status ABI");
+static_assert(sizeof(nw_bss_info) == 1084U &&
+              __builtin_offsetof(nw_bss_info, ie) == 58U,
+              "nw_bss_info 1024 B IE ABI");
 
 extern "C" int wuji_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 
@@ -126,12 +133,14 @@ enum {
 	kRsnIe               = 46,
 	kCountryCode         = 51,
 	kRadioInfo           = 54,
+	kMcs                 = 57,
 	kScanReqMultiple     = 86,
 	kScanCacheClear      = 90,
 	kCurrentNetwork      = 103,
 	kRssiBounds          = WUJI_WIFI_IOC_RSSI_BOUNDS,
 	kChannelsInfo        = 207,
 	kHwSupportedChannels = 254,
+	kNss                 = 353,
 	kAbortScan           = 382,
 	kHeartbeat           = 481,
 	kSetNoop482          = 482,
@@ -344,10 +353,15 @@ int drainDisconnect() {
 void visibleStatus(nw_wifi_status &st) {
 	nw_wifi_status_get(&st);
 	if (!gPower || gLinkSuppressed) {
-		st.state      = NW_STA_IDLE;
-		st.ssid_len   = 0U;
-		st.freq_mhz   = 0U;
-		st.signal_dbm = 0;
+		st.state           = NW_STA_IDLE;
+		st.ssid_len        = 0U;
+		st.freq_mhz        = 0U;
+		st.signal_dbm      = 0;
+		st.tx_rate_100kbps = 0U;
+		st.phy_mode        = NW_PHY_NONE;
+		st.mcs             = 0U;
+		st.nss             = 0U;
+		st.bw_code         = NW_BW_UNKNOWN;
 		memset(st.ssid, 0, sizeof(st.ssid));
 		memset(st.bssid, 0, sizeof(st.bssid));
 	}
@@ -724,15 +738,10 @@ void ifEventStub(ifnet_t, const struct kev_msg *) {}
 
 /* ---- Apple80211 Ioctl Helpers & Wire Dispatch ---- */
 
-void fillChannel(wuji_wifi_channel &c, uint32_t mhz) {
+void fillChannel(wuji_wifi_channel &c, uint32_t mhz, uint8_t bwCode = NW_BW_20) {
 	c.version = 1U;
-	if (mhz >= 4900U) {
-		c.channel = (mhz - 5000U) / 5U;
-		c.flags   = 0x02U | 0x10U;
-	} else {
-		c.channel = (mhz == 2484U) ? 14U : (mhz >= 2407U ? (mhz - 2407U) / 5U : 0U);
-		c.flags   = 0x02U | 0x08U;
-	}
+	c.channel = wuji_wifi_channel_number(static_cast<uint16_t>(mhz));
+	c.flags   = wuji_wifi_channel_flags(static_cast<uint16_t>(mhz), bwCode);
 }
 
 void fillScanResult(wuji_wifi_scan_result &r, const nw_bss_info &b, uint32_t reqBytes) {
@@ -1119,8 +1128,10 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		return answerBytes(rq, out.raw, WUJI_WIFI_CAPS_BYTES);
 	case kPhyMode:
 		w[0] = 1U;
-		w[1] = 0x7FU; /* a/b/g/n/ac/ax/be */
-		w[2] = (st.state == NW_STA_UP) ? 0x08U : 0U;
+		w[1] = WUJI_APPLE80211_SUPPORTED_MODES;
+		w[2] = (st.state == NW_STA_UP)
+		     ? wuji_wifi_apple_phy_mode(st.phy_mode, static_cast<uint16_t>(st.freq_mhz))
+		     : 0U;
 		return copyOut(rq, w, 12U);
 	case kSsid:
 		if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -1131,7 +1142,7 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 	case kChannel:
 		if (st.state < NW_STA_AUTH) return ENOENT;
 		w[0] = 1U;
-		fillChannel(*reinterpret_cast<wuji_wifi_channel *>(out.raw + 4U), st.freq_mhz);
+		fillChannel(*reinterpret_cast<wuji_wifi_channel *>(out.raw + 4U), st.freq_mhz, st.bw_code);
 		return copyOut(rq, w, 16U);
 	case kRssi:
 	case kNoise: {
@@ -1150,8 +1161,27 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 		}
 		return copyOut(rq, &bounds, sizeof(bounds));
 	}
-	case kRate:
-		return answerValue(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10U : 0U);
+	case kRate: {
+		uint32_t mbps = (st.state == NW_STA_UP) ? (st.tx_rate_100kbps / 10U) : 0U;
+		if (rq.req_len == 0U || rq.req_data == 0ULL) {
+			rq.req_val = static_cast<int32_t>(mbps);
+			return 0;
+		}
+		if (rq.req_len < 12U) {
+			w[0] = 1U;
+			w[1] = mbps;
+			return copyOut(rq, w, 8U);
+		}
+		w[0] = 1U;
+		w[1] = 1U;
+		w[2] = mbps;
+		size_t outLen = rq.req_len < 64U ? rq.req_len : 64U;
+		return copyOut(rq, w, outLen);
+	}
+	case kMcs:
+		return answerValue(rq, st.state == NW_STA_UP ? static_cast<uint32_t>(st.mcs) : 0U);
+	case kNss:
+		return answerValue(rq, st.state == NW_STA_UP ? static_cast<uint32_t>(st.nss) : 0U);
 	case kTxPower:
 		return answerValue(rq, 15U);
 	case kDriverVersion:
@@ -1188,18 +1218,28 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 	}
 	case kAssociateResult:
 		return answerValue(rq, static_cast<uint32_t>(gAssocResult));
+	case kChannelsInfo:
+		w[0] = 1U; w[1] = 0U; w[2] = 0U; w[3] = 0U;
+		return copyOut(rq, w, 16U);
 	case kSupportedChannels:
-	case kHwSupportedChannels:
-	case kChannelsInfo: {
+	case kHwSupportedChannels: {
 		static const uint16_t kFreqs[] = {
-			2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
-			5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825
+			/* 2.4 GHz ch 1-13 (13) */
+			2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+			/* 5 GHz UNII-1 ch 36-48 (4) */
+			5180, 5200, 5220, 5240,
+			/* 5 GHz UNII-2A ch 52-64 (4) */
+			5260, 5280, 5300, 5320,
+			/* 5 GHz UNII-2C ch 100-144 (12) */
+			5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+			/* 5 GHz UNII-3 ch 149-165 (5) */
+			5745, 5765, 5785, 5805, 5825
 		};
 		out.chans.version = 1U;
 		uint32_t n = 0U;
 		for (size_t i = 0U; i < sizeof(kFreqs) / sizeof(kFreqs[0]); ++i) {
 			fillChannel(out.chans.list[n], kFreqs[i]);
-			out.chans.list[n].flags |= 0x80U;
+			out.chans.list[n].flags |= WUJI_APPLE80211_C_FLAG_ACTIVE;
 			++n;
 		}
 		out.chans.count = n;
@@ -1892,9 +1932,11 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 		}
 	}
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u(c=%u,m=%u,wd=%u) rb=%u st=%u bpf=%u\r\n"
+	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u phy=%u bw=%u mcs=%u nss=%u rate=%u.%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u(c=%u,m=%u,wd=%u) rb=%u st=%u bpf=%u\r\n"
 	    "  rx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u] tx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u]\r\n",
 	    gStarted ? 1 : 0, st.state, ipStr, st.signal_dbm, st.freq_mhz,
+	    st.phy_mode, st.bw_code, st.mcs, st.nss,
+	    st.tx_rate_100kbps / 10U, st.tx_rate_100kbps % 10U,
 	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED), gRxLastError,
 	    __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED),

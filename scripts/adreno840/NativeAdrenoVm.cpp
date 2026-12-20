@@ -22,8 +22,6 @@ static bool overlap(uint64_t a,uint64_t ab,uint64_t b,uint64_t bb)
 /* Mappings of one cache/shareability/privilege class may share pages; only pages shared across classes refuse. */
 static unsigned aliasClass(unsigned permissions,unsigned writeback,unsigned shareability)
 {return writeback|(shareability<<1)|((permissions&ArmSmmu4KPrivileged)?8u:0u);}
-static void reverse(ArmSmmu4KRange *first,ArmSmmu4KRange *last)
-{while(first<last && first<--last) {const ArmSmmu4KRange t=*first;*first++=*last;*last=t;}}
 static bool validBinding(const NativeAdrenoVmRegion &r,unsigned upper)
 {
     return r.tables && r.arena && r.state && !r.tables->quarantined() &&
@@ -65,10 +63,9 @@ struct Locked {
 }
 #define VM_LOCKED Locked locked_scope{this,&NativeAdrenoVm::unlock};lock();(void)locked_scope
 
-ArmSmmu4KLiveRegion NativeAdrenoVm::region(unsigned upper) const
+ArmSmmu4KLiveRegion NativeAdrenoVm::region(unsigned upper,const ArmSmmu4KRange *ranges,size_t count) const
 {
-    return {regions_[upper].arena,regions_[upper].state,
-        ranges_+(upper?lower_count_:0),upper?upper_count_:lower_count_};
+    return {regions_[upper].arena,regions_[upper].state,ranges,count};
 }
 /* The clock (the publish shell sets it, pagani-gpu-kopt bit 5; null: no time in any figure below) and per-phase time of the two table
  * transactions: [0] map, [1] unmap; each row is count, the phases in order, the slowest call and the bytes mapped (int-134: BoMap
@@ -113,31 +110,37 @@ IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
 IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *context,const NativeAdrenoVmRegion *lower,
     const NativeAdrenoVmRegion *upper,size_t capacity,unsigned budget)
 {
-    if(attached_ || ranges_ || poisoned_)return kIOReturnBusy;
+    if(attached_ || scratch_ || iova_order_ || poisoned_)return kIOReturnBusy;
     if(!io || !io->read32 || !io->write32 || !io->write64 || !io->barrier || !context || (!lower && !upper) || !capacity ||
-        capacity>262144 || !budget || budget>1048576 || (lower && !validBinding(*lower,0)) || (upper && !validBinding(*upper,1)))
+        capacity>524288 || !budget || budget>1048576 || (lower && !validBinding(*lower,0)) || (upper && !validBinding(*upper,1)))
         return kIOReturnBadArgument;
     if(lower && (context->lower!=&lower->arena->config || context->lower_tables!=&lower->state->tables))return kIOReturnBadArgument;
     if(upper && (context->upper!=&upper->arena->config || context->upper_tables!=&upper->state->tables))return kIOReturnBadArgument;
     if(!lock_ && !(lock_=lockAlloc()))return kIOReturnNoMemory;
-    ranges_=IONewData(ArmSmmu4KRange,capacity);
+    scratch_=IONewData(ArmSmmu4KRange,capacity);
+    iova_order_=IONewData(uint32_t,NativeAdrenoVmMaxObjects);
     mappings_=IONewData(Mapping,NativeAdrenoVmMaxObjects);
-    if(!ranges_ || !mappings_ || !index_.allocate()) {
-        if(ranges_)IODeleteData(ranges_,ArmSmmu4KRange,capacity);
+    if(!scratch_ || !iova_order_ || !mappings_ || !index_.allocate()) {
+        if(scratch_)IODeleteData(scratch_,ArmSmmu4KRange,capacity);
+        if(iova_order_)IODeleteData(iova_order_,uint32_t,NativeAdrenoVmMaxObjects);
         if(mappings_)IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);
-        index_.release();lockFree(lock_);lock_=nullptr;ranges_=nullptr;mappings_=nullptr;
+        index_.release();lockFree(lock_);lock_=nullptr;scratch_=nullptr;iova_order_=nullptr;mappings_=nullptr;
         return kIOReturnNoMemory;
     }
     for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i)mappings_[i]=Mapping{};
-    free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));memset(import_spans_,0,sizeof(import_spans_));
+    free_hint_=0;high_=0;iova_count_=0;lower_objects_=0;lower_count_=0;upper_count_=0;objects_=0;
+    memset(class_spans_,0,sizeof(class_spans_));memset(import_spans_,0,sizeof(import_spans_));
     maintained_head_=UINT32_MAX;maintained_count_=0;window_count_=0;
-    capacity_=capacity;io_=*io;context_=context;budget_=budget;
+    scratch_capacity_=capacity;io_=*io;context_=context;budget_=budget;
     if(lower)regions_[0]=*lower;
     if(upper)regions_[1]=*upper;
     for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
         if(NativeAdrenoBindSmmuVisibility(regions_[i].tables,&visibility_[i])!=kIOReturnSuccess) {
-            IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
-            regions_[0]={};regions_[1]={};ranges_=nullptr;mappings_=nullptr;capacity_=0;lockFree(lock_);lock_=nullptr;
+            IODeleteData(scratch_,ArmSmmu4KRange,scratch_capacity_);
+            IODeleteData(iova_order_,uint32_t,NativeAdrenoVmMaxObjects);
+            IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
+            regions_[0]={};regions_[1]={};scratch_=nullptr;iova_order_=nullptr;mappings_=nullptr;scratch_capacity_=0;
+            lockFree(lock_);lock_=nullptr;
             return kIOReturnBadArgument;
         }
     }
@@ -151,7 +154,7 @@ IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConf
  * pages (ARCHITECTURE 4.6.4). */
 IOReturn NativeAdrenoVm::verifyAndSeed()
 {
-    ArmSmmu4KLiveRegion lower=region(0),upper=region(1);
+    ArmSmmu4KLiveRegion lower=region(0,nullptr,0),upper=region(1,nullptr,0);
     ArmSmmu4KLiveResult audit;
     ArmSmmu4KStatus status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
     if(status)return fail(status);
@@ -176,7 +179,7 @@ IOReturn NativeAdrenoVm::attach(const NativeAdrenoSmmuBinding &smmu,const Native
     const NativeAdrenoVmRegion *upper,size_t capacity,unsigned budget)
 {
     const NativeAdrenoSmmuProgrammer *p=smmu.programmer;
-    if(attached_ || ranges_ || poisoned_)return kIOReturnBusy;
+    if(attached_ || scratch_ || iova_order_ || poisoned_)return kIOReturnBusy;
     if(!p || !p->io || !p->verify || !p->fault || !smmu.streams || !smmu.stream_count ||
         smmu.stream_count>NativeAdrenoSmmuContext::MaxStreams || !smmu.context_offset || smmu.bank>255)return kIOReturnBadArgument;
     IOReturn status=attachCommon(p->io,smmu.context,lower,upper,capacity,budget);
@@ -191,7 +194,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
     ArmSmmu4KStreamState *streams,const NativeAdrenoVmRegion *lower,const NativeAdrenoVmRegion *upper,
     size_t capacity,unsigned budget)
 {
-    if(attached_ || ranges_ || poisoned_)return kIOReturnBusy;
+    if(attached_ || scratch_ || iova_order_ || poisoned_)return kIOReturnBusy;
     if(!streams || !streams->attached || streams->poisoned || !streams->count || streams->count>8)return kIOReturnBadArgument;
     IOReturn status=attachCommon(io,context,lower,upper,capacity,budget);
     if(status!=kIOReturnSuccess)return status;
@@ -205,11 +208,15 @@ IOReturn NativeAdrenoVm::detach()
     if(!attached_)return kIOReturnNotReady;
     {
         VM_LOCKED;
-        if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
-        IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
+        if(poisoned_ || objects_ || iova_count_ || spanCount())return kIOReturnBusy;
+        IODeleteData(scratch_,ArmSmmu4KRange,scratch_capacity_);
+        IODeleteData(iova_order_,uint32_t,NativeAdrenoVmMaxObjects);
+        IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
         sync_after_map_=false;
-        capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fence_=nullptr;
+        scratch_capacity_=0;scratch_=nullptr;iova_order_=nullptr;mappings_=nullptr;
+        iova_count_=0;lower_objects_=0;lower_count_=0;upper_count_=0;objects_=0;
+        stream_count_=0;window_count_=0;fence_=nullptr;
     }
     lockFree(lock_);lock_=nullptr;
     return kIOReturnSuccess;
@@ -225,8 +232,8 @@ IOReturn NativeAdrenoVm::reserveWindow(uint64_t iova,uint64_t bytes)
         const ArmSmmu4KLiveArena *a=regions_[u].arena;
         if(!a || iova<a->iova || iova-a->iova>=a->bytes)continue;
         /* Only a window nothing is mapped in yet. */
-        const size_t i=rangeAt(iova);
-        if(i<spanCount() && ranges_[i].iova<=iova+(bytes-1))return kIOReturnBusy;
+        const size_t i=objectAt(iova);
+        if(i<iova_count_ && mappings_[iova_order_[i]].iova<=iova+(bytes-1))return kIOReturnBusy;
         windows_[window_count_++]={iova,bytes,u};
         return kIOReturnSuccess;
     }
@@ -247,8 +254,8 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
     if(upper>1 || !regions_[upper].arena || !bytes || (bytes&4095) || alignment<4096 ||
         (alignment&(alignment-1)))return kIOReturnBadArgument;
     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
-    const size_t end=upper?spanCount():lower_count_;
-    size_t i=upper?lower_count_:0;
+    const size_t end=upper?iova_count_:lower_objects_;
+    size_t i=upper?lower_objects_:0;
     uint64_t offset=0;   /* relative to the aperture: native addresses of the upper region may end at 2^64 */
     for(;;) {
         const uint64_t rem=(a->iova+offset)&(alignment-1),padding=rem?alignment-rem:0;
@@ -262,9 +269,14 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
             if(offset<we && ws<offset+bytes) {offset=we;moved=true;}
         }
         if(moved)continue;
-        while(i<end && ranges_[i].iova-a->iova+ranges_[i].bytes<=offset)++i;
-        if(i==end || ranges_[i].iova-a->iova>=offset+bytes) {*out=a->iova+offset;return kIOReturnSuccess;}
-        offset=ranges_[i].iova-a->iova+ranges_[i].bytes;
+        while(i<end) {
+            const Mapping &m=mappings_[iova_order_[i]];
+            if(m.iova-a->iova+m.memory->bytes()>offset)break;
+            ++i;
+        }
+        if(i==end || mappings_[iova_order_[i]].iova-a->iova>=offset+bytes) {*out=a->iova+offset;return kIOReturnSuccess;}
+        const Mapping &m=mappings_[iova_order_[i]];
+        offset=m.iova-a->iova+m.memory->bytes();
     }
 }
 IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
@@ -274,18 +286,22 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
         !memory->bytes() || !memory->spanCount() || !(permissions&ArmSmmu4KRead) || (permissions&~15u) ||
         writeback>1 || (shareability!=2 && shareability!=3))return kIOReturnBadArgument;
     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
-    if((iova&4095) || iova<a->iova || iova-a->iova>=a->bytes || memory->bytes()>a->bytes-(iova-a->iova))
+    if(((iova|memory->bytes())&4095) || iova<a->iova || iova-a->iova>=a->bytes || memory->bytes()>a->bytes-(iova-a->iova))
         return kIOReturnBadArgument;
     /* The null guard and the GMEM window are never mapped (ARCHITECTURE 4.6.2). */
     if(forbidden(iova,memory->bytes()))return kIOReturnBadArgument;
     /* Memory the GPU may only read is never mapped writable; the scanout is never mapped write-back. */
     if((memory->readOnly() && (permissions&ArmSmmu4KWrite)) || (memory->scanout() && writeback))return kIOReturnBadArgument;
-    if(objects_>=NativeAdrenoVmMaxObjects || memory->spanCount()>capacity_-spanCount())return kIOReturnNoResources;
+    if(objects_>=NativeAdrenoVmMaxObjects || memory->spanCount()>scratch_capacity_)return kIOReturnNoResources;
     {
-        /* ranges_ is sorted by address: only the first range not wholly below iova can overlap (native addresses may end at 2^64,
-         * so ends are compared as last bytes). A walk over every range cost each map a pass over 52609 of them (i567). */
-        const size_t i=rangeAt(iova);
-        if(i<spanCount() && ranges_[i].iova<=iova+(memory->bytes()-1))return kIOReturnBusy;
+        const size_t leaves=regions_[upper].state->tables.leaf_pages;
+        if(leaves>a->config.leaf_budget || memory->bytes()/4096>a->config.leaf_budget-leaves)return kIOReturnNoResources;
+    }
+    {
+        /* iova_order_ is sorted by address: only the first live mapping not wholly below iova can overlap (native addresses
+         * may end at 2^64, so ends are compared as last bytes). O(log M) over objects instead of a flat span array. */
+        const size_t i=objectAt(iova);
+        if(i<iova_count_ && mappings_[iova_order_[i]].iova<=iova+(memory->bytes()-1))return kIOReturnBusy;
     }
     if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
     uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
@@ -301,49 +317,44 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     if(offset!=memory->bytes())return kIOReturnBadArgument;
     /* Only another cache/shareability/privilege class can conflict. Reuse the
      * arena's caller-owned temporary alias scratch before the table transaction
-     * uses it. Index the smaller side and query the other in O(log n); neither
-     * the resource spans nor the actual page tables are modified here. */
-    /* exclusive (exclusivePages): no mapped range can alias these pages in conflict, so the pass over every other class's ranges is
-     * not needed. i568: this pass and the table transaction's walked every one of about 50000 ranges on each map, 0.6 ms of its 0.66. */
+     * uses it. Index memory->spans() once and query every other-class mapped
+     * object's spans in O(log n); neither resource spans nor page tables mutate here. */
     if(exclusive)return kIOReturnSuccess;
-    const unsigned mine=aliasClass(permissions,writeback,shareability);
-    const size_t other=spanCount()-class_spans_[mine&15];
+    const unsigned mine=aliasClass(permissions,writeback,shareability)&15;
+    const size_t other=spanCount()-class_spans_[mine];
     if(!other)return kIOReturnSuccess;
-    const bool indexNew=memory->spanCount()<=other;
-    const size_t smaller=indexNew?memory->spanCount():other;
+    const size_t nnew=memory->spanCount();
+    const NativeAdrenoPhysicalSpan *nspans=memory->spans();
     uint32_t *order=a->alias_scratch;
-    if(order && smaller<=a->alias_scratch_entries) {
-        if(indexNew) {
-            for(size_t i=0;i<smaller;++i)order[i]=(uint32_t)i;
-            NativeAdrenoPhysicalIndex index(memory->spans(),order,smaller);
-            for(size_t i=0;i<spanCount();++i) {
-                const auto &r=ranges_[i];
-                if(aliasClass(r.permissions,r.writeback,r.shareability)!=mine && index.overlaps(r.physical,r.bytes))return kIOReturnBadArgument;
-            }
-        } else {
-            size_t n=0;
-            for(size_t i=0;i<spanCount();++i)
-                if(aliasClass(ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability)!=mine)order[n++]=(uint32_t)i;
-            NativeAdrenoPhysicalIndex index(ranges_,order,n);
-            for(size_t j=0;j<memory->spanCount();++j)
-                if(index.overlaps(memory->spans()[j].physical,memory->spans()[j].bytes))return kIOReturnBadArgument;
+    if(other>32 && order && nnew<=a->alias_scratch_entries) {
+        for(size_t i=0;i<nnew;++i)order[i]=(uint32_t)i;
+        NativeAdrenoPhysicalIndex index(nspans,order,nnew);
+        for(size_t i=0;i<iova_count_;++i) {
+            const Mapping &m=mappings_[iova_order_[i]];
+            if((aliasClass(m.permissions,m.writeback,m.shareability)&15)==mine)continue;
+            const NativeAdrenoPhysicalSpan *ms=m.memory->spans();
+            const size_t mn=m.memory->spanCount();
+            for(size_t s=0;s<mn;++s)
+                if(index.overlaps(ms[s].physical,ms[s].bytes))return kIOReturnBadArgument;
         }
         return kIOReturnSuccess;
     }
-    /* Small/unconfigured callers retain the conservative allocation-free path. */
-    for(size_t i=0;i<spanCount();++i) {
-        const ArmSmmu4KRange &r=ranges_[i];
-        if(aliasClass(r.permissions,r.writeback,r.shareability)==mine)continue;
-        for(size_t j=0;j<memory->spanCount();++j)
-            if(overlap(memory->spans()[j].physical,memory->spans()[j].bytes,r.physical,r.bytes))return kIOReturnBadArgument;
+    /* Small other-class set or unconfigured scratch: conservative allocation-free pairwise check. */
+    for(size_t i=0;i<iova_count_;++i) {
+        const Mapping &m=mappings_[iova_order_[i]];
+        if((aliasClass(m.permissions,m.writeback,m.shareability)&15)==mine)continue;
+        const NativeAdrenoPhysicalSpan *ms=m.memory->spans();
+        const size_t mn=m.memory->spanCount();
+        for(size_t s=0;s<mn;++s)
+            for(size_t j=0;j<nnew;++j)
+                if(overlap(nspans[j].physical,nspans[j].bytes,ms[s].physical,ms[s].bytes))return kIOReturnBadArgument;
     }
     return kIOReturnSuccess;
 }
 /* Whether no mapped range can alias memory's pages with another cache/shareability/privilege class. A buffer this driver allocated
  * owns its pages until its unmap has completed (the free waits for it). An import (a user range, usually an IOSurface, which any
  * process may import again) can alias only another import or a range of driver memory it covers: it is exclusive when every mapped
- * import has its class and none of its pages lies in the BO pool or in a mapped scattered buffer. i568: about 100 surface imports of
- * 5000-6000 spans each, every one checked against every other range. */
+ * import has its class and none of its pages lies in the BO pool or in a mapped scattered buffer. */
 bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cls) const
 {
     if(!memory->imported() && !memory->scanout())return true;
@@ -353,9 +364,9 @@ bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cl
     const auto *spans=memory->spans();const size_t n=memory->spanCount();
     if(pool)for(size_t j=0;j<n;++j)if(overlap(spans[j].physical,spans[j].bytes,pool,poolBytes))return false;
     size_t pairs=0;
-    for(size_t i=0;i<high_;++i) {
-        const Mapping &m=mappings_[i];
-        if(!m.memory || m.memory->imported() || m.memory->scanout() || m.memory->pooled())continue;
+    for(size_t i=0;i<iova_count_;++i) {
+        const Mapping &m=mappings_[iova_order_[i]];
+        if(m.memory->imported() || m.memory->scanout() || m.memory->pooled())continue;
         const size_t mn=m.memory->spanCount();
         if(mn>(size_t)65536/(n?n:1) || (pairs+=mn*n)>(size_t)1<<20)return false;   /* too many to compare: the full check */
         for(size_t a=0;a<mn;++a)for(size_t b=0;b<n;++b)
@@ -372,38 +383,35 @@ const NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle) const
     const Mapping *m=&mappings_[slot];
     return m->handle==handle && m->memory?m:nullptr;
 }
-/* The first range whose last byte is at or past iova (spanCount() when none). */
-size_t NativeAdrenoVm::rangeAt(uint64_t iova) const
+/* The first live mapping in iova_order_ whose last byte is at or past iova (iova_count_ when none). */
+size_t NativeAdrenoVm::objectAt(uint64_t iova) const
 {
-    size_t low=0,high=spanCount();
+    size_t low=0,high=iova_count_;
     while(low<high) {
         const size_t mid=low+(high-low)/2;
-        if(ranges_[mid].iova+(ranges_[mid].bytes-1)<iova)low=mid+1;else high=mid;
+        const Mapping &m=mappings_[iova_order_[mid]];
+        if(m.iova+(m.memory->bytes()-1)<iova)low=mid+1;else high=mid;
     }
     return low;
 }
-/* The n ranges just past the table's end (one mapping's spans, consecutive in IOVA and all in one gap) take their sorted place. */
-void NativeAdrenoVm::insert(size_t n,unsigned upper)
+/* Insert a live mapping's slot into iova_order_ in O(M) (~1.6 KiB memmove in L1 vs ~9.2 MiB flat span array). */
+void NativeAdrenoVm::insertObject(uint32_t slot,size_t spans,unsigned upper,unsigned cls)
 {
-    const size_t count=spanCount();
-    for(size_t i=0;i<n;++i)++class_spans_[aliasClass(ranges_[count+i].permissions,ranges_[count+i].writeback,ranges_[count+i].shareability)&15];
-    const size_t at=rangeAt(ranges_[count].iova);
-    /* With room for a copy of the new ranges past them, one memmove opens the gap (the three reversals moved every later range twice). */
-    if(capacity_-count-n>=n) {
-        memcpy(ranges_+count+n,ranges_+count,n*sizeof(*ranges_));
-        memmove(ranges_+at+n,ranges_+at,(count-at)*sizeof(*ranges_));
-        memcpy(ranges_+at,ranges_+count+n,n*sizeof(*ranges_));
-    } else {
-        reverse(ranges_+at,ranges_+count);reverse(ranges_+count,ranges_+count+n);reverse(ranges_+at,ranges_+count+n);
-    }
-    if(upper)upper_count_+=n;else lower_count_+=n;
+    const size_t at=objectAt(mappings_[slot].iova);
+    if(at<iova_count_)memmove(iova_order_+at+1,iova_order_+at,(iova_count_-at)*sizeof(*iova_order_));
+    iova_order_[at]=slot;
+    ++iova_count_;
+    if(upper)upper_count_+=spans;
+    else {lower_count_+=spans;++lower_objects_;}
+    class_spans_[cls&15]+=spans;
 }
-void NativeAdrenoVm::erase(size_t at,size_t n,unsigned upper)
+void NativeAdrenoVm::eraseObjectAt(size_t at,size_t spans,unsigned upper,unsigned cls)
 {
-    const size_t count=spanCount();
-    for(size_t i=0;i<n;++i)--class_spans_[aliasClass(ranges_[at+i].permissions,ranges_[at+i].writeback,ranges_[at+i].shareability)&15];
-    memmove(ranges_+at,ranges_+at+n,(count-at-n)*sizeof(*ranges_));
-    if(upper)upper_count_-=n;else lower_count_-=n;
+    if(at+1<iova_count_)memmove(iova_order_+at,iova_order_+at+1,(iova_count_-at-1)*sizeof(*iova_order_));
+    --iova_count_;
+    if(upper)upper_count_-=spans;
+    else {lower_count_-=spans;--lower_objects_;}
+    class_spans_[cls&15]-=spans;
 }
 void NativeAdrenoVm::linkMaintained(Mapping &m)
 {
@@ -460,22 +468,21 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
         if(checked)return fail(ArmSmmu4KIoError);
     }
     clock.lap(0,2);
-    /* Every span in one table transaction, staged in the table's free tail (preflight checked the room). */
+    /* Every span of this BO in one table transaction, staged in scratch_ (preflight checked spans <= scratch_capacity_). */
     const size_t spans=record->spans;
-    ArmSmmu4KRange *changes=ranges_+spanCount();
+    ArmSmmu4KRange *changes=scratch_;
     for(size_t i=0;i<spans;++i) {
         const auto &span=memory->spans()[i];
         changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
     }
-    ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
-    /* preflight checked a map that is not exclusive against every other class's range of both regions, the alias rule of the table
-     * transaction's own pass (same classes, same overlap), so that pass would sort them all again for the same answer, under this
-     * lock, which every submission waits for (upstream Adreno740 a087fca: 3.56 ms a map, 79% of all map time). pagani-gpu-kopt bit 2. */
-    const ArmSmmu4KStatus status=exclusive || NativeAdrenoKoptOn(NativeAdrenoKoptAliasOnce)?
-        ArmSmmu4KLiveMapContextBatchExclusive(&io_,bank_,context_,lower.arena?&lower:nullptr,
-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
-        ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
+    /* verifyAndSeed() audited both empty regions at attach() and seeded generation >= 1 (whole == 0).
+     * preflight() already verified IOVA non-overlap against iova_order_ and physical-alias safety across all
+     * mapped objects of both regions; ArmSmmu4KLiveMapContextBatchExclusive still verifies every hardware PTE
+     * leaf is zero before writing and matches descriptor() after writing, with O(1) expected(nullptr, 0, va). */
+    if(!regions_[upper].state->generation && (upper?upper_count_:lower_count_))return fail(ArmSmmu4KStateMismatch);
+    ArmSmmu4KLiveRegion lower=region(0,nullptr,0),high=region(1,nullptr,0);ArmSmmu4KLiveResult update;
+    const ArmSmmu4KStatus status=ArmSmmu4KLiveMapContextBatchExclusive(&io_,bank_,context_,
+        lower.arena?&lower:nullptr,high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update);
     if(status)return fail(status);
     /* The programmer's sync_after_map (A830Smmu, annibale profile): once the leaves are published, one invalidation of the
      * bank's ASID and its TLBSYNC, which A830Smmu's I/O sends as TLBIASID + TLBSYNC = 1. A sync that does not complete within
@@ -486,7 +493,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
         if(sync)return fail(sync);
     }
     clock.lap(0,3);
-    insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
+    insertObject(uint32_t(record-mappings_),spans,upper,cls);record->mapped_spans=spans;result_.completed_spans=spans;
     if(memory->imported() || memory->scanout())import_spans_[cls]+=spans;
     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,memory->bytes());
@@ -540,14 +547,20 @@ IOReturn NativeAdrenoVm::mapClient(NativeAdrenoMemory *memory,uint64_t iova,unsi
     attributes(*memory,permissions,writeback,shareability,&wb,&sh);
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
-    /* The render server's reserve (NativeAdrenoVmRenderReserve*): another client's mapping must leave this much of both tables. */
+    /* The render server's reserve (NativeAdrenoVmRenderReserve*): another client's mapping must leave this many
+     * object records and hardware page-table leaf pages free for backboardd. */
     if(keep_objects && objects_+1+keep_objects>NativeAdrenoVmMaxObjects) {
         native_adreno_vm_reserve_refused[0]=native_adreno_vm_reserve_refused[0]+1;
         return kIOReturnNoResources;
     }
-    if(keep_spans && memory->spanCount()+keep_spans>capacity_-spanCount()) {
-        native_adreno_vm_reserve_refused[1]=native_adreno_vm_reserve_refused[1]+1;
-        return kIOReturnNoResources;
+    if(keep_spans) {
+        const size_t budget=regions_[0].arena?regions_[0].arena->config.leaf_budget:0;
+        const size_t used=regions_[0].state?regions_[0].state->tables.leaf_pages:0;
+        const size_t pages=memory->bytes()/4096;
+        if(budget<used || pages+keep_spans>budget-used) {
+            native_adreno_vm_reserve_refused[1]=native_adreno_vm_reserve_refused[1]+1;
+            return kIOReturnNoResources;
+        }
     }
     return mapLocked(memory,0,iova,permissions,wb,sh,handle);
 }
@@ -588,33 +601,39 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle,bool *needs_retire)
             return fail(ArmSmmu4KIoError);
     }
     clock.lap(1,2);
-    /* The mapping's spans are consecutive in the table; unmap them in one transaction. */
+    /* Stage this mapping's spans into scratch_ and pass them as both before and changes for this region
+     * (generation >= 1 so whole == 0, spans <= leaf_pages, expected() binary-searches only these spans in L1/L2,
+     * and verify_changed() verifies every hardware PTE leaf before and after clearing). */
     const size_t spans=record->spans;
-    const size_t at=rangeAt(record->iova);
-    if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
+    if(!spans || spans>scratch_capacity_ || spans!=record->memory->spanCount())return fail(ArmSmmu4KStateMismatch);
+    const uint32_t slot=uint32_t(record-mappings_);
+    const size_t at=objectAt(record->iova);
+    if(at>=iova_count_ || iova_order_[at]!=slot)return fail(ArmSmmu4KStateMismatch);
+    ArmSmmu4KRange *changes=scratch_;
     for(size_t i=0;i<spans;++i) {
         const auto &span=record->memory->spans()[i];
-        const ArmSmmu4KRange &r=ranges_[at+i];
-        if(r.iova!=record->iova+span.offset || r.physical!=span.physical || r.bytes!=span.bytes ||
-            r.permissions!=record->permissions || r.writeback!=record->writeback || r.shareability!=record->shareability)
-            return fail(ArmSmmu4KStateMismatch);
+        changes[i]={record->iova+span.offset,span.physical,span.bytes,record->permissions,record->writeback,record->shareability};
     }
-    ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
+    if(!regions_[upper].state->generation)return fail(ArmSmmu4KStateMismatch);
+    ArmSmmu4KLiveRegion lower=region(0,upper?nullptr:changes,upper?0:spans);
+    ArmSmmu4KLiveRegion high=region(1,upper?changes:nullptr,upper?spans:0);
+    ArmSmmu4KLiveResult update;
     native_adreno_trace_stage=12;
     /* Leaves cleared and published, then <= 512 pages by TLBIVAL (one 64-bit store each) or TLBIASID, one TLBSYNC: the pages may
      * be freed only once that sync completed (the kit returns after it). */
     const ArmSmmu4KStatus status=ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
-        high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
+        high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,0,budget_,&update);
     native_adreno_trace_stage=13;
     if(status)return fail(status);
     clock.lap(1,3);
-    erase(at,spans,upper);record->mapped_spans=0;result_.completed_spans=spans;
+    const unsigned cls=aliasClass(record->permissions,record->writeback,record->shareability)&15;
+    eraseObjectAt(at,spans,upper,cls);record->mapped_spans=0;result_.completed_spans=spans;
     native_adreno_trace_stage=14;
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
     if(record->memory->imported() || record->memory->scanout())
-        import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+        import_spans_[cls]-=spans;
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
         native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
@@ -623,7 +642,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle,bool *needs_retire)
     }
     unlinkMaintained(*record);
     index_.erase(record->handle);
-    const size_t slot=(size_t)(record-mappings_);if(slot<free_hint_)free_hint_=slot;
+    if(slot<free_hint_)free_hint_=slot;
     __atomic_store_n(&bytes_,bytes_-record->memory->bytes(),__ATOMIC_RELAXED);
     *record=Mapping{};--objects_;
     while(high_ && !mappings_[high_-1].memory)--high_;result_.complete=true;return kIOReturnSuccess;
@@ -855,15 +874,12 @@ uint64_t NativeAdrenoVm::handleAt(uint64_t iova) const
 {
     if(!attached_ || !mappings_)return 0;
     VM_LOCKED;
-    if(!mappings_)return 0;
-    /* ranges_ is sorted by address: the range over iova names the mapping (its spans are consecutive). */
-    const size_t i=rangeAt(iova);
-    if(i>=spanCount() || ranges_[i].iova>iova)return 0;
-    for(size_t j=0;j<high_;++j) {
-        const Mapping &m=mappings_[j];
-        if(m.memory && iova>=m.iova && iova-m.iova<m.memory->bytes())return m.handle;
-    }
-    return 0;
+    if(!mappings_ || !iova_order_)return 0;
+    /* iova_order_ is sorted by address: only the first live mapping not wholly below iova can contain it. */
+    const size_t i=objectAt(iova);
+    if(i>=iova_count_)return 0;
+    const Mapping &m=mappings_[iova_order_[i]];
+    return iova>=m.iova && iova-m.iova<m.memory->bytes()?m.handle:0;
 }
 IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
 {

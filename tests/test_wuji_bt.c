@@ -694,13 +694,36 @@ static void test_wifi_coex_wait_fsm(void) {
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-start-fail err=-5 nw_stage=0(err=0)\r\n"));
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-imsi-arm err=-5 nw_stage=0(err=0)\r\n"));
 
-	/* Single-attempt clean boot schedule (115200 baud on attempt 0; zero extra BT_EN pulses) */
+	/* Default auto-retry schedule: 3200000 (51.2MHz/div1 LOW_SVS) -> 3000000 -> 115200 */
 	uint32_t rb = 0U, rbo = 999U;
-	assert(wuji_bt_auto_retry_plan(0U, &rb, &rbo) && rb == 115200U && rbo == 0U);
-	assert(wuji_bt_auto_retry_plan(1U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
-	assert(wuji_bt_auto_retry_plan(2U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
-	assert(!wuji_bt_auto_retry_plan(3U, &rb, &rbo) && rb == 0U && rbo == 0U);
-	assert(!wuji_bt_auto_retry_plan(99U, NULL, NULL));
+	assert(wuji_bt_auto_retry_plan(0U, 0U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 0U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 0U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+	assert(!wuji_bt_auto_retry_plan(3U, 0U, &rb, &rbo) && rb == 0U && rbo == 0U);
+	assert(!wuji_bt_auto_retry_plan(99U, 0U, NULL, NULL));
+
+	/* Unsupported req_baud falls back to default 3200000 -> 3000000 -> 115200 */
+	assert(wuji_bt_auto_retry_plan(0U, 9600U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 9600U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 9600U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+
+	/* Explicit wuji-bt-baud overrides: req_baud first, then monotonic fallbacks */
+	assert(wuji_bt_auto_retry_plan(0U, 4000000U, &rb, &rbo) && rb == 4000000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 4000000U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 4000000U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+
+	assert(wuji_bt_auto_retry_plan(0U, 3000000U, &rb, &rbo) && rb == 3000000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 3000000U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 3000000U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+
+	assert(wuji_bt_auto_retry_plan(0U, 2000000U, &rb, &rbo) && rb == 2000000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 2000000U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 2000000U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+
+	assert(wuji_bt_auto_retry_plan(0U, 115200U, &rb, &rbo) && rb == 115200U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 115200U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 115200U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+	assert(!wuji_bt_auto_retry_plan(3U, 115200U, &rb, &rbo) && rb == 0U && rbo == 0U);
 
 	printf("[PASS] test_wifi_coex_wait_fsm\n");
 }
@@ -838,6 +861,36 @@ static void test_hci_tx_filter(void) {
 	printf("[PASS] test_hci_tx_filter (0x2001 BLE 5.x mask + 0x200B/0x2041 coex + streaming H4)\n");
 }
 
+/* ---- 9. IBS Keep-Awake SLEEP_IND (0xFE) Suppression ---- */
+
+static void test_ibs_sleep_suppression(void) {
+	const uint8_t sleep_ind[1] = { WUJI_BT_IBS_SLEEP_IND };
+	const uint8_t wake_ind[1]  = { WUJI_BT_IBS_WAKE_IND };
+	const uint8_t wake_ack[1]  = { WUJI_BT_IBS_WAKE_ACK };
+	const uint8_t two_sleep[2] = { WUJI_BT_IBS_SLEEP_IND, WUJI_BT_IBS_SLEEP_IND };
+	const uint8_t h4_reset[4]  = { 0x01U, 0x03U, 0x0CU, 0x00U };
+	const uint8_t h4_fe_hdr[4] = { WUJI_BT_IBS_SLEEP_IND, 0x03U, 0x0CU, 0x00U };
+
+	/* Only 1-byte 0xFE with keep_awake && ready_powered is suppressed */
+	assert(wuji_bt_should_suppress_ibs_sleep(true, true, sleep_ind, 1U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(false, true, sleep_ind, 1U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, false, sleep_ind, 1U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(false, false, sleep_ind, 1U));
+
+	/* NULL / empty / multi-byte buffers never suppressed */
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, NULL, 1U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, sleep_ind, 0U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, two_sleep, sizeof(two_sleep)));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, h4_reset, sizeof(h4_reset)));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, h4_fe_hdr, sizeof(h4_fe_hdr)));
+
+	/* 0xFD (WAKE_IND) and 0xFC (WAKE_ACK) never suppressed */
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, wake_ind, 1U));
+	assert(!wuji_bt_should_suppress_ibs_sleep(true, true, wake_ack, 1U));
+
+	printf("[PASS] test_ibs_sleep_suppression\n");
+}
+
 int main(void) {
 	test_gcc_52018_arbiter();
 	test_wcn_power_refcount();
@@ -849,6 +902,7 @@ int main(void) {
 	test_console_bt_cmd();
 	test_wifi_coex_wait_fsm();
 	test_hci_tx_filter();
+	test_ibs_sleep_suppression();
 	printf("test_wuji_bt: ALL PASSED\n");
 	return 0;
 }

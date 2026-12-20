@@ -397,9 +397,9 @@ int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t ou
 int executeOpsLocked(const struct wuji_wcn_pwr_ops &ops) {
 	if (ops.noop) return 0;
 
-	if (ops.enable_shared) {
-		(void)spmiConfigureGpioLocked(0U, WUJI_SPMI_SLEEP_CLK_PPID, 0U, 0U, true);
-	}
+	/* NOTE: Do NOT write pmk8850@0 gpio3 (SPMI bus 0, PPID 0x0BA): dtbo_35_wuji.dts
+	 * shows pmk8850@0 gpio3 (0x0BA) is lcm_therm_default (display thermistor), whereas
+	 * SM8850 WCN7860 32.768 kHz SLEEP_CLK is hardware-routed without SPMI GPIO muxing. */
 	if (ops.hold_bt_en_low) {
 		(void)spmiConfigureGpioLocked(1U, WUJI_SPMI_BT_EN_PPID, 1U, 0x00U, false);
 	}

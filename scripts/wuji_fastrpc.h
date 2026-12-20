@@ -18,6 +18,11 @@
  *   - adsp_listener_init2:      handle=3, sc=0x03000000 (method 3)
  *   - adsp_listener_next2:      handle=3, sc=0x04020200 (method 4, 2 in, 2 out)
  *   - adsp_listener_get_in_bufs2:handle=3, sc=0x05010200 (method 5, 1 in, 2 out)
+ *   - adsp_listener1_init2:     handle=7, sc=0x05000000 (method 5, multidomain)
+ *   - adsp_listener1_next2:     handle=7, sc=0x06020200 (method 6, 2 in, 2 out)
+ *   - adsp_listener1_get_in_bufs2:handle=7, sc=0x07010200 (method 7, 1 in, 2 out)
+ *   - remotectl1_open1:         handle=8, sc=0x02020200 (method 2, 2 in, 2 out)
+ *   - adsp_default_listener1_reg:handle=opened, sc=0x02000000 (method 2)
  *   - apps_std_skel:            handle=1, methods 0..30 + extended M31 (0x1f=stat, 0x20=ftrunc, 0x21=frename)
  *
  * Pure freestanding C11, -mgeneral-regs-only, zero FP/SIMD, ASan+UBSan tested.
@@ -45,7 +50,9 @@ extern "C" {
 #define WUJI_FASTRPC_HDL_REMOTECTL   0U
 #define WUJI_FASTRPC_HDL_INIT        1U /* Forward INIT_ATTACH; Reverse apps_std */
 #define WUJI_FASTRPC_HDL_APPS_STD    1U
-#define WUJI_FASTRPC_HDL_LISTENER    3U /* adsp_listener */
+#define WUJI_FASTRPC_HDL_LISTENER    3U /* legacy adsp_listener */
+#define WUJI_FRPC_HDL_LISTENER1      7U /* multidomain adsp_listener1 */
+#define WUJI_FRPC_HDL_REMOTECTL1     8U /* multidomain remotectl1 */
 
 /* FastRPC scalar packing (matches Qualcomm remote.h REMOTE_SCALARS_MAKEX) */
 #define WUJI_FRPC_SCALARS_MAKE(method, nin, nout) \
@@ -59,9 +66,19 @@ extern "C" {
 #define WUJI_FRPC_SC_REMOTECTL_OPEN  WUJI_FRPC_SCALARS_MAKE(0U, 2U, 2U) /* 0x00020200 */
 #define WUJI_FRPC_SC_REMOTECTL_CLOSE WUJI_FRPC_SCALARS_MAKE(1U, 1U, 2U) /* 0x01010200 */
 #define WUJI_FRPC_SC_DEF_LISTENER_RG WUJI_FRPC_SCALARS_MAKE(0U, 0U, 0U) /* 0x00000000 */
-#define WUJI_FRPC_SC_LISTENER_INIT2  WUJI_FRPC_SCALARS_MAKE(3U, 0U, 0U) /* 0x03000000 */
-#define WUJI_FRPC_SC_LISTENER_NEXT2  WUJI_FRPC_SCALARS_MAKE(4U, 2U, 2U) /* 0x04020200 */
-#define WUJI_FRPC_SC_LISTENER_GETIN2 WUJI_FRPC_SCALARS_MAKE(5U, 1U, 2U) /* 0x05010200 */
+#define WUJI_FRPC_SC_LISTENER_INIT2    WUJI_FRPC_SCALARS_MAKE(3U, 0U, 0U) /* 0x03000000 */
+#define WUJI_FRPC_SC_LISTENER_NEXT2    WUJI_FRPC_SCALARS_MAKE(4U, 2U, 2U) /* 0x04020200 */
+#define WUJI_FRPC_SC_LISTENER_GETIN2   WUJI_FRPC_SCALARS_MAKE(5U, 1U, 2U) /* 0x05010200 */
+
+/* Multidomain adsp_listener1 (hdl=7) & remotectl1 (hdl=8) scalars (libsdsprpc.so + libadsp_default_listener.so) */
+#define WUJI_FRPC_SC_LISTENER1_INIT2   WUJI_FRPC_SCALARS_MAKE(5U, 0U, 0U) /* 0x05000000 */
+#define WUJI_FRPC_SC_LISTENER1_NEXT2   WUJI_FRPC_SCALARS_MAKE(6U, 2U, 2U) /* 0x06020200 */
+#define WUJI_FRPC_SC_LISTENER1_GETIN2  WUJI_FRPC_SCALARS_MAKE(7U, 1U, 2U) /* 0x07010200 */
+#define WUJI_FRPC_SC_REMOTECTL1_OPEN1  WUJI_FRPC_SCALARS_MAKE(2U, 2U, 2U) /* 0x02020200 */
+#define WUJI_FRPC_SC_REMOTECTL1_CLOSE1 WUJI_FRPC_SCALARS_MAKE(3U, 1U, 2U) /* 0x03010200 */
+#define WUJI_FRPC_SC_DEF_LISTENER1_REG WUJI_FRPC_SCALARS_MAKE(2U, 0U, 0U) /* 0x02000000 */
+
+#define WUJI_FRPC_AEE_EINTERRUPTED     0x2E
 
 /* Arena layout inside 2 MiB SMMU WC arena (0x10000000..0x10200000) */
 #define WUJI_FRPC_META_OFF           0x00000000U /* 4 KiB metadata header */
@@ -149,6 +166,8 @@ struct wuji_fastrpc {
 	wuji_fastrpc_xchg_fn xchg;
 	void                *xchg_ctx;
 	struct wuji_sscfs   *fs;
+	bool                 use_listener1;
+	uint32_t             def_listener_hdl;
 	/* Diagnostics */
 	uint32_t             calls_ok;
 	uint32_t             calls_err;

@@ -742,15 +742,28 @@ wuji_bt_wifi_status_is_terminal(const char *status_line)
 }
 
 bool
+wuji_bt_should_suppress_ibs_sleep(bool keep_awake,
+                                  bool ready_powered,
+                                  const uint8_t *buf,
+                                  size_t len)
+{
+	return keep_awake && ready_powered && buf != NULL &&
+	       len == 1U && buf[0] == WUJI_BT_IBS_SLEEP_IND;
+}
+
+static bool
+bt_baud_supported(uint32_t baud)
+{
+	return baud == 115200U || baud == 2000000U || baud == 3000000U ||
+	       baud == 3200000U || baud == 4000000U;
+}
+
+bool
 wuji_bt_auto_retry_plan(uint32_t consec_fails,
+                        uint32_t req_baud,
                         uint32_t *baud_out,
                         uint32_t *backoff_ms_out)
 {
-	static const uint32_t kBauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
-		WUJI_BT_SAFE_BOOT_BAUD, /* 115200: proven clean 1-attempt boot, zero extra BT_EN pulses */
-		WUJI_BT_SAFE_BOOT_BAUD,
-		WUJI_BT_SAFE_BOOT_BAUD,
-	};
 	static const uint32_t kBackoffMs[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
 		0U,
 		2000U,
@@ -761,7 +774,17 @@ wuji_bt_auto_retry_plan(uint32_t consec_fails,
 		if (backoff_ms_out) *backoff_ms_out = 0U;
 		return false;
 	}
-	if (baud_out) *baud_out = kBauds[consec_fails];
+	uint32_t bauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
+		WUJI_BT_OPER_BAUD, /* 3200000: 51.2 MHz / div=1 LOW_SVS (gcc-canoe.ko, brhbtnv20.bin TAG 17=0x11) */
+		3000000U,          /* 3000000: 48.0 MHz / div=1 LOW_SVS */
+		WUJI_BT_BOOT_BAUD, /*  115200: 7.3728 MHz / div=4 LOW_SVS */
+	};
+	if (bt_baud_supported(req_baud)) {
+		bauds[0] = req_baud;
+		bauds[1] = (req_baud > 3000000U) ? 3000000U : WUJI_BT_BOOT_BAUD;
+		bauds[2] = WUJI_BT_BOOT_BAUD;
+	}
+	if (baud_out) *baud_out = bauds[consec_fails];
 	if (backoff_ms_out) *backoff_ms_out = kBackoffMs[consec_fails];
 	return true;
 }

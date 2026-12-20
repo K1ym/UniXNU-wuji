@@ -10,5 +10,7 @@ typedef int32_t IOReturn;
 #define kIOReturnTimeout     ((IOReturn)-536870186)
 #define kIOReturnUnsupported ((IOReturn)-536870201)
 #define kIOReturnNoMemory    ((IOReturn)-536870211)
+#define kIOReturnNoResources ((IOReturn)-536870210)
+#define kIOReturnIOError     ((IOReturn)-536870198)
 #define kIOReturnNotResponding ((IOReturn)-536870163)
 #endif

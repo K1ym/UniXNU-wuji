@@ -31,6 +31,7 @@ extern "C" void native_legacy_gpu_complete(void *display, int status);
 extern "C" uint32_t wuji_te_delay_us_for_phase(uint32_t phase_us, uint32_t window_us);
 extern "C" void wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks);
 extern "C" void native_keystore_probe(void);
+extern "C" void wuji_software_aes_probe(void);
 extern "C" void wuji_input_schedule_probe(void);
 extern "C" void wuji_usb_cdc_schedule_probe(void);
 extern "C" void wuji_usb_xdci_schedule_probe(void);
@@ -917,6 +918,7 @@ void
 native_legacy_display_late_probe(void)
 {
 	native_keystore_probe();
+	wuji_software_aes_probe();
 	wuji_input_schedule_probe();
 	wuji_usb_xdci_schedule_probe();
 	wuji_usb_cdc_schedule_probe();

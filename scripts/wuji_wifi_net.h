@@ -26,6 +26,27 @@ extern "C" {
 #define WUJI_WIFI_CAP_NAMED_SCAN        22U
 #define WUJI_WIFI_CAP_SCAN_DONE_EVENT   46U
 
+/* Apple80211 PHY mode bitmask (APPLE80211_MODE_*) */
+#define WUJI_APPLE80211_MODE_AUTO       0x0001U
+#define WUJI_APPLE80211_MODE_11A        0x0002U
+#define WUJI_APPLE80211_MODE_11B        0x0004U
+#define WUJI_APPLE80211_MODE_11G        0x0008U
+#define WUJI_APPLE80211_MODE_11N        0x0010U
+#define WUJI_APPLE80211_MODE_11AC       0x0080U
+#define WUJI_APPLE80211_MODE_11AX       0x0100U
+#define WUJI_APPLE80211_MODE_11BE       0x0200U
+#define WUJI_APPLE80211_SUPPORTED_MODES 0x039FU
+
+/* Apple80211 channel flags (APPLE80211_C_FLAG_*) */
+#define WUJI_APPLE80211_C_FLAG_20MHZ    0x0002U
+#define WUJI_APPLE80211_C_FLAG_40MHZ    0x0004U
+#define WUJI_APPLE80211_C_FLAG_2GHZ     0x0008U
+#define WUJI_APPLE80211_C_FLAG_5GHZ     0x0010U
+#define WUJI_APPLE80211_C_FLAG_ACTIVE   0x0080U
+#define WUJI_APPLE80211_C_FLAG_80MHZ    0x0400U
+#define WUJI_APPLE80211_C_FLAG_160MHZ   0x0800U
+#define WUJI_APPLE80211_C_FLAG_6GHZ     0x2000U
+
 #define WUJI_WIFI_SCAN_RESULT_BYTES     0x8E8U
 #define WUJI_WIFI_SCAN_ELEMENTS_OFF     0x8CU
 #define WUJI_WIFI_SCAN_ELEMENTS_BYTES   2048U
@@ -236,14 +257,60 @@ static inline uint32_t wuji_wifi_rd_u32(const uint8_t *p) {
 
 static inline void wuji_wifi_caps_fill(uint8_t caps[WUJI_WIFI_CAPS_BYTES]) {
 	static const uint8_t kBits[] = {
-		2, 3, 6, 9, 10, 14, 17, 19,
+		1, 2, 3, 6, 9, 10, 13, 14, 17, 18, 19,
 		WUJI_WIFI_CAP_NAMED_SCAN,
-		WUJI_WIFI_CAP_SCAN_DONE_EVENT
+		WUJI_WIFI_CAP_SCAN_DONE_EVENT,
+		48, 49, 75, 76
 	};
 	memset(caps, 0, WUJI_WIFI_CAPS_BYTES);
 	for (size_t i = 0; i < sizeof(kBits); ++i) {
 		caps[kBits[i] / 8U] |= (uint8_t)(1U << (kBits[i] % 8U));
 	}
+}
+
+static inline uint32_t wuji_wifi_apple_phy_mode(uint8_t phy_mode, uint16_t freq_mhz) {
+	switch (phy_mode) {
+	case 1U: return WUJI_APPLE80211_MODE_11A;  /* NW_PHY_11A  */
+	case 2U: return WUJI_APPLE80211_MODE_11B;  /* NW_PHY_11B  */
+	case 3U: return WUJI_APPLE80211_MODE_11G;  /* NW_PHY_11G  */
+	case 4U: return WUJI_APPLE80211_MODE_11N;  /* NW_PHY_11N  */
+	case 5U: return WUJI_APPLE80211_MODE_11AC; /* NW_PHY_11AC */
+	case 6U: return WUJI_APPLE80211_MODE_11AX; /* NW_PHY_11AX */
+	case 7U: return WUJI_APPLE80211_MODE_11BE; /* NW_PHY_11BE */
+	default: break;
+	}
+	if (freq_mhz >= 5935U) return WUJI_APPLE80211_MODE_11AX;
+	if (freq_mhz >= 4900U) return WUJI_APPLE80211_MODE_11A;
+	if (freq_mhz >= 2400U) return WUJI_APPLE80211_MODE_11G;
+	return 0U;
+}
+
+static inline uint32_t wuji_wifi_channel_number(uint16_t mhz) {
+	if (mhz == 2484U) return 14U;
+	if (mhz >= 2412U && mhz <= 2472U) return (uint32_t)(mhz - 2407U) / 5U;
+	if (mhz >= 5005U && mhz < 5935U) return (uint32_t)(mhz - 5000U) / 5U;
+	if (mhz == 5935U) return 2U;
+	if (mhz >= 5955U && mhz <= 7115U) return (uint32_t)(mhz - 5950U) / 5U;
+	return 0U;
+}
+
+static inline uint32_t wuji_wifi_channel_flags(uint16_t mhz, uint8_t bw_code) {
+	uint32_t band = 0U;
+	if (mhz >= 5935U) band = WUJI_APPLE80211_C_FLAG_6GHZ;
+	else if (mhz >= 4900U) band = WUJI_APPLE80211_C_FLAG_5GHZ;
+	else if (mhz >= 2400U) band = WUJI_APPLE80211_C_FLAG_2GHZ;
+	else return 0U;
+
+	uint32_t bw = WUJI_APPLE80211_C_FLAG_20MHZ;
+	switch (bw_code) {
+	case 1U: bw = WUJI_APPLE80211_C_FLAG_20MHZ;  break; /* NW_BW_20  */
+	case 2U: bw = WUJI_APPLE80211_C_FLAG_40MHZ;  break; /* NW_BW_40  */
+	case 3U: bw = WUJI_APPLE80211_C_FLAG_80MHZ;  break; /* NW_BW_80  */
+	case 4U: bw = WUJI_APPLE80211_C_FLAG_160MHZ; break; /* NW_BW_160 */
+	case 5U: bw = WUJI_APPLE80211_C_FLAG_160MHZ; break; /* NW_BW_320 */
+	default: break;
+	}
+	return band | bw;
 }
 
 static inline int wuji_wifi_scan_multiple_parse(const uint8_t *req, size_t size,
@@ -280,12 +347,17 @@ static inline void wuji_wifi_scan_multiple_target(const struct wuji_wifi_scan_mu
 }
 
 static inline uint32_t wuji_wifi_channel_to_mhz(uint32_t ch, uint32_t flags) {
-	if (flags & 0x08U) {
+	if (flags & WUJI_APPLE80211_C_FLAG_6GHZ) {
+		if (ch == 2U) return 5935U;
+		if (ch >= 1U && ch <= 233U) return 5950U + ch * 5U;
+		return 0U;
+	}
+	if (flags & WUJI_APPLE80211_C_FLAG_2GHZ) {
 		if (ch >= 1U && ch <= 13U) return 2407U + ch * 5U;
 		if (ch == 14U) return 2484U;
 		return 0U;
 	}
-	if (flags & 0x10U) {
+	if (flags & WUJI_APPLE80211_C_FLAG_5GHZ) {
 		if (ch >= 36U && ch <= 177U) return 5000U + ch * 5U;
 		return 0U;
 	}

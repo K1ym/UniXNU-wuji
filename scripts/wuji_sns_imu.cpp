@@ -476,9 +476,11 @@ fastrpcXchg(void *ctx, const struct wuji_fastrpc_msg *msg, int32_t *dsp_retval)
 		return -EIO;
 	}
 
-	/* adsp_listener_next2 blocks indefinitely until DSP requests a file; others timeout in 5 s */
-	const uint32_t timeoutMs = (msg->handle == WUJI_FASTRPC_HDL_LISTENER &&
-	                            msg->sc == WUJI_FRPC_SC_LISTENER_NEXT2) ? (60U * 1000U) : 5000U;
+	/* adsp_listener[1]_next2 blocks indefinitely until DSP requests a file; others timeout in 5 s */
+	const bool isListenerNext2 =
+	    (msg->handle == WUJI_FRPC_HDL_LISTENER1 && msg->sc == WUJI_FRPC_SC_LISTENER1_NEXT2) ||
+	    (msg->handle == WUJI_FASTRPC_HDL_LISTENER && msg->sc == WUJI_FRPC_SC_LISTENER_NEXT2);
+	const uint32_t timeoutMs = isListenerNext2 ? (60U * 1000U) : 5000U;
 	uint64_t deadline = 0ULL;
 	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
 
@@ -709,7 +711,7 @@ fastrpcThread(void *arg, wait_result_t)
 	__atomic_store_n(&rt->stage, kSnsFrpcAttach, __ATOMIC_RELEASE);
 	wuji_boot_log("wuji: sns: FastRPC INIT_ATTACH(PD=2) ok (try=%u)\r\n", attachAttempt);
 
-	/* Stock libadsprpc.so order: adsp_listener_init2 FIRST, then adsp_default_listener_register */
+	/* Stock libadsprpc.so order: adsp_listener[1]_init2 FIRST, then adsp_default_listener[1]_register */
 	rc = wuji_fastrpc_listener_init2(&rt->rpc, &rv);
 	rt->lastInit2Rv = rv;
 	if (rc != 0 || rv != 0) {
@@ -717,6 +719,9 @@ fastrpcThread(void *arg, wait_result_t)
 		wuji_boot_log("wuji: sns: FastRPC listener init2 failed rc=%d rv=0x%x\r\n", rc, (unsigned)rv);
 		return;
 	}
+	wuji_boot_log("wuji: sns: FastRPC %s (hdl=%u) init2 ok\r\n",
+	              rt->rpc.use_listener1 ? "adsp_listener1" : "adsp_listener",
+	              rt->rpc.use_listener1 ? WUJI_FRPC_HDL_LISTENER1 : WUJI_FASTRPC_HDL_LISTENER);
 	rc = wuji_fastrpc_register_default_listener(&rt->rpc, &rv);
 	if (rc != 0 || rv != 0) {
 		rt->lastErr = (rc != 0) ? rc : rv;
@@ -724,7 +729,10 @@ fastrpcThread(void *arg, wait_result_t)
 		return;
 	}
 	__atomic_store_n(&rt->stage, kSnsFrpcListen, __ATOMIC_RELEASE);
-	wuji_boot_log("wuji: sns: FastRPC sensor_pd listener active (SID=6 @ bit 56)\r\n");
+	wuji_boot_log("wuji: sns: FastRPC sensor_pd listener active (%s hdl=%u, def_listener_hdl=0x%x, SID=6 @ bit 56)\r\n",
+	              rt->rpc.use_listener1 ? "adsp_listener1" : "adsp_listener",
+	              rt->rpc.use_listener1 ? WUJI_FRPC_HDL_LISTENER1 : WUJI_FASTRPC_HDL_LISTENER,
+	              (unsigned)rt->rpc.def_listener_hdl);
 	/* Wake qmiSnsThread so it refreshes SUID queries once sensor_pd loads SSCPACK1 configs */
 	__atomic_store_n(&rt->qmiWake, 1U, __ATOMIC_RELEASE);
 	thread_wakeup((event_t)&rt->qmiWake);
@@ -739,13 +747,18 @@ fastrpcThread(void *arg, wait_result_t)
 		                                 rt->revOutBuf, prevOutLen,
 		                                 &ctx, &hdl, &sc,
 		                                 rt->revInBuf, WUJI_FRPC_INBUFS_MAX, &inLen, &rv);
+		if (rc == 0 && rv == WUJI_FRPC_AEE_EINTERRUPTED) {
+			/* libsdsprpc.so:54a30: AEE_EINTERRUPTED (0x2e) resets state and retries cleanly */
+			prevCtx = 0U; prevRes = -1; prevOutLen = 0U;
+			continue;
+		}
 		if (rc == -ETIMEDOUT) {
-			prevCtx = 0U; prevRes = 0; prevOutLen = 0U;
+			prevCtx = 0U; prevRes = -1; prevOutLen = 0U;
 			continue;
 		}
 		if (rc != 0 || rv != 0) {
 			IOSleep(100);
-			prevCtx = 0U; prevRes = 0; prevOutLen = 0U;
+			prevCtx = 0U; prevRes = -1; prevOutLen = 0U;
 			continue;
 		}
 		prevOutLen = 0U;

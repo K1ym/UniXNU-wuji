@@ -94,12 +94,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     if(!status) {
         step(VmAttach);
         NativeAdrenoVmRegion lower={&tables_,smmu_.arenaHandle(),smmu_.stateHandle()};
-        /* 262144 spans: 1 GiB of BOs even when every page is its own span. The Metal runtime pools its memory in blocks of up to 64 MiB,
-         * which XNU rarely finds physically contiguous; one scattered block is 16384 spans (int-070 ran out at 16384). 131072 until the
-         * windows of the 16 GiB table (2026-11-01): a heap of 448 MiB takes blocks of 16 MiB where 124 MiB took 4, and run 20261031-223924
-         * was already refusing mappings at 12 clients (vmr 37, records or ranges: the line did not tell them apart then), with 98304 spans
-         * left past the render server's reserve. */
-        status=vm_.attach(smmu_.binding(),&lower,nullptr,262144,262144);
+        /* Per-mapping batch scratch capacity: 131072 spans (512 MiB single scattered BO, 2x the 256 MiB ABI limit).
+         * Total live spans across the VM are bounded only by the SMMU arena's hardware leaf_budget (4,194,304 pages for 16 GiB). */
+        status=vm_.attach(smmu_.binding(),&lower,nullptr,131072,262144);
         /* The null guard and the GMEM window are never mapped (ARCHITECTURE 4.6.2). */
         if(!status)status=vm_.reserveWindow(0,GpuNullGuardBytes);
         if(!status)status=vm_.reserveWindow(GpuGmemIova,GpuGmemBytes);

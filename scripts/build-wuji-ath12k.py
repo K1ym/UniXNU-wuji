@@ -1204,6 +1204,243 @@ def apply_peach_patches(module: Path) -> list[str]:
         label="mac-hwreg-err-complete",
     )
     applied.append("12-peach-regd-completion-fix")
+
+    # 13. Wi-Fi 6/7 PHY mode, channel width, MCS/NSS telemetry, and 1024 B TLV-safe beacon/probe IEs:
+    #     - include/nw_abi.h: enum nw_phy_mode, enum nw_bw_code, status.{phy_mode,mcs,nss,bw_code},
+    #       nw_bss_info.ie[1024] (was 384 B, which truncated HE/EHT/RSN IEs on modern APs).
+    #     - dp_peer.c: also copy eht_gi & eht_ru_alloc in ath12k_dp_link_peer_get_sta_rate_info_stats().
+    #     - nw_mainline.{h,c}: nw_mainline_link_info_update(), clear new fields in clear_connection(),
+    #       TLV-boundary-safe IE copy in scan_snapshot(), and immediate nw_wifi_link_state() refresh
+    #       on NW_STA_UP transition before connect_done callback.
+    #     - nw_wifi.c: derive authoritative negotiated phy_mode & bw_code from peer->sta->deflink
+    #       (EHT->HE->VHT->HT->band fallback, IEEE80211_STA_RX_BW_20..320) plus arsta->peer_nss
+    #       fallback; use info.txrate for live rate/mcs/nss (and phy/bw fallback only if STA absent).
+    patch_once(
+        module / "include/nw_abi.h",
+        "  uint16_t ie_len; uint8_t ie[384];                  /* the information elements as the access point sent them */\n"
+        "};\n"
+        "enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };\n"
+        "enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };\n"
+        "struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; };",
+        "  uint16_t ie_len; uint8_t ie[1024];                 /* the information elements as the access point sent them */\n"
+        "};\n"
+        "enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };\n"
+        "enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };\n"
+        "enum nw_phy_mode { NW_PHY_NONE = 0, NW_PHY_11A = 1, NW_PHY_11B = 2, NW_PHY_11G = 3, NW_PHY_11N = 4, NW_PHY_11AC = 5, NW_PHY_11AX = 6, NW_PHY_11BE = 7 };\n"
+        "enum nw_bw_code { NW_BW_UNKNOWN = 0, NW_BW_20 = 1, NW_BW_40 = 2, NW_BW_80 = 3, NW_BW_160 = 4, NW_BW_320 = 5 };\n"
+        "struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; uint8_t phy_mode; uint8_t mcs; uint8_t nss; uint8_t bw_code; };",
+        marker="enum nw_phy_mode",
+        label="abi-phy-mode-ie-1024",
+    )
+    patch_once(
+        ath / "dp_peer.c",
+        "\tinfo->txrate.he_gi = link_peer->txrate.he_gi;\n"
+        "\tinfo->txrate.he_dcm = link_peer->txrate.he_dcm;\n"
+        "\tinfo->txrate.he_ru_alloc = link_peer->txrate.he_ru_alloc;\n"
+        "\tinfo->txrate.flags = link_peer->txrate.flags;\n",
+        "\tinfo->txrate.he_gi = link_peer->txrate.he_gi;\n"
+        "\tinfo->txrate.he_dcm = link_peer->txrate.he_dcm;\n"
+        "\tinfo->txrate.he_ru_alloc = link_peer->txrate.he_ru_alloc;\n"
+        "\tinfo->txrate.eht_gi = link_peer->txrate.eht_gi;\n"
+        "\tinfo->txrate.eht_ru_alloc = link_peer->txrate.eht_ru_alloc;\n"
+        "\tinfo->txrate.flags = link_peer->txrate.flags;\n",
+        marker="info->txrate.eht_gi = link_peer->txrate.eht_gi;",
+        label="dp-peer-eht-rate-info",
+    )
+    patch_once(
+        module / "src/nw_mainline.h",
+        "void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);\n",
+        "#include <stdint.h>\n"
+        "void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);\n"
+        "void nw_mainline_link_info_update(const uint8_t *bssid, uint32_t tx_rate_100kbps, uint8_t phy_mode, uint8_t mcs, uint8_t nss, uint8_t bw_code);\n",
+        marker="nw_mainline_link_info_update",
+        label="ml-h-link-info-update",
+    )
+    patch_once(
+        module / "src/nw_mainline.c",
+        "    out->ie_len = min_t(size_t, ies->len, sizeof(out->ie)); memcpy(out->ie, ies->data, out->ie_len);\n",
+        "    /* wuji-ie-tlv-boundary: copy up to sizeof(out->ie) stopping on a clean TLV boundary */\n"
+        "    size_t ie_copy = 0;\n"
+        "    if (ies->len <= sizeof(out->ie)) {\n"
+        "      ie_copy = ies->len;\n"
+        "    } else {\n"
+        "      size_t off = 0;\n"
+        "      while (off + 2 <= ies->len) {\n"
+        "        size_t elen = 2u + (size_t)ies->data[off + 1];\n"
+        "        if (off + elen > ies->len || off + elen > sizeof(out->ie)) break;\n"
+        "        off += elen;\n"
+        "      }\n"
+        "      ie_copy = off;\n"
+        "    }\n"
+        "    out->ie_len = (uint16_t)ie_copy;\n"
+        "    if (ie_copy) memcpy(out->ie, ies->data, ie_copy);\n",
+        marker="wuji-ie-tlv-boundary",
+        label="ml-c-ie-tlv-boundary",
+    )
+    patch_once(
+        module / "src/nw_mainline.c",
+        "static void clear_connection(unsigned state) {\n"
+        "  status.tx_rate_100kbps = 0;\n",
+        "static void clear_connection(unsigned state) {\n"
+        "  status.tx_rate_100kbps = 0;\n"
+        "  status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN; /* wuji-clear-phy */\n",
+        marker="wuji-clear-phy",
+        label="ml-c-clear-phy",
+    )
+    patch_once(
+        module / "src/nw_mainline.c",
+        "  case NW_CONTROL_SET_PORT:\n"
+        "    if (result && status.state != NW_STA_UP) {\n"
+        "      join_waiting = false;\n"
+        "      status.state = NW_STA_UP; status.result = NW_RES_OK;\n"
+        "      lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;\n"
+        "    }\n",
+        "  case NW_CONTROL_SET_PORT:\n"
+        "    if (result && status.state != NW_STA_UP) {\n"
+        "      join_waiting = false;\n"
+        "      status.state = NW_STA_UP; status.result = NW_RES_OK;\n"
+        "      lx_shared_spin_unlock(&boundary_lock);\n"
+        "      { char link_init[128]; nw_wifi_link_state(link_init, sizeof(link_init)); } /* wuji-sta-up-link-state */\n"
+        "      if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;\n"
+        "    }\n",
+        marker="wuji-sta-up-link-state",
+        label="ml-c-sta-up-link-state",
+    )
+    patch_once(
+        module / "src/nw_mainline.c",
+        "void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {\n"
+        "  lx_shared_spin_lock(&boundary_lock);\n"
+        "  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;\n"
+        "  lx_shared_spin_unlock(&boundary_lock);\n"
+        "}\n",
+        "void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {\n"
+        "  lx_shared_spin_lock(&boundary_lock);\n"
+        "  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;\n"
+        "  lx_shared_spin_unlock(&boundary_lock);\n"
+        "}\n"
+        "void nw_mainline_link_info_update(const uint8_t *bssid, uint32_t tx_rate_100kbps, uint8_t phy_mode, uint8_t mcs, uint8_t nss, uint8_t bw_code) {\n"
+        "  lx_shared_spin_lock(&boundary_lock);\n"
+        "  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {\n"
+        "    if (tx_rate_100kbps) { status.tx_rate_100kbps = tx_rate_100kbps; status.mcs = mcs; }\n"
+        "    if (phy_mode != NW_PHY_NONE) status.phy_mode = phy_mode;\n"
+        "    if (nss) status.nss = nss;\n"
+        "    if (bw_code != NW_BW_UNKNOWN) status.bw_code = bw_code;\n"
+        "  }\n"
+        "  lx_shared_spin_unlock(&boundary_lock);\n"
+        "}\n",
+        marker="void nw_mainline_link_info_update(",
+        label="ml-c-link-info-update",
+    )
+    patch_once(
+        module / "src/nw_wifi.c",
+        '#include "dp_cmn.h"\n',
+        '#include "dp_cmn.h"\n#include "dp_peer.h"\n',
+        marker='#include "dp_peer.h"',
+        label="nw-wifi-include-dp-peer",
+    )
+    patch_once(
+        module / "src/nw_wifi.c",
+        "void nw_wifi_link_state(char *text, int size) {\n"
+        "  struct nw_wifi_status state; nw_wifi_status_get(&state);\n"
+        "  text[0] = 0;\n"
+        "  if (!g_hw || state.state != NW_STA_UP) return;\n"
+        "  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n"
+        "  struct ath12k_dp_link_peer_rate_info info = {};\n"
+        "  ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);\n"
+        "  u32 rate = cfg80211_calculate_bitrate(&info.txrate);\n"
+        "  nw_mainline_rate_update(state.bssid, rate);\n"
+        "  if (info.rssi_comb) {\n"
+        "    int signal = (s8)info.rssi_comb;\n"
+        "    if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))\n"
+        "      signal += ath12k_pdev_get_noise_floor(ar);\n"
+        "    nw_mainline_signal_update(state.bssid, signal);\n"
+        "  }\n"
+        "  struct nw_wifi_status updated; nw_wifi_status_get(&updated);\n"
+        '  snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",\n'
+        "           state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,\n"
+        "           info.txrate.nss, info.txrate.bw, info.txrate.he_gi);\n"
+        "}\n",
+        "static uint8_t nw_bw_from_sta_rx_bw(enum ieee80211_sta_rx_bandwidth bw) {\n"
+        "  switch (bw) {\n"
+        "  case IEEE80211_STA_RX_BW_20:  return NW_BW_20;\n"
+        "  case IEEE80211_STA_RX_BW_40:  return NW_BW_40;\n"
+        "  case IEEE80211_STA_RX_BW_80:  return NW_BW_80;\n"
+        "  case IEEE80211_STA_RX_BW_160: return NW_BW_160;\n"
+        "  case IEEE80211_STA_RX_BW_320: return NW_BW_320;\n"
+        "  default: return NW_BW_UNKNOWN;\n"
+        "  }\n"
+        "}\n"
+        "static uint8_t nw_bw_from_rate_info(uint8_t bw) {\n"
+        "  switch (bw) {\n"
+        "  case RATE_INFO_BW_20:  return NW_BW_20;\n"
+        "  case RATE_INFO_BW_40:  return NW_BW_40;\n"
+        "  case RATE_INFO_BW_80:  return NW_BW_80;\n"
+        "  case RATE_INFO_BW_160: return NW_BW_160;\n"
+        "  case RATE_INFO_BW_320: return NW_BW_320;\n"
+        "  default: return NW_BW_UNKNOWN;\n"
+        "  }\n"
+        "}\n"
+        "static uint8_t nw_phy_from_rate_info(const struct rate_info *ri, uint32_t freq_mhz) {\n"
+        "  if (ri->flags & RATE_INFO_FLAGS_EHT_MCS) return NW_PHY_11BE;\n"
+        "  if (ri->flags & RATE_INFO_FLAGS_HE_MCS)  return NW_PHY_11AX;\n"
+        "  if (ri->flags & RATE_INFO_FLAGS_VHT_MCS) return NW_PHY_11AC;\n"
+        "  if (ri->flags & RATE_INFO_FLAGS_MCS)     return NW_PHY_11N;\n"
+        "  if (ri->legacy) return freq_mhz >= 4900u ? NW_PHY_11A : NW_PHY_11G;\n"
+        "  return NW_PHY_NONE;\n"
+        "}\n"
+        "void nw_wifi_link_state(char *text, int size) { /* wuji-sta-phy-bw-link-state */\n"
+        "  struct nw_wifi_status state; nw_wifi_status_get(&state);\n"
+        "  if (text && size > 0) text[0] = 0;\n"
+        "  if (!g_hw || state.state != NW_STA_UP) return;\n"
+        "  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n"
+        "  struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);\n"
+        "  struct ath12k_dp_link_peer_rate_info info = {};\n"
+        "  ath12k_dp_link_peer_get_sta_rate_info_stats(dp, state.bssid, &info);\n"
+        "  u32 rate = cfg80211_calculate_bitrate(&info.txrate);\n"
+        "  uint8_t phy_mode = NW_PHY_NONE, bw_code = NW_BW_UNKNOWN, sta_nss = 0;\n"
+        "  bool have_sta = false;\n"
+        "  rcu_read_lock();\n"
+        "  spin_lock_bh(&dp->dp_lock);\n"
+        "  struct ath12k_dp_link_peer *peer = ath12k_dp_link_peer_find_by_addr(dp, state.bssid);\n"
+        "  if (peer && peer->sta) {\n"
+        "    const struct ieee80211_link_sta *lsta = &peer->sta->deflink;\n"
+        "    have_sta = true;\n"
+        "    if (lsta->eht_cap.has_eht) phy_mode = NW_PHY_11BE;\n"
+        "    else if (lsta->he_cap.has_he) phy_mode = NW_PHY_11AX;\n"
+        "    else if (lsta->vht_cap.vht_supported) phy_mode = NW_PHY_11AC;\n"
+        "    else if (lsta->ht_cap.ht_supported) phy_mode = NW_PHY_11N;\n"
+        "    else phy_mode = state.freq_mhz >= 4900u ? NW_PHY_11A : NW_PHY_11G;\n"
+        "    bw_code = nw_bw_from_sta_rx_bw(lsta->bandwidth);\n"
+        "    struct ath12k_link_sta *arsta = ath12k_dp_link_peer_to_link_sta(ar->ab, peer);\n"
+        "    if (arsta && arsta->peer_nss) sta_nss = (uint8_t)arsta->peer_nss;\n"
+        "    else if (lsta->rx_nss) sta_nss = lsta->rx_nss;\n"
+        "  }\n"
+        "  spin_unlock_bh(&dp->dp_lock);\n"
+        "  rcu_read_unlock();\n"
+        "  if (!have_sta) {\n"
+        "    phy_mode = nw_phy_from_rate_info(&info.txrate, state.freq_mhz);\n"
+        "    if (info.txrate.flags || info.txrate.legacy)\n"
+        "      bw_code = nw_bw_from_rate_info(info.txrate.bw);\n"
+        "  }\n"
+        "  uint8_t nss = info.txrate.nss ? info.txrate.nss : sta_nss;\n"
+        "  nw_mainline_link_info_update(state.bssid, rate, phy_mode, info.txrate.mcs, nss, bw_code);\n"
+        "  if (info.rssi_comb) {\n"
+        "    int signal = (s8)info.rssi_comb;\n"
+        "    if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))\n"
+        "      signal += ath12k_pdev_get_noise_floor(ar);\n"
+        "    nw_mainline_signal_update(state.bssid, signal);\n"
+        "  }\n"
+        "  struct nw_wifi_status updated; nw_wifi_status_get(&updated);\n"
+        "  if (text && size > 0)\n"
+        '    snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps phy %u bw %u mcs %u nss %u flags %x gi %u",\n'
+        "             state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, updated.phy_mode, updated.bw_code,\n"
+        "             updated.mcs, updated.nss, info.txrate.flags,\n"
+        "             (info.txrate.flags & RATE_INFO_FLAGS_EHT_MCS) ? info.txrate.eht_gi : info.txrate.he_gi);\n"
+        "}\n",
+        marker="wuji-sta-phy-bw-link-state",
+        label="nw-wifi-sta-phy-bw-link-state",
+    )
+    applied.append("13-phy-mode-ie-1024")
     return applied
 
 

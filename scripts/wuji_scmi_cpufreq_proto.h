@@ -41,6 +41,10 @@ extern "C" {
 
 #define WUJI_SCMI_MAX_DOMAINS         2U   /* Domain 0: CPU 0..5 (Perf), Domain 1: CPU 6..7 (Prime) */
 #define WUJI_SCMI_MAX_OPPS            64U
+#define WUJI_CPUFREQ_NUM_CPUS         8U
+#define WUJI_CPUFREQ_DOM0_CPUS        6U
+#define WUJI_CPUFREQ_BUSY_MIN_PM      150U /* >= 15.0% busiest core starts schedutil demand scaling */
+#define WUJI_CPUFREQ_BUSY_HISPEED_PM  850U /* >= 85.0% busiest core jumps immediately to top OPP */
 
 struct wuji_scmi_shmem {
 	uint32_t reserved0;       /* +0x00 */
@@ -141,6 +145,7 @@ struct wuji_cpufreq_gov {
 	uint32_t cur_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t min_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t max_idx[WUJI_SCMI_MAX_DOMAINS];
+	uint16_t last_busy_pm[WUJI_SCMI_MAX_DOMAINS]; /* 0..1000 busiest-core utilization per cluster */
 	uint8_t  therm_tier;      /* 0=cool, 1=>=78C(<=75C), 2=>=84C(<=81C), 3=>=90C(<=86C) */
 	uint8_t  therm_pad[3];
 };
@@ -175,9 +180,23 @@ int      wuji_scmi_perf_describe_fc(const struct wuji_scmi_transport *tr, uint32
                                     int32_t *scmi_status_out);
 
 int32_t  wuji_tsens_decode_status(uint32_t raw_reg);
+void     wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
+                                           const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                           uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                           uint16_t busy_pm_out[WUJI_SCMI_MAX_DOMAINS]);
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
                                uint32_t num_domains);
+void     wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
+                                  const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
+                                  uint32_t num_domains,
+                                  uint64_t now_ms,
+                                  uint32_t touch_events,
+                                  uint32_t gpu_submits,
+                                  int32_t gpu_temp_dc,
+                                  uint32_t thermal_flags,
+                                  const uint16_t *cluster_busy_pm,
+                                  uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS]);
 void     wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
                                uint32_t num_domains,

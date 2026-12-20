@@ -6,7 +6,7 @@
  * Verified against stock dtbo_a_35.dts (fragment@46 cnss-peach & fragment@55 bt_peach):
  *   - 6 shared RPMh VRM rails: L2G_E0 (1800 mV), L3G_E0 (1200 mV), S1J_E1 (1000 mV),
  *     S2J_E1 (1000 mV), S7F_E0 (1340 mV), S8F_E0 (1960 mV) + vrm.wcal + C1A_E0 RFCLK
- *     + pmk8850@0 gpio3 sleep_clk (SPMI bus 0, PPID 0x0BA).
+ *     (32.768 kHz SLEEP_CLK is hardware-routed; pmk8850@0 gpio3 0x0BA is lcm_therm).
  *   - Wi-Fi only: L3K_E1 (1200 mV, vdd-wlan-ant-share) + QPC0 BCM.
  *   - BT only:    L6K_E1 (1800 mV, bt-ant-ldo, pmr735d_l6).
  *   - BT_EN:      pmh0104@9 gpio5 (SPMI bus 1, PPID 0x98C) — Wi-Fi holds BT_EN LOW
@@ -42,7 +42,7 @@ struct wuji_wcn_pwr_state {
 
 struct wuji_wcn_pwr_ops {
 	bool noop;
-	bool enable_shared;    /* Vote 6 shared rails + vrm.wcal + C1A_E0 + sleep_clk */
+	bool enable_shared;    /* Vote 6 shared rails + vrm.wcal + C1A_E0 */
 	bool disable_shared;   /* Drop 6 shared rails + vrm.wcal + C1A_E0 */
 	bool enable_wlan_ant;  /* Vote L3K_E1 + QPC0 BCM */
 	bool disable_wlan_ant; /* Drop L3K_E1 */

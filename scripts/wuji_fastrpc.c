@@ -147,7 +147,10 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 	const uint32_t pages_bytes = nbufs * (uint32_t)sizeof(struct wuji_fastrpc_phy_page);
 	const uint32_t meta_bytes  = rpra_bytes + ibuf_bytes + pages_bytes;
 	const uint32_t meta_total  = meta_bytes + WUJI_FRPC_META_TRAILER;
-	if (meta_total > WUJI_FRPC_META_PAGE_SZ || WUJI_FRPC_META_PAGE_SZ > WUJI_FRPC_ARGS_OFF) return -3;
+	if (meta_total < WUJI_FRPC_META_TRAILER || meta_total > WUJI_FRPC_META_PAGE_SZ ||
+	    WUJI_FRPC_META_PAGE_SZ > WUJI_FRPC_ARGS_OFF) {
+		return -3;
+	}
 
 	uint8_t *meta = rpc->arena_va + WUJI_FRPC_META_OFF;
 	/* Always zero the full 4 KiB metadata page (including 484B fdlist/crc/poll/perf trailer) */
@@ -194,8 +197,10 @@ wuji_fastrpc_invoke(struct wuji_fastrpc *rpc,
 	msg.ctx    = wuji_fastrpc_make_ctx(rpc->next_ctx_id++);
 	msg.handle = handle;
 	msg.sc     = sc;
-	msg.addr   = (nbufs > 0U) ? wuji_fastrpc_dsp_addr(rpc->arena_iova + WUJI_FRPC_META_OFF) : 0ULL;
-	msg.size   = (nbufs > 0U) ? (uint64_t)align4k(meta_total) : 0ULL;
+	/* Stock frpc-adsprpc.ko (0xc584, 0xd260): ALWAYS pass the zeroed 4 KiB metadata page
+	 * in msg.addr and msg.size even when nbufs == 0 (meta_total = 484 -> align4k = 4096). */
+	msg.addr   = wuji_fastrpc_dsp_addr(rpc->arena_iova + WUJI_FRPC_META_OFF);
+	msg.size   = (uint64_t)align4k(meta_total);
 
 #if defined(__aarch64__) && defined(KERNEL)
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -239,9 +244,9 @@ wuji_fastrpc_init_attach(struct wuji_fastrpc *rpc, int32_t *dsp_rv)
 	return wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_INIT, WUJI_FRPC_SC_INIT_ATTACH, bufs, 1U, dsp_rv);
 }
 
-int
-wuji_fastrpc_remotectl_open(struct wuji_fastrpc *rpc, const char *name,
-                            uint32_t *handle_out, int32_t *dsp_rv)
+static int
+remotectl_open_ex(struct wuji_fastrpc *rpc, uint32_t ctl_handle, uint32_t sc,
+                  const char *name, uint32_t *handle_out, int32_t *dsp_rv)
 {
 	if (!rpc || !name || !handle_out) return -1;
 	*handle_out = 0U;
@@ -262,7 +267,7 @@ wuji_fastrpc_remotectl_open(struct wuji_fastrpc *rpc, const char *name,
 		{ dlerr, (uint32_t)sizeof(dlerr) },
 	};
 	int32_t rv = -1;
-	int rc = wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_REMOTECTL, WUJI_FRPC_SC_REMOTECTL_OPEN, bufs, 4U, &rv);
+	int rc = wuji_fastrpc_invoke(rpc, ctl_handle, sc, bufs, 4U, &rv);
 	if (dsp_rv) *dsp_rv = rv;
 	if (rc == 0 && rv == 0) {
 		*handle_out = rd_le32(out0 + 0U);
@@ -270,8 +275,9 @@ wuji_fastrpc_remotectl_open(struct wuji_fastrpc *rpc, const char *name,
 	return rc;
 }
 
-int
-wuji_fastrpc_remotectl_close(struct wuji_fastrpc *rpc, uint32_t handle, int32_t *dsp_rv)
+static int
+remotectl_close_ex(struct wuji_fastrpc *rpc, uint32_t ctl_handle, uint32_t sc,
+                   uint32_t handle, int32_t *dsp_rv)
 {
 	if (!rpc) return -1;
 	uint8_t in0[8];
@@ -287,21 +293,64 @@ wuji_fastrpc_remotectl_close(struct wuji_fastrpc *rpc, uint32_t handle, int32_t 
 		{ out0, sizeof(out0) },
 		{ dlerr, (uint32_t)sizeof(dlerr) },
 	};
-	return wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_REMOTECTL, WUJI_FRPC_SC_REMOTECTL_CLOSE, bufs, 3U, dsp_rv);
+	return wuji_fastrpc_invoke(rpc, ctl_handle, sc, bufs, 3U, dsp_rv);
+}
+
+int
+wuji_fastrpc_remotectl_open(struct wuji_fastrpc *rpc, const char *name,
+                            uint32_t *handle_out, int32_t *dsp_rv)
+{
+	return remotectl_open_ex(rpc, WUJI_FASTRPC_HDL_REMOTECTL, WUJI_FRPC_SC_REMOTECTL_OPEN,
+	                         name, handle_out, dsp_rv);
+}
+
+int
+wuji_fastrpc_remotectl_close(struct wuji_fastrpc *rpc, uint32_t handle, int32_t *dsp_rv)
+{
+	return remotectl_close_ex(rpc, WUJI_FASTRPC_HDL_REMOTECTL, WUJI_FRPC_SC_REMOTECTL_CLOSE,
+	                          handle, dsp_rv);
 }
 
 int
 wuji_fastrpc_register_default_listener(struct wuji_fastrpc *rpc, int32_t *dsp_rv)
 {
+	if (!rpc) return -1;
+	static const char kDefListener1Uri[] =
+	    "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0";
+
+	/* Try multidomain remotectl1_open1 (hdl=8, sc=0x02020200) + register1 (sc=0x02000000) first */
 	uint32_t hdl = 0U;
 	int32_t rv = -1;
-	int rc = wuji_fastrpc_remotectl_open(rpc, "adsp_default_listener", &hdl, &rv);
+	int rc = remotectl_open_ex(rpc, WUJI_FRPC_HDL_REMOTECTL1, WUJI_FRPC_SC_REMOTECTL1_OPEN1,
+	                           kDefListener1Uri, &hdl, &rv);
+	if (rc == 0 && rv == 0) {
+		rc = wuji_fastrpc_invoke(rpc, hdl, WUJI_FRPC_SC_DEF_LISTENER1_REG, NULL, 0U, &rv);
+		if (rc == 0 && rv == 0) {
+			/* CRITICAL: keep hdl open for the lifetime of the listener thread! */
+			rpc->def_listener_hdl = hdl;
+			if (dsp_rv) *dsp_rv = rv;
+			return 0;
+		}
+		int32_t close_rv = 0;
+		(void)remotectl_close_ex(rpc, WUJI_FRPC_HDL_REMOTECTL1, WUJI_FRPC_SC_REMOTECTL1_CLOSE1,
+		                         hdl, &close_rv);
+	}
+
+	/* Fall back to legacy remotectl_open (hdl=0, sc=0x00020200) + register (sc=0x00000000) */
+	hdl = 0U;
+	rv = -1;
+	rc = wuji_fastrpc_remotectl_open(rpc, "adsp_default_listener", &hdl, &rv);
 	if (rc != 0 || rv != 0) {
 		if (dsp_rv) *dsp_rv = rv;
 		return rc;
 	}
 	rc = wuji_fastrpc_invoke(rpc, hdl, WUJI_FRPC_SC_DEF_LISTENER_RG, NULL, 0U, &rv);
 	if (dsp_rv) *dsp_rv = rv;
+	if (rc == 0 && rv == 0) {
+		/* CRITICAL: keep hdl open for the lifetime of the listener thread! */
+		rpc->def_listener_hdl = hdl;
+		return 0;
+	}
 	int32_t close_rv = 0;
 	(void)wuji_fastrpc_remotectl_close(rpc, hdl, &close_rv);
 	return rc;
@@ -310,6 +359,17 @@ wuji_fastrpc_register_default_listener(struct wuji_fastrpc *rpc, int32_t *dsp_rv
 int
 wuji_fastrpc_listener_init2(struct wuji_fastrpc *rpc, int32_t *dsp_rv)
 {
+	if (!rpc) return -1;
+	int32_t rv = -1;
+	/* Try multidomain adsp_listener1_init2 (hdl=7, sc=0x05000000) first */
+	int rc = wuji_fastrpc_invoke(rpc, WUJI_FRPC_HDL_LISTENER1, WUJI_FRPC_SC_LISTENER1_INIT2, NULL, 0U, &rv);
+	if (rc == 0 && rv == 0) {
+		rpc->use_listener1 = true;
+		if (dsp_rv) *dsp_rv = rv;
+		return 0;
+	}
+	/* Fall back to legacy adsp_listener_init2 (hdl=3, sc=0x03000000) */
+	rpc->use_listener1 = false;
 	return wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_LISTENER, WUJI_FRPC_SC_LISTENER_INIT2, NULL, 0U, dsp_rv);
 }
 
@@ -338,8 +398,10 @@ wuji_fastrpc_listener_next2(struct wuji_fastrpc *rpc,
 		{ out0, sizeof(out0) },
 		{ inbufs_dst, inbufs_cap },
 	};
+	const uint32_t hdl_req = rpc->use_listener1 ? WUJI_FRPC_HDL_LISTENER1 : WUJI_FASTRPC_HDL_LISTENER;
+	const uint32_t sc_req  = rpc->use_listener1 ? WUJI_FRPC_SC_LISTENER1_NEXT2 : WUJI_FRPC_SC_LISTENER_NEXT2;
 	int32_t rv = -1;
-	int rc = wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_LISTENER, WUJI_FRPC_SC_LISTENER_NEXT2, bufs, 4U, &rv);
+	int rc = wuji_fastrpc_invoke(rpc, hdl_req, sc_req, bufs, 4U, &rv);
 	if (dsp_rv) *dsp_rv = rv;
 	if (rc != 0 || rv != 0) return rc;
 
@@ -379,8 +441,10 @@ wuji_fastrpc_listener_get_in_bufs2(struct wuji_fastrpc *rpc,
 		{ out0, sizeof(out0) },
 		{ dst, len },
 	};
+	const uint32_t hdl_req = rpc->use_listener1 ? WUJI_FRPC_HDL_LISTENER1 : WUJI_FASTRPC_HDL_LISTENER;
+	const uint32_t sc_req  = rpc->use_listener1 ? WUJI_FRPC_SC_LISTENER1_GETIN2 : WUJI_FRPC_SC_LISTENER_GETIN2;
 	int32_t rv = -1;
-	int rc = wuji_fastrpc_invoke(rpc, WUJI_FASTRPC_HDL_LISTENER, WUJI_FRPC_SC_LISTENER_GETIN2, bufs, 3U, &rv);
+	int rc = wuji_fastrpc_invoke(rpc, hdl_req, sc_req, bufs, 3U, &rv);
 	if (dsp_rv) *dsp_rv = rv;
 	if (rc == 0 && rv == 0 && req_out) {
 		*req_out = rd_le32(out0);

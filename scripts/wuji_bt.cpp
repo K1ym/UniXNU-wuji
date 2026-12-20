@@ -185,6 +185,22 @@ struct WujiBtState {
 	uint16_t lastRxOp;
 	uint8_t  lastRxEvt;
 	uint8_t  lastRxStatus;
+
+	/* IBS keep-awake (default true; boot-arg wuji-bt-sleep=1 sets false) & post-READY wire trace */
+	bool     ibsKeepAwake;
+	bool     ready;
+	uint64_t ibsSleepSuppressed;
+	uint64_t rxWakeInd;
+	uint64_t rxWakeAck;
+	uint64_t rxSleepInd;
+	uint32_t wireTxLogCount;
+	uint32_t wireRxLogCount;
+	/* Lightweight H4 RX framer mirroring qbt_receive() for exact controller IBS byte accounting */
+	uint8_t  rxH4Type;
+	uint8_t  rxH4Hdr[4];
+	uint8_t  rxH4HdrLen;
+	uint8_t  rxH4HdrNeed;
+	uint32_t rxH4Body;
 };
 
 /* Tiny static __DATA footprint (~24 bytes total; WujiBtState is heap-allocated lazily). */
@@ -258,6 +274,11 @@ WujiBtState *getOrAllocState() {
 	if (st) return st;
 	WujiBtState *cand = static_cast<WujiBtState *>(IOMallocZeroData(sizeof(WujiBtState)));
 	if (!cand) return nullptr;
+	cand->ibsKeepAwake = true;
+	unsigned allowSleep = 0U;
+	if (PE_parse_boot_argn("wuji-bt-sleep", &allowSleep, sizeof(allowSleep)) && allowSleep != 0U) {
+		cand->ibsKeepAwake = false;
+	}
 	if (!__atomic_compare_exchange_n(&gBt, &st, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		IOFreeData(cand, sizeof(WujiBtState));
 		return st;
@@ -847,6 +868,75 @@ void serialIrq(void *ctx) {
 	if (st) qbt_geni_irq(&st->geni);
 }
 
+void resetRxH4Tracker(WujiBtState *st) {
+	if (!st) return;
+	st->rxH4Type    = 0U;
+	st->rxH4HdrLen  = 0U;
+	st->rxH4HdrNeed = 0U;
+	st->rxH4Body    = 0U;
+	memset(st->rxH4Hdr, 0, sizeof(st->rxH4Hdr));
+}
+
+void logWireTransfer(WujiBtState *st, const char *dir, uint32_t idx,
+                     const uint8_t *bytes, size_t n, size_t done, bool suppressed) {
+	char hex[16U * 3U + 1U];
+	const size_t show = (n < 16U) ? n : 16U;
+	size_t pos = 0U;
+	for (size_t i = 0U; i < show && pos + 3U < sizeof(hex); ++i) {
+		int r = snprintf(hex + pos, sizeof(hex) - pos, (i == 0U) ? "%02x" : " %02x", bytes[i]);
+		if (r <= 0) break;
+		pos += static_cast<size_t>(r);
+	}
+	hex[pos] = '\0';
+	const uint32_t gStatus = (st->uart.va && st->clocked) ? rd32(st->uart.va, 0x40U) : 0U;
+	IOLog("wuji: bt: wire-%s #%u len=%zu/%zu g_st=0x%x [%s]%s\r\n",
+	      dir, idx, done, n, gStatus, hex, suppressed ? " [SUP_SLEEP]" : "");
+}
+
+void trackRxIbsBytes(WujiBtState *st, const uint8_t *bytes, size_t len) {
+	size_t i = 0U;
+	while (i < len) {
+		if (st->rxH4HdrNeed == 0U && st->rxH4Body == 0U) {
+			const uint8_t b = bytes[i++];
+			if (b == WUJI_BT_IBS_WAKE_IND) {
+				st->rxWakeInd++;
+			} else if (b == WUJI_BT_IBS_WAKE_ACK) {
+				st->rxWakeAck++;
+			} else if (b == WUJI_BT_IBS_SLEEP_IND) {
+				st->rxSleepInd++;
+			} else if (b >= 2U && b <= 5U) {
+				st->rxH4Type    = b;
+				st->rxH4HdrLen  = 0U;
+				st->rxH4HdrNeed = (b == 4U) ? 2U : (b == 3U) ? 3U : 4U;
+			} else {
+				/* Mirrors qbt_receive(): skip remainder of buffer on malformed leading byte */
+				break;
+			}
+			continue;
+		}
+		if (st->rxH4HdrNeed > 0U) {
+			st->rxH4Hdr[st->rxH4HdrLen++] = bytes[i++];
+			if (--st->rxH4HdrNeed == 0U) {
+				const uint8_t t = st->rxH4Type;
+				if (t == 4U) {
+					st->rxH4Body = st->rxH4Hdr[1];
+				} else if (t == 3U) {
+					st->rxH4Body = st->rxH4Hdr[2];
+				} else {
+					uint32_t raw = static_cast<uint32_t>(st->rxH4Hdr[2]) |
+					               (static_cast<uint32_t>(st->rxH4Hdr[3]) << 8);
+					st->rxH4Body = raw & ((t == 5U) ? 0x3FFFU : 0xFFFFU);
+				}
+			}
+			continue;
+		}
+		size_t skip = len - i;
+		if (skip > st->rxH4Body) skip = st->rxH4Body;
+		i += skip;
+		st->rxH4Body -= static_cast<uint32_t>(skip);
+	}
+}
+
 size_t geniRxCb(void *ctx, const uint8_t *bytes, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st || !bytes || n == 0U) return 0U;
@@ -870,7 +960,14 @@ size_t geniRxCb(void *ctx, const uint8_t *bytes, size_t n) {
 		return n;
 	}
 	st->rxSequence += n;
-	return st->core ? qbt_receive(st->core, bytes, n) : n;
+	size_t taken = st->core ? qbt_receive(st->core, bytes, n) : n;
+	if (taken > 0U) {
+		trackRxIbsBytes(st, bytes, taken);
+		if (st->ready && st->wireRxLogCount < 24U) {
+			logWireTransfer(st, "rx", ++st->wireRxLogCount, bytes, n, taken, false);
+		}
+	}
+	return taken;
 }
 
 int txFilterEmitCb(void *ctx, const uint8_t *bytes, size_t n) {
@@ -952,7 +1049,19 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 
 size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
-	return qbt_geni_write(&st->geni, p, n);
+	if (!st) return 0U;
+	if (wuji_bt_should_suppress_ibs_sleep(st->ibsKeepAwake, !st->stage1Only && st->powered, p, n)) {
+		st->ibsSleepSuppressed++;
+		if (st->ready && st->wireTxLogCount < 24U) {
+			logWireTransfer(st, "tx", ++st->wireTxLogCount, p, n, 1U, true);
+		}
+		return 1U;
+	}
+	size_t sent = qbt_geni_write(&st->geni, p, n);
+	if (sent > 0U && st->ready && st->wireTxLogCount < 24U) {
+		logWireTransfer(st, "tx", ++st->wireTxLogCount, p, n, sent, false);
+	}
+	return sent;
 }
 
 bool coreUartDrainedCb(void *ctx) {
@@ -1274,6 +1383,8 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	st->powered    = false;
 	st->stage1Only = false;
 	st->gated      = false;
+	st->ready      = false;
+	resetRxH4Tracker(st);
 	__atomic_store_n(&st->rxWake, 0U, __ATOMIC_RELEASE);
 
 	int released = wuji_wcn_power_put(WUJI_WCN_BT);
@@ -1373,7 +1484,7 @@ void logBootFailureTelemetry(WujiBtState *st, const char *tag, int rc,
 /* ---- Hardware Bring-Up (Stage 1 or Full Stage 2/3) ---- */
 
 int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
-                    uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD) {
+                    uint32_t targetBaud = WUJI_BT_OPER_BAUD) {
 	if (st->powered) {
 		if (st->stage1Only == stage1Only) return 0;
 		(void)powerOffInternal(st, "mode-switch");
@@ -1402,6 +1513,10 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	st->powered    = true;
 	st->stage1Only = stage1Only;
 	st->gated      = true;
+	st->ready      = false;
+	st->wireTxLogCount = 0U;
+	st->wireRxLogCount = 0U;
+	resetRxH4Tracker(st);
 	wlog("wuji: bt: wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
 	     wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
 
@@ -1522,9 +1637,13 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	/* Advertise WUJI_BT_OPER_BAUD (3200000) to Skywalk UART.SK so bluetoothd TIOCSETA
 	 * matches /arm-io/bluetooth transport-speed regardless of physical UART baud. */
 	qbt_transport_power_result(true, 0, info.firmware, WUJI_BT_OPER_BAUD);
+	st->ready          = true;
+	st->wireTxLogCount = 0U;
+	st->wireRxLogCount = 0U;
 	setStage(st, "READY", 0);
-	wlog("wuji: bt: qbt-boot-ok READY uart=%u sk=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
-	     info.baud, WUJI_BT_OPER_BAUD, info.product, info.soc, info.rom, info.patch,
+	wlog("wuji: bt: qbt-boot-ok READY uart=%u sk=%u keep=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
+	     info.baud, WUJI_BT_OPER_BAUD, st->ibsKeepAwake ? 1U : 0U,
+	     info.product, info.soc, info.rom, info.patch,
 	     info.firmware, wuji_wcn_power_owners());
 	return 0;
 }
@@ -1551,15 +1670,10 @@ int autoBringupWithFallback(WujiBtState *st) {
 		const uint32_t fails = __atomic_load_n(&st->consecBootFails, __ATOMIC_ACQUIRE);
 		uint32_t targetBaud = 0U;
 		uint32_t backoffMs  = 0U;
-		if (!wuji_bt_auto_retry_plan(fails, &targetBaud, &backoffMs)) {
+		unsigned reqBaud = 0U;
+		(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
+		if (!wuji_bt_auto_retry_plan(fails, reqBaud, &targetBaud, &backoffMs)) {
 			return lastRc;
-		}
-		if (fails == 0U) {
-			unsigned reqBaud = 0U;
-			if (PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud)) &&
-			    (reqBaud == 115200U || reqBaud == 3000000U || reqBaud == 3200000U || reqBaud == 4000000U)) {
-				targetBaud = reqBaud;
-			}
 		}
 
 		/* Stepped backoff between attempts (abort immediately if screen turns off or manual cmd arrives) */
@@ -1753,10 +1867,18 @@ void btWorkerThread(void *arg, wait_result_t) {
 			if (req == kReqStage1) {
 				rc = powerOnInternal(st, true, true);
 			} else if (req == kReqStage2) {
-				rc = powerOnInternal(st, false, false);
+				unsigned reqBaud = 0U;
+				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
+				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
+				rc = powerOnInternal(st, false, false, targetBaud);
 			} else if (req == kReqStage3) {
+				unsigned reqBaud = 0U;
+				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
+				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
 				(void)publishDtAndService(st);
-				rc = powerOnInternal(st, false, false);
+				rc = powerOnInternal(st, false, false, targetBaud);
 			} else if (req == kReqOff) {
 				rc = powerOffInternal(st, "cmd");
 				struct qbt_info info;
@@ -1974,7 +2096,7 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    "owners=0x%x rails=0x%02x smmu=%u/%u sw=%u fails=%u latch=%us\r\n"
 	    "          edl(prod=0x%x soc=0x%x rom=0x%x patch=0x%x) "
 	    "qbt(st=%u fw=%s tx=%llu rx=%llu irq=%llu dma_e=%llu line_e=%llu) lun4=%s(%u)\r\n"
-	    "          ibs(wi=%llu wa=%llu sl=%llu mal=%llu unm=%llu) "
+	    "          ibs(tx=%llu/%llu/%llu sup=%llu rx=%llu/%llu/%llu mal=%llu unm=%llu) "
 	    "hci(tx=%u rx=%u mask=%u coex=%u last=%04x/%02x disc=%u/%u/%u)\r\n",
 	    st->lastStage[0] ? st->lastStage : "idle", static_cast<int>(st->lastErr),
 	    st->powered ? 1U : 0U, st->gated ? 1U : 0U, st->clocked ? 1U : 0U,
@@ -1996,6 +2118,10 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    static_cast<unsigned long long>(stats.wake_ind),
 	    static_cast<unsigned long long>(stats.wake_ack),
 	    static_cast<unsigned long long>(stats.sleep_ind),
+	    static_cast<unsigned long long>(st->ibsSleepSuppressed),
+	    static_cast<unsigned long long>(st->rxWakeInd),
+	    static_cast<unsigned long long>(st->rxWakeAck),
+	    static_cast<unsigned long long>(st->rxSleepInd),
 	    static_cast<unsigned long long>(stats.malformed),
 	    static_cast<unsigned long long>(stats.unmatched_events),
 	    st->txFilter.cmds_seen, st->hciRxEvents,

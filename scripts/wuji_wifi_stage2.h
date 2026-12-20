@@ -84,11 +84,29 @@ struct nw_bss_info {
 	uint16_t caps, beacon_int;
 	uint32_t age_ms;
 	uint16_t ie_len;
-	uint8_t  ie[384];
+	uint8_t  ie[1024];
 };
 
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
+enum nw_phy_mode {
+	NW_PHY_NONE = 0,
+	NW_PHY_11A  = 1,
+	NW_PHY_11B  = 2,
+	NW_PHY_11G  = 3,
+	NW_PHY_11N  = 4,
+	NW_PHY_11AC = 5,
+	NW_PHY_11AX = 6,
+	NW_PHY_11BE = 7,
+};
+enum nw_bw_code {
+	NW_BW_UNKNOWN = 0,
+	NW_BW_20      = 1,
+	NW_BW_40      = 2,
+	NW_BW_80      = 3,
+	NW_BW_160     = 4,
+	NW_BW_320     = 5,
+};
 
 struct nw_wifi_status {
 	uint32_t state;
@@ -100,6 +118,10 @@ struct nw_wifi_status {
 	int8_t   signal_dbm;
 	uint8_t  mac[6];
 	uint32_t channels, tx_rate_100kbps;
+	uint8_t  phy_mode;
+	uint8_t  mcs;
+	uint8_t  nss;
+	uint8_t  bw_code;
 };
 
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);

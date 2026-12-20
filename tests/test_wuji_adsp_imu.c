@@ -543,9 +543,14 @@ test_sensors_smmu(void)
 /* 5. SM8850 FastRPC (SID_POS=56, CB_SID=6, PD=2) + SSCPACK1 + apps_std      */
 /* ========================================================================= */
 struct mock_frpc_dsp {
-	uint8_t               *arena;
+	uint8_t                *arena;
 	struct wuji_fastrpc_msg last_msg;
 	uint32_t                call_count;
+	bool                    reject_listener1;
+	bool                    reject_remotectl1;
+	bool                    fail_reg_invoke;
+	uint32_t                close_calls;
+	char                    last_open_uri[160];
 };
 
 static int
@@ -557,13 +562,21 @@ mock_frpc_xchg(void *ctx, const struct wuji_fastrpc_msg *msg, int32_t *dsp_retva
 	/* Verify SM8850 PD_SENSORS = 2 in ctx low 6 bits (frpc-adsprpc.ko 0xbb18..0xbb3c + 0xd23c..0xd258) */
 	assert((msg->ctx & 0x3FULL) == WUJI_FASTRPC_PD_SENSORS);
 	assert(((msg->ctx >> 6) & 0x3FFULL) == 1ULL);
-	if (msg->size > 0ULL) {
-		/* Verify SM8850 SID=6 at bit 56 (0x0600000010000000ULL)! */
-		assert((msg->addr >> 56) == WUJI_FASTRPC_CB_SID);
-		assert((msg->addr & 0xFFFFFFFFULL) == WUJI_SNS_IOVA_BASE);
-		const uint32_t nin  = WUJI_FRPC_SCALARS_INBUFS(msg->sc);
-		const uint32_t nout = WUJI_FRPC_SCALARS_OUTBUFS(msg->sc);
-		const uint32_t nbufs = nin + nout;
+	/* CRITICAL (frpc-adsprpc.ko 0xc584, 0xd260): ALWAYS pass 4 KiB metadata page even when nbufs == 0! */
+	assert(msg->addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
+	assert(msg->size == WUJI_FRPC_META_PAGE_SZ);
+	assert((msg->addr >> 56) == WUJI_FASTRPC_CB_SID);
+	assert((msg->addr & 0xFFFFFFFFULL) == WUJI_SNS_IOVA_BASE);
+
+	const uint32_t nin  = WUJI_FRPC_SCALARS_INBUFS(msg->sc);
+	const uint32_t nout = WUJI_FRPC_SCALARS_OUTBUFS(msg->sc);
+	const uint32_t nbufs = nin + nout;
+	if (nbufs == 0U) {
+		/* Verify full 4 KiB metadata page is zeroed before glink_send! */
+		for (uint32_t z = 0U; z < WUJI_FRPC_META_PAGE_SZ; ++z) {
+			assert(d->arena[z] == 0U);
+		}
+	} else {
 		const struct wuji_fastrpc_remote_buf *rpra = (const struct wuji_fastrpc_remote_buf *)d->arena;
 		const struct wuji_fastrpc_phy_page *pages = (const struct wuji_fastrpc_phy_page *)(
 			d->arena + nbufs * sizeof(struct wuji_fastrpc_remote_buf) +
@@ -577,12 +590,46 @@ mock_frpc_xchg(void *ctx, const struct wuji_fastrpc_msg *msg, int32_t *dsp_retva
 				assert((pages[i].addr & 0xFFFFFFFFULL) == rpra[i].pv);
 			}
 		}
-		/* Mock remotectl_open returning handle 0x42 */
+		/* Mock remotectl1_open1 (hdl=8, sc=0x02020200) -> handle 0x77 */
+		if (msg->handle == WUJI_FRPC_HDL_REMOTECTL1 && msg->sc == WUJI_FRPC_SC_REMOTECTL1_OPEN1) {
+			if (d->reject_remotectl1) {
+				*dsp_retval = 39; /* AEE_ENOSUCH */
+				return 0;
+			}
+			uint32_t in1_off = (uint32_t)(rpra[1].pv - WUJI_SNS_IOVA_BASE);
+			size_t copy_n = (rpra[1].len < sizeof(d->last_open_uri)) ? (size_t)rpra[1].len : (sizeof(d->last_open_uri) - 1U);
+			memcpy(d->last_open_uri, d->arena + in1_off, copy_n);
+			d->last_open_uri[copy_n] = '\0';
+			uint32_t out0_off = (uint32_t)(rpra[2].pv - WUJI_SNS_IOVA_BASE);
+			wr32_le(d->arena + out0_off + 0U, 0x77U);
+			wr32_le(d->arena + out0_off + 4U, 0U);
+		}
+		/* Mock remotectl_open (hdl=0, sc=0x00020200) -> handle 0x42 */
 		if (msg->handle == WUJI_FASTRPC_HDL_REMOTECTL && msg->sc == WUJI_FRPC_SC_REMOTECTL_OPEN) {
+			uint32_t in1_off = (uint32_t)(rpra[1].pv - WUJI_SNS_IOVA_BASE);
+			size_t copy_n = (rpra[1].len < sizeof(d->last_open_uri)) ? (size_t)rpra[1].len : (sizeof(d->last_open_uri) - 1U);
+			memcpy(d->last_open_uri, d->arena + in1_off, copy_n);
+			d->last_open_uri[copy_n] = '\0';
 			uint32_t out0_off = (uint32_t)(rpra[2].pv - WUJI_SNS_IOVA_BASE);
 			wr32_le(d->arena + out0_off + 0U, 0x42U);
 			wr32_le(d->arena + out0_off + 4U, 0U);
 		}
+		/* Track remotectl[1]_close calls */
+		if ((msg->handle == WUJI_FASTRPC_HDL_REMOTECTL && msg->sc == WUJI_FRPC_SC_REMOTECTL_CLOSE) ||
+		    (msg->handle == WUJI_FRPC_HDL_REMOTECTL1 && msg->sc == WUJI_FRPC_SC_REMOTECTL1_CLOSE1)) {
+			d->close_calls++;
+		}
+	}
+
+	if (msg->handle == WUJI_FRPC_HDL_LISTENER1 && msg->sc == WUJI_FRPC_SC_LISTENER1_INIT2 && d->reject_listener1) {
+		*dsp_retval = 20; /* AEE_EUNSUPPORTED */
+		return 0;
+	}
+	if (d->fail_reg_invoke &&
+	    ((msg->handle == 0x77U && msg->sc == WUJI_FRPC_SC_DEF_LISTENER1_REG) ||
+	     (msg->handle == 0x42U && msg->sc == WUJI_FRPC_SC_DEF_LISTENER_RG))) {
+		*dsp_retval = 1; /* AEE_EFAILED */
+		return 0;
 	}
 	*dsp_retval = 0;
 	return 0;
@@ -646,12 +693,14 @@ test_fastrpc_and_sscpack(void)
 	assert(fs != NULL);
 	assert(wuji_sscfs_init(fs, pack, sizeof(pack), overlay_pool, WUJI_SSCPACK_OVERLAY_POOL_SZ) == 0);
 
-	struct mock_frpc_dsp mdsp = { arena, { 0 }, 0U };
+	struct mock_frpc_dsp mdsp;
+	memset(&mdsp, 0, sizeof(mdsp));
+	mdsp.arena = arena;
 	struct wuji_fastrpc rpc;
 	assert(wuji_fastrpc_init(&rpc, arena, WUJI_SNS_IOVA_BASE, WUJI_SNS_IOVA_SIZE,
 	                         mock_frpc_xchg, &mdsp, fs) == 0);
 
-	/* Forward startup sequence matching stock frpc-adsprpc.ko + libadsprpc.so order */
+	/* Forward startup sequence matching stock frpc-adsprpc.ko + libsdsprpc.so order */
 	int32_t rv = -1;
 	assert(wuji_fastrpc_init_attach(&rpc, &rv) == 0 && rv == 0);
 	/* Binary-verified stock frpc-adsprpc.ko INIT_ATTACH wire check:
@@ -659,12 +708,84 @@ test_fastrpc_and_sscpack(void)
 	assert(mdsp.last_msg.handle == WUJI_FASTRPC_HDL_INIT);
 	assert(mdsp.last_msg.sc == WUJI_FRPC_SC_INIT_ATTACH && mdsp.last_msg.sc == 0x00010000U);
 	assert(mdsp.last_msg.pid == 0 && mdsp.last_msg.tid == WUJI_FASTRPC_CLIENT_ID);
+	assert(mdsp.last_msg.addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
 	assert(mdsp.last_msg.size == WUJI_FRPC_META_PAGE_SZ);
 	assert(rd32_le(arena + WUJI_FRPC_ARGS_OFF) == (uint32_t)WUJI_FASTRPC_CLIENT_ID);
 
+	/* Path A: Primary multidomain adsp_listener1 (hdl=7) + remotectl1 (hdl=8) */
+	memset(arena, 0xAA, WUJI_FRPC_META_PAGE_SZ); /* Dirty metadata page to prove zeroing */
 	assert(wuji_fastrpc_listener_init2(&rpc, &rv) == 0 && rv == 0);
-	assert(mdsp.last_msg.pid == WUJI_FASTRPC_CLIENT_ID && mdsp.last_msg.handle == WUJI_FASTRPC_HDL_LISTENER);
+	assert(rpc.use_listener1 == true);
+	assert(mdsp.last_msg.pid == WUJI_FASTRPC_CLIENT_ID);
+	assert(mdsp.last_msg.handle == WUJI_FRPC_HDL_LISTENER1 && mdsp.last_msg.handle == 7U);
+	assert(mdsp.last_msg.sc == WUJI_FRPC_SC_LISTENER1_INIT2 && mdsp.last_msg.sc == 0x05000000U);
+	assert(mdsp.last_msg.addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
+	assert(mdsp.last_msg.size == 4096ULL);
+
+	memset(arena, 0xBB, WUJI_FRPC_META_PAGE_SZ);
 	assert(wuji_fastrpc_register_default_listener(&rpc, &rv) == 0 && rv == 0);
+	assert(strcmp(mdsp.last_open_uri,
+	              "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0") == 0);
+	assert(rpc.def_listener_hdl == 0x77U);
+	assert(mdsp.close_calls == 0U); /* CRITICAL: def_listener_hdl MUST NOT be closed! */
+	assert(mdsp.last_msg.handle == 0x77U);
+	assert(mdsp.last_msg.sc == WUJI_FRPC_SC_DEF_LISTENER1_REG && mdsp.last_msg.sc == 0x02000000U);
+	assert(mdsp.last_msg.addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
+	assert(mdsp.last_msg.size == 4096ULL);
+
+	/* Verify adsp_listener1_next2 & get_in_bufs2 dispatch to hdl=7 */
+	uint32_t n_ctx = 0U, n_hdl = 0U, n_sc = 0U, n_inlen = 0U, g_req = 0U;
+	uint8_t tmp_in[64];
+	assert(wuji_fastrpc_listener_next2(&rpc, 0U, -1, NULL, 0U,
+	                                   &n_ctx, &n_hdl, &n_sc, tmp_in, sizeof(tmp_in), &n_inlen, &rv) == 0 && rv == 0);
+	assert(mdsp.last_msg.handle == WUJI_FRPC_HDL_LISTENER1 && mdsp.last_msg.sc == WUJI_FRPC_SC_LISTENER1_NEXT2);
+	assert(wuji_fastrpc_listener_get_in_bufs2(&rpc, 1U, 0U, tmp_in, sizeof(tmp_in), &g_req, &rv) == 0 && rv == 0);
+	assert(mdsp.last_msg.handle == WUJI_FRPC_HDL_LISTENER1 && mdsp.last_msg.sc == WUJI_FRPC_SC_LISTENER1_GETIN2);
+
+	/* Path B: Legacy adsp_listener (hdl=3) + remotectl (hdl=0) fallback */
+	struct mock_frpc_dsp mdsp_leg;
+	memset(&mdsp_leg, 0, sizeof(mdsp_leg));
+	mdsp_leg.arena = arena;
+	mdsp_leg.reject_listener1 = true;
+	mdsp_leg.reject_remotectl1 = true;
+	struct wuji_fastrpc rpc_leg;
+	assert(wuji_fastrpc_init(&rpc_leg, arena, WUJI_SNS_IOVA_BASE, WUJI_SNS_IOVA_SIZE,
+	                         mock_frpc_xchg, &mdsp_leg, fs) == 0);
+	memset(arena, 0xCC, WUJI_FRPC_META_PAGE_SZ);
+	assert(wuji_fastrpc_listener_init2(&rpc_leg, &rv) == 0 && rv == 0);
+	assert(rpc_leg.use_listener1 == false);
+	assert(mdsp_leg.last_msg.handle == WUJI_FASTRPC_HDL_LISTENER && mdsp_leg.last_msg.handle == 3U);
+	assert(mdsp_leg.last_msg.sc == WUJI_FRPC_SC_LISTENER_INIT2 && mdsp_leg.last_msg.sc == 0x03000000U);
+	assert(mdsp_leg.last_msg.addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
+	assert(mdsp_leg.last_msg.size == 4096ULL);
+
+	memset(arena, 0xDD, WUJI_FRPC_META_PAGE_SZ);
+	assert(wuji_fastrpc_register_default_listener(&rpc_leg, &rv) == 0 && rv == 0);
+	assert(strcmp(mdsp_leg.last_open_uri, "adsp_default_listener") == 0);
+	assert(rpc_leg.def_listener_hdl == 0x42U);
+	assert(mdsp_leg.close_calls == 0U); /* CRITICAL: legacy def_listener_hdl MUST NOT be closed! */
+	assert(mdsp_leg.last_msg.handle == 0x42U);
+	assert(mdsp_leg.last_msg.sc == WUJI_FRPC_SC_DEF_LISTENER_RG && mdsp_leg.last_msg.sc == 0x00000000U);
+	assert(mdsp_leg.last_msg.addr == wuji_fastrpc_dsp_addr(WUJI_SNS_IOVA_BASE));
+	assert(mdsp_leg.last_msg.size == 4096ULL);
+
+	assert(wuji_fastrpc_listener_next2(&rpc_leg, 0U, -1, NULL, 0U,
+	                                   &n_ctx, &n_hdl, &n_sc, tmp_in, sizeof(tmp_in), &n_inlen, &rv) == 0 && rv == 0);
+	assert(mdsp_leg.last_msg.handle == WUJI_FASTRPC_HDL_LISTENER && mdsp_leg.last_msg.sc == WUJI_FRPC_SC_LISTENER_NEXT2);
+	assert(wuji_fastrpc_listener_get_in_bufs2(&rpc_leg, 1U, 0U, tmp_in, sizeof(tmp_in), &g_req, &rv) == 0 && rv == 0);
+	assert(mdsp_leg.last_msg.handle == WUJI_FASTRPC_HDL_LISTENER && mdsp_leg.last_msg.sc == WUJI_FRPC_SC_LISTENER_GETIN2);
+
+	/* Path C: Register invoke failure closes opened handles cleanly */
+	struct mock_frpc_dsp mdsp_err;
+	memset(&mdsp_err, 0, sizeof(mdsp_err));
+	mdsp_err.arena = arena;
+	mdsp_err.fail_reg_invoke = true;
+	struct wuji_fastrpc rpc_err;
+	assert(wuji_fastrpc_init(&rpc_err, arena, WUJI_SNS_IOVA_BASE, WUJI_SNS_IOVA_SIZE,
+	                         mock_frpc_xchg, &mdsp_err, fs) == 0);
+	assert(wuji_fastrpc_register_default_listener(&rpc_err, &rv) == 0 && rv != 0);
+	assert(rpc_err.def_listener_hdl == 0U);
+	assert(mdsp_err.close_calls == 2U); /* Closed both remotectl1 and legacy remotectl handles on error */
 
 	/* Reverse-RPC: remotectl_open("apps_std") -> handle=1 (8-byte aligned adsp_listener_next2 format!) */
 	uint8_t inb[1024], outb[1024];

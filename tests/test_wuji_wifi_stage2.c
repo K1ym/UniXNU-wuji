@@ -60,7 +60,23 @@ _Static_assert(offsetof(struct wuji_apple80211_ring_hdr, ifname) == 0x20U, "ring
 _Static_assert(sizeof(struct lx_platform) == 17U * sizeof(void *), "lx_platform vtable count");
 _Static_assert(sizeof(struct nw_wifi_events) == 7U * sizeof(void *), "nw_wifi_events vtable count");
 _Static_assert(sizeof(struct nw_wifi_stats) == 24U, "nw_wifi_stats size");
-_Static_assert(sizeof(struct nw_bss_info) == 444U && offsetof(struct nw_bss_info, ie) == 58U, "nw_bss_info layout");
+_Static_assert(sizeof(struct nw_bss_info) == 1084U &&
+               offsetof(struct nw_bss_info, ie) == 58U &&
+               sizeof(((struct nw_bss_info *)0)->ie) == 1024U,
+               "nw_bss_info 1024 B IE layout");
+_Static_assert(sizeof(struct nw_wifi_status) == 72U &&
+               offsetof(struct nw_wifi_status, tx_rate_100kbps) == 64U &&
+               offsetof(struct nw_wifi_status, phy_mode) == 68U &&
+               offsetof(struct nw_wifi_status, mcs) == 69U &&
+               offsetof(struct nw_wifi_status, nss) == 70U &&
+               offsetof(struct nw_wifi_status, bw_code) == 71U,
+               "nw_wifi_status phy/bw layout");
+_Static_assert(NW_PHY_NONE == 0 && NW_PHY_11A == 1 && NW_PHY_11B == 2 && NW_PHY_11G == 3 &&
+               NW_PHY_11N == 4 && NW_PHY_11AC == 5 && NW_PHY_11AX == 6 && NW_PHY_11BE == 7,
+               "nw_phy_mode enum values");
+_Static_assert(NW_BW_UNKNOWN == 0 && NW_BW_20 == 1 && NW_BW_40 == 2 &&
+               NW_BW_80 == 3 && NW_BW_160 == 4 && NW_BW_320 == 5,
+               "nw_bw_code enum values");
 _Static_assert(WUJI_WIFI_SCAN_FREQUENCIES_MAX == NW_WIFI_SCAN_FREQUENCIES_MAX, "scan freq cap");
 
 static void test_dma_arena(void) {
@@ -585,6 +601,84 @@ static void test_rssi_bounds_event27_and_scan_watchdog(void) {
 	printf("[PASS] test_rssi_bounds_event27_and_scan_watchdog\n");
 }
 
+static void test_phy_mode_channels_and_caps(void) {
+	/* Supported PHY mode bitmask */
+	assert(WUJI_APPLE80211_SUPPORTED_MODES ==
+	       (WUJI_APPLE80211_MODE_AUTO | WUJI_APPLE80211_MODE_11A | WUJI_APPLE80211_MODE_11B |
+	        WUJI_APPLE80211_MODE_11G | WUJI_APPLE80211_MODE_11N | WUJI_APPLE80211_MODE_11AC |
+	        WUJI_APPLE80211_MODE_11AX | WUJI_APPLE80211_MODE_11BE));
+	assert(WUJI_APPLE80211_SUPPORTED_MODES == 0x039FU);
+
+	/* Direct phy_mode mapping */
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11A, 5180U)  == WUJI_APPLE80211_MODE_11A);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11B, 2412U)  == WUJI_APPLE80211_MODE_11B);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11G, 2437U)  == WUJI_APPLE80211_MODE_11G);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11N, 2462U)  == WUJI_APPLE80211_MODE_11N);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11AC, 5220U) == WUJI_APPLE80211_MODE_11AC);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11AX, 5745U) == WUJI_APPLE80211_MODE_11AX);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_11BE, 6115U) == WUJI_APPLE80211_MODE_11BE);
+
+	/* Fallback when phy_mode is NW_PHY_NONE or out-of-range */
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_NONE, 2412U) == WUJI_APPLE80211_MODE_11G);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_NONE, 5180U) == WUJI_APPLE80211_MODE_11A);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_NONE, 5935U) == WUJI_APPLE80211_MODE_11AX);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_NONE, 6115U) == WUJI_APPLE80211_MODE_11AX);
+	assert(wuji_wifi_apple_phy_mode(NW_PHY_NONE, 0U)    == 0U);
+	assert(wuji_wifi_apple_phy_mode(99U, 5500U)         == WUJI_APPLE80211_MODE_11A);
+
+	/* Channel number conversion (2.4 GHz, 5 GHz, 6 GHz) */
+	assert(wuji_wifi_channel_number(2412U) == 1U);
+	assert(wuji_wifi_channel_number(2437U) == 6U);
+	assert(wuji_wifi_channel_number(2472U) == 13U);
+	assert(wuji_wifi_channel_number(2484U) == 14U);
+	assert(wuji_wifi_channel_number(5180U) == 36U);
+	assert(wuji_wifi_channel_number(5260U) == 52U);
+	assert(wuji_wifi_channel_number(5500U) == 100U);
+	assert(wuji_wifi_channel_number(5720U) == 144U);
+	assert(wuji_wifi_channel_number(5745U) == 149U);
+	assert(wuji_wifi_channel_number(5825U) == 165U);
+	assert(wuji_wifi_channel_number(5935U) == 2U);
+	assert(wuji_wifi_channel_number(5955U) == 1U);
+	assert(wuji_wifi_channel_number(6115U) == 33U);
+	assert(wuji_wifi_channel_number(7115U) == 233U);
+	assert(wuji_wifi_channel_number(0U)    == 0U);
+	assert(wuji_wifi_channel_number(7120U) == 0U);
+
+	/* 6 GHz channel -> MHz inverse */
+	assert(wuji_wifi_channel_to_mhz(2U, WUJI_APPLE80211_C_FLAG_6GHZ) == 5935U);
+	assert(wuji_wifi_channel_to_mhz(1U, WUJI_APPLE80211_C_FLAG_6GHZ) == 5955U);
+	assert(wuji_wifi_channel_to_mhz(233U, WUJI_APPLE80211_C_FLAG_6GHZ) == 7115U);
+
+	/* Channel flags (band | bandwidth) */
+	assert(wuji_wifi_channel_flags(2437U, NW_BW_UNKNOWN) == (WUJI_APPLE80211_C_FLAG_2GHZ | WUJI_APPLE80211_C_FLAG_20MHZ));
+	assert(wuji_wifi_channel_flags(2437U, NW_BW_20)      == (WUJI_APPLE80211_C_FLAG_2GHZ | WUJI_APPLE80211_C_FLAG_20MHZ));
+	assert(wuji_wifi_channel_flags(2437U, NW_BW_40)      == (WUJI_APPLE80211_C_FLAG_2GHZ | WUJI_APPLE80211_C_FLAG_40MHZ));
+	assert(wuji_wifi_channel_flags(5180U, NW_BW_80)      == (WUJI_APPLE80211_C_FLAG_5GHZ | WUJI_APPLE80211_C_FLAG_80MHZ));
+	assert(wuji_wifi_channel_flags(5260U, NW_BW_160)     == (WUJI_APPLE80211_C_FLAG_5GHZ | WUJI_APPLE80211_C_FLAG_160MHZ));
+	assert(wuji_wifi_channel_flags(6115U, NW_BW_160)     == (WUJI_APPLE80211_C_FLAG_6GHZ | WUJI_APPLE80211_C_FLAG_160MHZ));
+	assert(wuji_wifi_channel_flags(6115U, NW_BW_320)     == (WUJI_APPLE80211_C_FLAG_6GHZ | WUJI_APPLE80211_C_FLAG_160MHZ));
+	assert(wuji_wifi_channel_flags(0U, NW_BW_80)         == 0U);
+
+	/* Expanded card capabilities bitmask */
+	uint8_t caps[WUJI_WIFI_CAPS_BYTES];
+	wuji_wifi_caps_fill(caps);
+	static const uint8_t expected_bits[] = {
+		1, 2, 3, 6, 9, 10, 13, 14, 17, 18, 19, 22, 46, 48, 49, 75, 76
+	};
+	for (size_t i = 0U; i < sizeof(expected_bits); ++i) {
+		uint8_t b = expected_bits[i];
+		assert((caps[b / 8U] & (1U << (b % 8U))) != 0U);
+	}
+	/* Verify exact popcount matches expected_bits count */
+	unsigned pop = 0U;
+	for (size_t i = 0U; i < sizeof(caps); ++i) {
+		pop += (unsigned)__builtin_popcount(caps[i]);
+	}
+	assert(pop == sizeof(expected_bits));
+
+	printf("[PASS] test_phy_mode_channels_and_caps\n");
+}
+
 int main(void) {
 	test_dma_arena();
 	test_imsi_controller_and_storm_guard();
@@ -593,6 +687,7 @@ int main(void) {
 	test_lun4_wait_and_ctl_policy();
 	test_packet_classifier();
 	test_rssi_bounds_event27_and_scan_watchdog();
+	test_phy_mode_channels_and_caps();
 	printf("ALL wuji_wifi_stage2 TESTS PASSED!\n");
 	return 0;
 }

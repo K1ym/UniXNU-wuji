@@ -228,12 +228,25 @@ bool wuji_bt_wifi_status_is_terminal(const char *status_line);
 #define WUJI_BT_AUTO_MAX_ATTEMPTS     3U
 #define WUJI_BT_FAULT_LATCH_SEC       120U
 
-/* Plan next automatic bring-up attempt for `consec_fails` prior failures:
- *   0 -> 115200 baud, 0 ms backoff   (single-attempt clean boot; zero extra BT_EN pulses)
- *   1 -> 115200 baud, 2000 ms backoff
- *   2 -> 115200 baud, 5000 ms backoff
- *   >= 3 -> false (fault latch for 120 s) */
+/* Suppress host-originated 1-byte IBS SLEEP_IND (0xFE) when keep-awake is enabled
+ * and the controller is powered in full (non-Stage1) mode, preventing WCN7860 deep-sleep
+ * lockup while leaving 0xFD/0xFC and all multi-byte H4 frames untouched. */
+bool wuji_bt_should_suppress_ibs_sleep(bool keep_awake,
+                                       bool ready_powered,
+                                       const uint8_t *buf,
+                                       size_t len);
+
+/* Plan next automatic bring-up attempt for `consec_fails` prior failures.
+ * Default schedule (`req_baud` == 0 or unsupported):
+ *   0 -> 3200000 baud (51.2 MHz / div=1 LOW_SVS), 0 ms backoff
+ *   1 -> 3000000 baud (48.0 MHz / div=1 LOW_SVS), 2000 ms backoff
+ *   2 ->  115200 baud (7.3728 MHz / div=4 LOW_SVS), 5000 ms backoff
+ *   >= 3 -> false (fault latch for 120 s)
+ * If `req_baud` is explicitly set (via `wuji-bt-baud`) to a supported baud
+ * (115200, 2000000, 3000000, 3200000, or 4000000), attempt 0 uses `req_baud`
+ * first, then falls back monotonically to 3000000 (if >3000000) and 115200. */
 bool wuji_bt_auto_retry_plan(uint32_t consec_fails,
+                             uint32_t req_baud,
                              uint32_t *baud_out,
                              uint32_t *backoff_ms_out);
 
