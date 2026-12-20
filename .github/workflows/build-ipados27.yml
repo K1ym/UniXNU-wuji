@@ -167,18 +167,22 @@ jobs:
           [ "$vis" = "true" ] || { echo "::error::Refusing to publish to non-private repo!"; exit 1; }
           kdir=$(dirname "$(find UniXNU/out -name kernel.macho | head -n 1)")
           [ -f "$kdir/kernel.macho" ] || { echo "::error::kernel.macho missing"; exit 1; }
-          rep=$(find UniXNU/out -name build-report.json | head -n 1)
+          rep=$(find UniXNU/out -path "*/native-legacy-display/build-report.json" | head -n 1)
+          [ -f "$rep" ] || { echo "::error::native-legacy-display/build-report.json missing"; exit 1; }
           python3 - "$rep" <<'PYCHK'
           import json, sys
-          if sys.argv[1]:
-              d = json.loads(open(sys.argv[1]).read())
-              print("display build-report gpu_fw_embedded =", d.get("gpu_fw_embedded"))
-              assert d.get("gpu_fw_embedded") is True, "GPU FW not embedded!"
+          d = json.loads(open(sys.argv[1]).read())
+          print("display build-report:", sys.argv[1], "gpu_fw_embedded =", d.get("gpu_fw_embedded"))
+          assert d.get("gpu_fw_embedded") is True, "GPU FW not embedded!"
           PYCHK
           stage="$RUNNER_TEMP/priv-kernel"
           rm -rf "$stage" && mkdir -p "$stage"
           cp "$kdir/kernel.macho" "$stage/kernel.macho"
-          [ -f "$kdir/kernel.json" ] && cp "$kdir/kernel.json" "$stage/kernel.json"
+          if [ -f "$kdir/kernel.json" ]; then
+            cp "$kdir/kernel.json" "$stage/kernel.json"
+          elif [ -f "$kdir/kernel.macho.json" ]; then
+            cp "$kdir/kernel.macho.json" "$stage/kernel.json"
+          fi
           [ -n "$rep" ] && cp "$rep" "$stage/display-build-report.json"
           (cd "$stage" && shasum -a 256 * > SHA256SUMS)
           cat "$stage/SHA256SUMS"
