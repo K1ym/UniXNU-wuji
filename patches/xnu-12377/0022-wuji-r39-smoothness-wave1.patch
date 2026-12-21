@@ -24,6 +24,28 @@ index 4c4b204..ab0062d 100644
  		if (curUplSize > MAX_UPL_SIZE_BYTES) {
  			curUplSize = MAX_UPL_SIZE_BYTES;
  		}
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 0000000..1111111 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5672,7 +5672,7 @@
+ 	}
+ }
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && CONFIG_XNUPOST && (DEVELOPMENT || DEBUG)
+ #if CONFIG_SPTM
+ extern void __attribute__((noreturn)) sptm_vs_xnu_panic_test(void);
+ extern void __attribute__((noreturn)) xnu_vs_sptm_panic_test(void);
+@@ -5716,7 +5716,7 @@
+ 	return 0;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, panic_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0, sysctl_panic_test, "I", "panic test");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && CONFIG_XNUPOST && (DEVELOPMENT || DEBUG) */
+ 
+ extern unsigned int panic_test_failure_mode;
+ SYSCTL_INT(_debug, OID_AUTO, xnu_panic_failure_mode, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panic_test_failure_mode, 0, "panic/debugger test failure mode");
 diff --git a/config/MASTER b/config/MASTER
 index 192e99c..3f6d2ca 100644
 --- a/config/MASTER
