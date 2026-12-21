@@ -880,8 +880,7 @@ usb_handle_console_cmd(char ch)
 			}
 			char pbuf[192];
 			int pn = snprintf(pbuf, sizeof(pbuf),
-			    "  PSCI mode=%u rdy=%u osi=%d(%d) c4=%llu cl5=%llu ss3=%llu wfi=%llu den=%u err=%u
-",
+			    "  PSCI mode=%u rdy=%u osi=%d(%d) c4=%llu cl5=%llu ss3=%llu wfi=%llu den=%u err=%u\r\n",
 			    (unsigned)wuji_psci_idle_mode,
 			    (&wuji_psci_idle_ready != nullptr) ? (unsigned)wuji_psci_idle_ready : 0U,
 			    (&wuji_psci_osi_ok != nullptr) ? (int)wuji_psci_osi_ok : 0,

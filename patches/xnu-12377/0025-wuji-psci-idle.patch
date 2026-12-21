@@ -4,7 +4,7 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
 ---
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -115,6 +115,265 @@
+@@ -115,6 +115,261 @@
  //  1 : normal
  //  2 : overhead simulation (delay & flags)
  TUNABLE(unsigned int, wfi, "wfi", 1);
@@ -54,11 +54,12 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
 +extern struct wuji_psci_cpu_stat wuji_psci_stats[8];
 +extern int64_t  wuji_psci_enable_osi(void);
 +
-+extern volatile uint32_t pagani_screen_state __attribute__((weak_import));
-+extern uint32_t adreno830_screen_off(void) __attribute__((weak_import));
-+extern volatile uint32_t native_ufs_active_io __attribute__((weak_import));
-+extern volatile uint64_t native_ufs_last_io_ticks __attribute__((weak_import));
-+extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
++/* Weak definitions satisfied cleanly standalone; overridden by strong archive defs when linked. */
++__attribute__((weak)) volatile uint32_t pagani_screen_state = 0u;
++__attribute__((weak)) uint32_t adreno830_screen_off(void) { return 0u; }
++__attribute__((weak)) volatile uint32_t native_ufs_active_io = 0u;
++__attribute__((weak)) volatile uint64_t native_ufs_last_io_ticks = 0ULL;
++__attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner = 0u;
 +
 +TUNABLE(uint32_t, wuji_psci_idle_boot_mode, "wuji-psci-idle", 1u);
 +uint32_t wuji_psci_idle_mode = 1u;
@@ -130,11 +131,10 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
 +static inline bool
 +wuji_psci_screen_is_off(void)
 +{
-+	if (&pagani_screen_state != NULL &&
-+	    (__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
++	if ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
 +		return true;
 +	}
-+	if (&adreno830_screen_off != NULL && adreno830_screen_off() != 0u) {
++	if (adreno830_screen_off() != 0u) {
 +		return true;
 +	}
 +	return false;
@@ -184,18 +184,16 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
 +		if ((mode & 4u) && __atomic_load_n(&wuji_psci_osi_ok, __ATOMIC_ACQUIRE) &&
 +		    mask == 0xffu && scr_off && rem_ticks >= 194880ULL) { /* 10150us */
 +			bool ss3_ok = (__atomic_load_n(&wuji_psci_ss3_inhibit, __ATOMIC_ACQUIRE) == 0u);
-+			if (ss3_ok && &sm8750_rpmh_drv2_owner != NULL &&
-+			    __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
++			if (ss3_ok && __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
 +				ss3_ok = false;
 +				st->drv2_veto_cnt++;
 +			}
-+			if (ss3_ok && &native_ufs_active_io != NULL) {
++			if (ss3_ok) {
 +				if (now == 0ULL) {
 +					now = mach_absolute_time();
 +				}
 +				const uint32_t uio = __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE);
-+				const uint64_t ulast = (&native_ufs_last_io_ticks != NULL) ?
-+				    __atomic_load_n(&native_ufs_last_io_ticks, __ATOMIC_ACQUIRE) : 0ULL;
++				const uint64_t ulast = __atomic_load_n(&native_ufs_last_io_ticks, __ATOMIC_ACQUIRE);
 +				/* Require zero outstanding UFS commands AND >=12ms since last I/O (>10ms AHIT H8). */
 +				if (uio != 0u || (ulast != 0ULL && (now < ulast || (now - ulast) < 230400ULL))) {
 +					ss3_ok = false;
@@ -214,10 +212,8 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
 +			__atomic_fetch_add(&wuji_psci_in_ss3, 1u, __ATOMIC_ACQ_REL);
 +			ss3_entered = true;
 +			if (__atomic_load_n(&wuji_psci_ss3_inhibit, __ATOMIC_ACQUIRE) != 0u ||
-+			    (&sm8750_rpmh_drv2_owner != NULL &&
-+			     __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) ||
-+			    (&native_ufs_active_io != NULL &&
-+			     __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE) != 0u)) {
++			    __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u ||
++			    __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE) != 0u) {
 +				__atomic_fetch_sub(&wuji_psci_in_ss3, 1u, __ATOMIC_RELEASE);
 +				ss3_entered = false;
 +				state = 0x01000054u;
@@ -270,7 +266,7 @@ Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, 
  #if DEVELOPMENT || DEBUG
  
  // wfi_flags
-@@ -629,7 +888,11 @@
+@@ -629,7 +884,11 @@
  #if HAS_RETENTION_STATE
  		arm64_retention_wfi();
  #else
