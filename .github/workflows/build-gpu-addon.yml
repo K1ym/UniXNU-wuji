@@ -66,7 +66,7 @@ jobs:
             --wuji-dir "$PWD/wuji" \
             --unixnu-rev "${{ inputs.unixnu_rev }}" \
             --target "${{ inputs.target }}" \
-            "${pub_args[@]}"
+            ${pub_args[@]+"${pub_args[@]}"}
 
       - name: Publish zip to PRIVATE K1ym/UniXNU-wuji-artifacts release
         if: inputs.publish_private_tag != ''

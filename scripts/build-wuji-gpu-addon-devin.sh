@@ -54,10 +54,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "${#POSITIONAL[@]}" -ge 1 ] && [ -z "$UNIXNU_DIR" ]; then
+POS_COUNT="${POSITIONAL[@]+${#POSITIONAL[@]}}"
+POS_COUNT="${POS_COUNT:-0}"
+if [ "$POS_COUNT" -ge 1 ] && [ -z "$UNIXNU_DIR" ]; then
   UNIXNU_DIR="${POSITIONAL[0]}"
 fi
-if [ "${#POSITIONAL[@]}" -ge 2 ]; then
+if [ "$POS_COUNT" -ge 2 ]; then
   WUJI_DIR="${POSITIONAL[1]}"
 fi
 UNIXNU_DIR="${UNIXNU_DIR:-$DEFAULT_UNIXNU_DIR}"
@@ -338,7 +340,7 @@ trap 'rm -f "$TMP_ADDON"' EXIT
   fi
 
   ADRENO_PLUGIN_DIR="$PLUGIN_DIR" \
-    python3 scripts/make-gpu-addon.py "${PUB_ARGS[@]}" "$TMP_ADDON"
+    python3 scripts/make-gpu-addon.py ${PUB_ARGS[@]+"${PUB_ARGS[@]}"} "$TMP_ADDON"
   mv -f "$TMP_ADDON" "$OUT_DIR/wuji-gpu-addon.bin"
   cp "$PLUGIN_DIR/trust.json" "$OUT_DIR/trust.json"
   if [ -f "$PLUGIN_DIR/build-report.json" ]; then
