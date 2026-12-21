@@ -694,18 +694,23 @@ static void test_wifi_coex_wait_fsm(void) {
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-start-fail err=-5 nw_stage=0(err=0)\r\n"));
 	assert(wuji_bt_wifi_status_is_terminal("\r\n[wuji-wifi-s2] mode=3 st=s2-imsi-arm err=-5 nw_stage=0(err=0)\r\n"));
 
-	/* Default auto-retry schedule: 3200000 (51.2MHz/div1 LOW_SVS) -> 3000000 -> 115200 */
+	/* fix25 default auto-retry schedule: proven 115200 across all 3 attempts */
 	uint32_t rb = 0U, rbo = 999U;
-	assert(wuji_bt_auto_retry_plan(0U, 0U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
-	assert(wuji_bt_auto_retry_plan(1U, 0U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(0U, 0U, &rb, &rbo) && rb == 115200U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 0U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
 	assert(wuji_bt_auto_retry_plan(2U, 0U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
 	assert(!wuji_bt_auto_retry_plan(3U, 0U, &rb, &rbo) && rb == 0U && rbo == 0U);
 	assert(!wuji_bt_auto_retry_plan(99U, 0U, NULL, NULL));
 
-	/* Unsupported req_baud falls back to default 3200000 -> 3000000 -> 115200 */
-	assert(wuji_bt_auto_retry_plan(0U, 9600U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
-	assert(wuji_bt_auto_retry_plan(1U, 9600U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	/* Unsupported req_baud falls back to default 115200 */
+	assert(wuji_bt_auto_retry_plan(0U, 9600U, &rb, &rbo) && rb == 115200U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 9600U, &rb, &rbo) && rb == 115200U && rbo == 2000U);
 	assert(wuji_bt_auto_retry_plan(2U, 9600U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
+
+	/* Explicit 3200000 opt-in still supported */
+	assert(wuji_bt_auto_retry_plan(0U, 3200000U, &rb, &rbo) && rb == 3200000U && rbo == 0U);
+	assert(wuji_bt_auto_retry_plan(1U, 3200000U, &rb, &rbo) && rb == 3000000U && rbo == 2000U);
+	assert(wuji_bt_auto_retry_plan(2U, 3200000U, &rb, &rbo) && rb == 115200U && rbo == 5000U);
 
 	/* Explicit wuji-bt-baud overrides: req_baud first, then monotonic fallbacks */
 	assert(wuji_bt_auto_retry_plan(0U, 4000000U, &rb, &rbo) && rb == 4000000U && rbo == 0U);

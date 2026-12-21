@@ -17,3 +17,6 @@
 0019-wuji-bluetooth-xnu.patch
 0020-wuji-compositor-prime.patch
 0021-wuji-cpu-idle-mach.patch
+0022-wuji-r39-smoothness-wave1.patch
+0023-wuji-r40-sched-edge-ipi-fix.patch
+0024-wuji-v32-union-root-fsid.patch

@@ -46,7 +46,10 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     if(!config.windowMs || !config.targetBusyPermille || config.initialLevel<1 || config.initialLevel>table.count ||
        config.initialBus>=table.ddrLevels || config.underrunFloorLevel>=table.ddrLevels)
         return kIOReturnBadArgument;
-    config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
+    config_=config;
+    /* fix25: Raise default wakeBoostKhz 646000 -> 826000 (b7) while preserving explicit caller overrides. */
+    if(config_.wakeBoostKhz==646000u)config_.wakeBoostKhz=826000u;
+    table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
     stats_={};
     annibale_=adreno830_annibale();hot_=false;stopped_=false;
     stats_.annibale=annibale_;

@@ -86,17 +86,6 @@ index 768efa7..18f764f 100644
  	sched_clutch_bucket_group_t clutch_bucket_group = &clutch->sc_clutch_groups[sched_bucket];
  	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket_group);
  }
-@@ -6359,8 +6412,8 @@ sched_edge_cpu_init_completed(void)
- 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
- 	/* P -> E */
- 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
--	/* E -> P */
--	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
-+	/* E -> P; wuji: an idle 4.74 GHz P core may steal E work when idle */
-+	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 1};
- #if HAS_MCORE
- 	/* M -> M */
- 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
 @@ -6459,7 +6512,10 @@ sched_edge_cpu_init_completed(void)
  	}
  	sched_edge_config_final_push();

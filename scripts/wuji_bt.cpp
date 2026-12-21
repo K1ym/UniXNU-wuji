@@ -193,8 +193,6 @@ struct WujiBtState {
 	uint64_t rxWakeInd;
 	uint64_t rxWakeAck;
 	uint64_t rxSleepInd;
-	uint32_t wireTxLogCount;
-	uint32_t wireRxLogCount;
 	/* Lightweight H4 RX framer mirroring qbt_receive() for exact controller IBS byte accounting */
 	uint8_t  rxH4Type;
 	uint8_t  rxH4Hdr[4];
@@ -877,22 +875,6 @@ void resetRxH4Tracker(WujiBtState *st) {
 	memset(st->rxH4Hdr, 0, sizeof(st->rxH4Hdr));
 }
 
-void logWireTransfer(WujiBtState *st, const char *dir, uint32_t idx,
-                     const uint8_t *bytes, size_t n, size_t done, bool suppressed) {
-	char hex[16U * 3U + 1U];
-	const size_t show = (n < 16U) ? n : 16U;
-	size_t pos = 0U;
-	for (size_t i = 0U; i < show && pos + 3U < sizeof(hex); ++i) {
-		int r = snprintf(hex + pos, sizeof(hex) - pos, (i == 0U) ? "%02x" : " %02x", bytes[i]);
-		if (r <= 0) break;
-		pos += static_cast<size_t>(r);
-	}
-	hex[pos] = '\0';
-	const uint32_t gStatus = (st->uart.va && st->clocked) ? rd32(st->uart.va, 0x40U) : 0U;
-	IOLog("wuji: bt: wire-%s #%u len=%zu/%zu g_st=0x%x [%s]%s\r\n",
-	      dir, idx, done, n, gStatus, hex, suppressed ? " [SUP_SLEEP]" : "");
-}
-
 void trackRxIbsBytes(WujiBtState *st, const uint8_t *bytes, size_t len) {
 	size_t i = 0U;
 	while (i < len) {
@@ -963,9 +945,6 @@ size_t geniRxCb(void *ctx, const uint8_t *bytes, size_t n) {
 	size_t taken = st->core ? qbt_receive(st->core, bytes, n) : n;
 	if (taken > 0U) {
 		trackRxIbsBytes(st, bytes, taken);
-		if (st->ready && st->wireRxLogCount < 24U) {
-			logWireTransfer(st, "rx", ++st->wireRxLogCount, bytes, n, taken, false);
-		}
 	}
 	return taken;
 }
@@ -1052,16 +1031,9 @@ size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	if (!st) return 0U;
 	if (wuji_bt_should_suppress_ibs_sleep(st->ibsKeepAwake, !st->stage1Only && st->powered, p, n)) {
 		st->ibsSleepSuppressed++;
-		if (st->ready && st->wireTxLogCount < 24U) {
-			logWireTransfer(st, "tx", ++st->wireTxLogCount, p, n, 1U, true);
-		}
 		return 1U;
 	}
-	size_t sent = qbt_geni_write(&st->geni, p, n);
-	if (sent > 0U && st->ready && st->wireTxLogCount < 24U) {
-		logWireTransfer(st, "tx", ++st->wireTxLogCount, p, n, sent, false);
-	}
-	return sent;
+	return qbt_geni_write(&st->geni, p, n);
 }
 
 bool coreUartDrainedCb(void *ctx) {
@@ -1484,7 +1456,7 @@ void logBootFailureTelemetry(WujiBtState *st, const char *tag, int rc,
 /* ---- Hardware Bring-Up (Stage 1 or Full Stage 2/3) ---- */
 
 int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
-                    uint32_t targetBaud = WUJI_BT_OPER_BAUD) {
+                    uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD) {
 	if (st->powered) {
 		if (st->stage1Only == stage1Only) return 0;
 		(void)powerOffInternal(st, "mode-switch");
@@ -1514,8 +1486,6 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	st->stage1Only = stage1Only;
 	st->gated      = true;
 	st->ready      = false;
-	st->wireTxLogCount = 0U;
-	st->wireRxLogCount = 0U;
 	resetRxH4Tracker(st);
 	wlog("wuji: bt: wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
 	     wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
@@ -1638,8 +1608,6 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	 * matches /arm-io/bluetooth transport-speed regardless of physical UART baud. */
 	qbt_transport_power_result(true, 0, info.firmware, WUJI_BT_OPER_BAUD);
 	st->ready          = true;
-	st->wireTxLogCount = 0U;
-	st->wireRxLogCount = 0U;
 	setStage(st, "READY", 0);
 	wlog("wuji: bt: qbt-boot-ok READY uart=%u sk=%u keep=%u prod=0x%x soc=0x%x rom=0x%x patch=0x%x fw=%s owners=0x%x\r\n",
 	     info.baud, WUJI_BT_OPER_BAUD, st->ibsKeepAwake ? 1U : 0U,
@@ -1868,13 +1836,13 @@ void btWorkerThread(void *arg, wait_result_t) {
 				rc = powerOnInternal(st, true, true);
 			} else if (req == kReqStage2) {
 				unsigned reqBaud = 0U;
-				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD;
 				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
 				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
 				rc = powerOnInternal(st, false, false, targetBaud);
 			} else if (req == kReqStage3) {
 				unsigned reqBaud = 0U;
-				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD;
 				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
 				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
 				(void)publishDtAndService(st);

@@ -441,7 +441,7 @@ disp_patches = [
     ),
     (
         '            fenceTimer->setTimeoutUS(12000);',
-        '            fenceTimer->setTimeoutUS(8000);'
+        '            fenceTimer->setTimeoutUS(1000);'
     ),
     (
         '        const uint32_t flush=mdp[kCtlFlush/4];\n'
@@ -489,7 +489,7 @@ disp_patches = [
     ),
     (
         '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;',
-        '                if(us>=5500)adreno830_dcvs_late_frame(us);\n                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;'
+        '                if(us>=3500)adreno830_dcvs_late_frame(us);\n                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;'
     ),
     (
         '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;',
@@ -1459,6 +1459,7 @@ if armcpu_orig.is_file():
                 'static volatile uint32_t gCoreOnlineMask = 0;\n'
                 'static uint32_t gExpectedOnlineMask = 0;\n'
                 'static int32_t gSpiCpuArg = 0;\n'
+                'static int32_t gSpiPinArg = 1;\n'
                 'static volatile uint32_t gSmpSpiReady = 0;\n'
                 'static volatile uint32_t gSpiSleepPendingRestore = 0;\n'
                 'static uint32_t gSpiRrCursor = 0;\n'
@@ -1502,13 +1503,33 @@ if armcpu_orig.is_file():
                 '    *targetMaskOut = mask;\n'
                 '  }\n'
                 '  return gCoreAffinity[targets[rrIndex % count]];\n'
+                '}\n'
+                'static uint64_t spiSelectPinnedAffinity (uint32_t intid, uint32_t rrIndex, uint32_t *pinMaskOut)\n'
+                '{\n'
+                '  if (gSpiPinArg != 0 && __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0) {\n'
+                '    uint32_t targetCpu = 0;\n'
+                '    if (intid == 115U) { targetCpu = 1U; }\n'
+                '    else if (intid == 332U) { targetCpu = 2U; }\n'
+                '    if (targetCpu != 0 && targetCpu != gBootLogicalId && targetCpu < 6U) {\n'
+                '      const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);\n'
+                '      if ((online & (1U << targetCpu)) != 0 &&\n'
+                '          gCoreClusterType[targetCpu] == static_cast<uint8_t> (CLUSTER_TYPE_E) &&\n'
+                '          gCoreAffinity[targetCpu] != gBootAffinity) {\n'
+                '        if (pinMaskOut != nullptr) { *pinMaskOut |= (1U << targetCpu); }\n'
+                '        return gCoreAffinity[targetCpu];\n'
+                '      }\n'
+                '    }\n'
+                '  }\n'
+                '  return spiSelectAffinity (rrIndex, nullptr);\n'
                 '}'
             ),
             (
                 '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;',
                 '  gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;\n'
                 '  int32_t spiCpu = 0;\n'
-                '  if (PE_parse_boot_argn ("armcpu-spi-cpu", &spiCpu, sizeof (spiCpu))) { gSpiCpuArg = spiCpu; }'
+                '  if (PE_parse_boot_argn ("armcpu-spi-cpu", &spiCpu, sizeof (spiCpu))) { gSpiCpuArg = spiCpu; }\n'
+                '  int32_t spiPin = 1;\n'
+                '  if (PE_parse_boot_argn ("armcpu-spi-pin", &spiPin, sizeof (spiPin))) { gSpiPinArg = spiPin; }'
             ),
             (
                 '  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }\n'
@@ -1544,9 +1565,10 @@ if armcpu_orig.is_file():
                 '  uint32_t targetMask = 0;\n'
                 '  (void)spiSelectAffinity (0, &targetMask);\n'
                 '  armcpu_spi_target_mask = targetMask;\n'
-                '  if (gSpiCpuArg != 0) {\n'
+                '  if (gSpiCpuArg != 0 || gSpiPinArg != 0) {\n'
                 '    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);\n'
                 '    uint32_t moved = 0;\n'
+                '    uint32_t pinMask = 0;\n'
                 '    for (uint32_t slot = 0; slot < used; slot++) {\n'
                 '      const uint32_t intid = gSpi[slot].id;\n'
                 '      bool dup = false;\n'
@@ -1554,7 +1576,7 @@ if armcpu_orig.is_file():
                 '        if (gSpi[prev].id == intid) { gSpi[slot].targetAffinity = gSpi[prev].targetAffinity; dup = true; break; }\n'
                 '      }\n'
                 '      if (dup) { continue; }\n'
-                '      const uint64_t target = spiSelectAffinity (gSpiRrCursor++, nullptr);\n'
+                '      const uint64_t target = spiSelectPinnedAffinity (intid, gSpiRrCursor++, &pinMask);\n'
                 '      gSpi[slot].targetAffinity = target;\n'
                 '      if (target != gBootAffinity) {\n'
                 '        write64 (gDist, 0x6000 + 8 * intid, target);\n'
@@ -1562,13 +1584,14 @@ if armcpu_orig.is_file():
                 '      }\n'
                 '    }\n'
                 '    if (moved != 0) { __asm__ volatile ("dsb sy" ::: "memory"); }\n'
+                '    armcpu_spi_target_mask = targetMask | pinMask;\n'
                 '    armcpu_spi_retargeted = moved;\n'
                 '  }\n'
                 '  IOLockUnlock (lock);\n'
                 '}\n'
                 'static void restoreSpisAfterSleep (void)\n'
                 '{\n'
-                '  if (gDist == 0 || armcpu_gic_ready == 0 || gSpiCpuArg == 0) { return; }\n'
+                '  if (gDist == 0 || armcpu_gic_ready == 0 || (gSpiCpuArg == 0 && gSpiPinArg == 0)) { return; }\n'
                 '  const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);\n'
                 '  if (gExpectedOnlineMask == 0 || (online & gExpectedOnlineMask) != gExpectedOnlineMask) { return; }\n'
                 '  uint32_t pending = 1;\n'
@@ -1623,7 +1646,7 @@ if armcpu_orig.is_file():
                 '  uint64_t tickAt = tickTicks != 0 ? start + tickTicks : ARMCPU_SLEEP_NEVER;\n'
                 '  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }\n'
                 '  (void)waitClear (gDist, 0, 1U << 31);\n'
-                '  if (gSpiCpuArg != 0 && __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0) {\n'
+                '  if ((gSpiCpuArg != 0 || gSpiPinArg != 0) && __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0) {\n'
                 '    __atomic_store_n (&gCoreOnlineMask, 1U << (gBootLogicalId & 7), __ATOMIC_RELEASE);\n'
                 '    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);\n'
                 '    for (uint32_t slot = 0; slot < used; slot++) {\n'
@@ -1638,9 +1661,11 @@ if armcpu_orig.is_file():
                 '  gSpi[used] = {intid, handler, context, 0};\n'
                 '  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);\n'
                 '  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);',
-                '  const uint64_t targetAffinity = (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0 && gSpiCpuArg != 0)\n'
-                '                                    ? spiSelectAffinity (gSpiRrCursor++, nullptr)\n'
+                '  uint32_t attachPinMask = 0;\n'
+                '  const uint64_t targetAffinity = (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0 && (gSpiCpuArg != 0 || gSpiPinArg != 0))\n'
+                '                                    ? spiSelectPinnedAffinity (intid, gSpiRrCursor++, &attachPinMask)\n'
                 '                                    : gBootAffinity;\n'
+                '  if (attachPinMask != 0) { armcpu_spi_target_mask |= attachPinMask; }\n'
                 '  write64 (gDist, 0x6000 + 8 * intid, targetAffinity);\n'
                 '  gSpi[used] = {intid, handler, context, 0, targetAffinity};\n'
                 '  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);\n'

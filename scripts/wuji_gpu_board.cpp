@@ -232,7 +232,7 @@ void initBoardOnce()
     Adreno830ParseKnobs(&gBoard, bootArgGetter, nullptr);
     gBoard.knobs.profile = gProfileOverride;
     if (!(gBoard.flags & (1u << Adreno830KnobMaxLevel))) {
-        gBoard.knobs.maxlevel = 16u; /* Unlock full SM8850 OPP table under Auto DCVS (up to 726 MHz safe / 1.05+ GHz w/ ACD) */
+        gBoard.knobs.maxlevel = 18u; /* fix25: Unlock full SM8850 OPP table (1200 MHz / b11 20.8 GB/s DDR) under Auto DCVS */
     }
     if (!(gBoard.flags & (1u << Adreno830KnobIrq))) {
         gBoard.knobs.irq = 1u; /* Attach GPU IRQ 332 for interrupt-driven fence wakeups */

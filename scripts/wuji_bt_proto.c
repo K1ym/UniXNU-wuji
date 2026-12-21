@@ -774,10 +774,12 @@ wuji_bt_auto_retry_plan(uint32_t consec_fails,
 		if (backoff_ms_out) *backoff_ms_out = 0U;
 		return false;
 	}
+	/* fix25: Default to proven 115200 baud (fix21/22/23-spi0 clean boot, zero freeze);
+	 * high-speed 3.2M/3.0M/4.0M remain opt-in via boot-arg wuji-bt-baud=<rate>. */
 	uint32_t bauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
-		WUJI_BT_OPER_BAUD, /* 3200000: 51.2 MHz / div=1 LOW_SVS (gcc-canoe.ko, brhbtnv20.bin TAG 17=0x11) */
-		3000000U,          /* 3000000: 48.0 MHz / div=1 LOW_SVS */
-		WUJI_BT_BOOT_BAUD, /*  115200: 7.3728 MHz / div=4 LOW_SVS */
+		WUJI_BT_SAFE_BOOT_BAUD,
+		WUJI_BT_SAFE_BOOT_BAUD,
+		WUJI_BT_SAFE_BOOT_BAUD,
 	};
 	if (bt_baud_supported(req_baud)) {
 		bauds[0] = req_baud;

@@ -25,9 +25,13 @@
 #include "NativeAdrenoSmmuMemory.h"
 #include "NativeAdrenoKopt.h"
 #include "NativeAdrenoMeter.h"
+#include "A830Smmu.h"
+#include "A830Profile.h"
+#include "A830Regs.h"
 
 /* ---------- Required globals normally provided by NativeAdrenoMemory.cpp ---------- */
 extern "C" {
+volatile uint32_t adreno830_profile_value = A830ProfileAnnibale;
 volatile uint32_t native_adreno_trace_stage = 0;
 volatile uint32_t native_adreno_kopt = NativeAdrenoKoptAll;
 volatile uint32_t native_adreno_meter_calls[Adreno830CallKinds]{};
@@ -737,6 +741,132 @@ static void test_dual_region()
     printf("  [OK] Test 5: dual-region (lower TTBR0 + upper TTBR1) map/unmap/findAddress/cross-region alias\n");
 }
 
+struct SmmuTlbRecorder {
+    uint64_t now_us = 100;
+    uint32_t idr0 = A830_SMMU_IDR0_SM8750;
+    uint32_t idr1 = A830_SMMU_IDR1_SM8750;
+    uint32_t idr2 = A830_SMMU_IDR2_SM8750;
+    std::vector<uint8_t> regs = std::vector<uint8_t>(0x40000, 0);
+    uint32_t tlbival_writes = 0, tlbiva_writes = 0, tlbivaa_writes = 0;
+    uint32_t tlbiasid_writes = 0, tlbiall_writes = 0, tlbsync_writes = 0;
+    uint32_t last_tlbiasid = 0, last_tlbsync = 0;
+    uint64_t last_tlbival = 0, last_tlbivaa = 0;
+    void resetCounts() {
+        tlbival_writes = tlbiva_writes = tlbivaa_writes = 0;
+        tlbiasid_writes = tlbiall_writes = tlbsync_writes = 0;
+        last_tlbiasid = last_tlbsync = 0;
+        last_tlbival = last_tlbivaa = 0;
+    }
+};
+static uint64_t rec_now_us(void *c) { return static_cast<SmmuTlbRecorder *>(c)->now_us; }
+static void rec_delay_us(void *c, uint32_t us) { static_cast<SmmuTlbRecorder *>(c)->now_us += us; }
+static int rec_read32(void *c, size_t at, uint32_t *val) {
+    auto *r = static_cast<SmmuTlbRecorder *>(c);
+    if (at == A830_SMMU_GR0_IDR0) { *val = r->idr0; return 0; }
+    if (at == A830_SMMU_GR0_IDR1) { *val = r->idr1; return 0; }
+    if (at == A830_SMMU_GR0_IDR2) { *val = r->idr2; return 0; }
+    if (at == A830_SMMU_GR0_SCR0) { *val = A830_SMMU_SCR0_USFCFG; return 0; }
+    if (at + 4 <= r->regs.size()) { memcpy(val, &r->regs[at], 4); return 0; }
+    *val = 0;
+    return 0;
+}
+static int rec_read64(void *c, size_t at, uint64_t *val) {
+    auto *r = static_cast<SmmuTlbRecorder *>(c);
+    if (at + 8 <= r->regs.size()) { memcpy(val, &r->regs[at], 8); return 0; }
+    *val = 0; return 0;
+}
+static int rec_write32(void *c, size_t at, uint32_t val) {
+    auto *r = static_cast<SmmuTlbRecorder *>(c);
+    if (at + 4 <= r->regs.size()) memcpy(&r->regs[at], &val, 4);
+    const uint32_t reg = uint32_t(at & 0xFFF);
+    if (reg == A830_SMMU_CB_TLBIASID) { ++r->tlbiasid_writes; r->last_tlbiasid = val; }
+    else if (reg == A830_SMMU_CB_TLBIALL) { ++r->tlbiall_writes; }
+    else if (reg == A830_SMMU_CB_TLBSYNC) { ++r->tlbsync_writes; r->last_tlbsync = val; }
+    return 0;
+}
+static int rec_write64(void *c, size_t at, uint64_t val) {
+    auto *r = static_cast<SmmuTlbRecorder *>(c);
+    if (at + 8 <= r->regs.size()) memcpy(&r->regs[at], &val, 8);
+    const uint32_t reg = uint32_t(at & 0xFFF);
+    if (reg == A830_SMMU_CB_TLBIVAL) { ++r->tlbival_writes; r->last_tlbival = val; }
+    else if (reg == A830_SMMU_CB_TLBIVA) { ++r->tlbiva_writes; r->last_tlbival = val; }
+    else if (reg == A830_SMMU_CB_TLBIVAA || reg == A830_SMMU_CB_TLBIVAAL) { ++r->tlbivaa_writes; r->last_tlbivaa = val; }
+    return 0;
+}
+static int rec_barrier(void *) { return 0; }
+
+static void test_a830smmu_annibale_tlbival()
+{
+    adreno830_profile_value = A830ProfileAnnibale;
+    SmmuTlbRecorder rec{};
+    ArmSmmu4KIo io{&rec, 0x40000, rec_read32, rec_read64, rec_write32, rec_write64, rec_barrier};
+    A830SmmuPlatform plat{&rec, rec_now_us, rec_delay_us, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    A830SmmuConfig cfg{};
+    cfg.io = &io;
+    cfg.platform = plat;
+    cfg.sid_gpu = 0; cfg.sid_lpac = 1; cfg.sid_gmu = 5;
+    cfg.slot_gpu = 0; cfg.slot_lpac = 3; cfg.slot_gmu = 1;
+    cfg.cb_gpu = 0; cfg.cb_gmu = 2;
+    cfg.actlr = 0x303;
+    A830Smmu smmu{};
+    A830SmmuSurvey srv{};
+    assert(smmu.init(cfg) == kIOReturnSuccess);
+    assert(smmu.survey(&srv) == kIOReturnSuccess);
+    assert(smmu.annibale());
+    ArmSmmu4KContextImage img{};
+    img.ttbr0 = (1ull << 48) | 0x80000000ull; /* ASID = 1 */
+    img.tcr = A830SmmuAnnibaleTcr;
+    img.mair0 = A830SmmuAnnibaleMair0;
+    img.sctlr = A830SmmuAnnibaleSctlr;
+    assert(smmu.resetBank(0) == kIOReturnSuccess);
+    assert(smmu.programContext(0, img, 0x303, 0, nullptr) == kIOReturnSuccess);
+    const ArmSmmu4KIo *tio = smmu.tableIo();
+    const size_t cb0 = smmu.contextOffset(0); /* ASID = 1 */
+
+    /* 1. Single-page TLBIVAL: forwarded as 64-bit store with bankAsid=1, ZERO TLBIASID, 1 TLBSYNC=1 */
+    rec.resetCounts();
+    assert(tio->write64(tio->cookie, cb0 + A830_SMMU_CB_TLBIVAL, 0x20001ull | (99ull << 48)) == 0);
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbival_writes == 1 && rec.last_tlbival == (0x20001ull | (1ull << 48)));
+    assert(rec.tlbiasid_writes == 0 && rec.tlbsync_writes == 1 && rec.last_tlbsync == A830SmmuAnnibaleTlbSync);
+
+    /* 2. Exact boundary 512 pages (2 MiB): all 512 forwarded, ZERO TLBIASID, 1 TLBSYNC=1 */
+    rec.resetCounts();
+    for (uint64_t p = 0; p < A830_SMMU_TLBI_PAGE_LIMIT; ++p) {
+        assert(tio->write64(tio->cookie, cb0 + A830_SMMU_CB_TLBIVAL, (0x10000ull + p) | (1ull << 48)) == 0);
+    }
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbival_writes == 512 && rec.tlbiasid_writes == 0 && rec.tlbsync_writes == 1);
+
+    /* 3. Over limit (513 pages): stops forwarding at 512 and falls back to 1 TLBIASID(1) + TLBSYNC=1 */
+    rec.resetCounts();
+    for (uint64_t p = 0; p < A830_SMMU_TLBI_PAGE_LIMIT + 1u; ++p) {
+        assert(tio->write64(tio->cookie, cb0 + A830_SMMU_CB_TLBIVAL, (0x20000ull + p) | (1ull << 48)) == 0);
+    }
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbival_writes == 512 && rec.tlbiasid_writes == 1 && rec.last_tlbiasid == 1 && rec.tlbsync_writes == 1);
+
+    /* 4. Explicit TLBIASID / teardown: 1 TLBIASID(1) + 1 TLBSYNC=1 */
+    rec.resetCounts();
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBIASID, 1u) == 0);
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbival_writes == 0 && rec.tlbiasid_writes == 1 && rec.last_tlbiasid == 1 && rec.tlbsync_writes == 1);
+
+    /* 5. Bare TLBSYNC (e.g. sync_after_map): emits 1 TLBIASID(1) + 1 TLBSYNC=1 */
+    rec.resetCounts();
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbival_writes == 0 && rec.tlbiasid_writes == 1 && rec.last_tlbiasid == 1 && rec.tlbsync_writes == 1);
+
+    /* 6. TLBIVAA preserves upper bits (no ASID rewrite) */
+    rec.resetCounts();
+    assert(tio->write64(tio->cookie, cb0 + A830_SMMU_CB_TLBIVAA, 0x12345ull | (7ull << 48)) == 0);
+    assert(tio->write32(tio->cookie, cb0 + A830_SMMU_CB_TLBSYNC, UINT32_MAX) == 0);
+    assert(rec.tlbivaa_writes == 1 && rec.last_tlbivaa == (0x12345ull | (7ull << 48)));
+    assert(rec.tlbiasid_writes == 0 && rec.tlbsync_writes == 1);
+
+    printf("  [OK] Test 6: A830Smmu p1 (annibale) TLBIVAL <= 512, >512 fallback, explicit/bare TLBIASID\n");
+}
+
 int main()
 {
     printf("Running wuji Adreno NativeAdrenoVm O(M) fast-path ASan+UBSan tests...\n");
@@ -747,6 +877,7 @@ int main()
     test_overlap_find_reserve_and_detach();
     test_over_262k_spans_no_oom();
     test_dual_region();
+    test_a830smmu_annibale_tlbival();
     printf("wuji Adreno NativeAdrenoVm O(M) fast-path tests: ALL PASS\n");
     return 0;
 }

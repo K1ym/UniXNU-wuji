@@ -1267,12 +1267,15 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 			if (irq_falling) {
 				gIn.irqHighStreak = 0U;
 				poll_now = true;
-			} else if (irq_low && since_valid_ns >= 7000000ULL) {
+			} else if (irq_low && since_valid_ns >= 4000000ULL) {
+				/* fix25: Tighten held-low fallback 7000 -> 4000 us (matches GT9976N 120/240 Hz
+				 * scan cadence) and skip the extra 16 B header probe round-trip once knownThpLen
+				 * is learned so the single-shot SPI DMA read completes before the next SRAM write. */
 				gIn.irqHighStreak = 0U;
 				poll_now = true;
-				probe_hdr_first = (gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
+				probe_hdr_first = !(gIn.thpMode && gIn.knownThpLen >= GT9976_THP_HDR_LEN + 6U);
 			} else {
-				uint64_t fb_ns = (gIn.hadTouch || active_tail) ? 8000000ULL : 16000000ULL;
+				uint64_t fb_ns = (gIn.hadTouch || active_tail) ? 4000000ULL : 16000000ULL;
 				if (since_valid_ns >= fb_ns) {
 					gIn.irqHighStreak = 0U;
 					poll_now = true;

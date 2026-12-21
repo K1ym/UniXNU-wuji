@@ -3,8 +3,8 @@
 #include "A830Regs.h"
 #include <string.h>
 #include <IOKit/IOLib.h>
-#include <kern/clock.h>
 #ifndef ADRENO830_HOST_TEST
+#include <kern/clock.h>
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 #endif
 
@@ -76,6 +76,7 @@ uint32_t A830Smmu::tcrWithUpper(uint32_t tcr)
     return (tcr&~(kTcrWalk0<<16))|((tcr&kTcrWalk0)<<16)|A830_SMMU_TCR_EPD1|A830_SMMU_TCR_TG1_4K;
 }
 
+static void annibaleTlbResetOwner(const A830Smmu *owner);
 IOReturn A830Smmu::init(const A830SmmuConfig &config)
 {
     if(initialized_)return kIOReturnBusy;
@@ -90,6 +91,7 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
     config_=config;io_=*io;
     /* One profile for the object's life: the restore replays, the VM's TLB I/O and the polling follow what S3 programmed. */
     annibale_=adreno830_annibale()!=0;sgfsr_seen_=0;
+    annibaleTlbResetOwner(this);
     for(unsigned i=0;i<MaxBanks;++i) {
         banks_[i]=Bank{};banks_[i].owner=this;banks_[i].cb=uint8_t(i);banks_[i].intid=i<4?config.irq_cb[i]:0;
     }
@@ -904,15 +906,71 @@ const NativeAdrenoSmmuProgrammer *A830Smmu::programmer()
     return initialized_ && surveyed_?&programmer_:nullptr;
 }
 
+/* Per-(A830Smmu, bank) targeted TLB invalidation tracker for the annibale profile (kept file-local so
+ * A830Smmu.h stays ABI-unchanged). Forward up to A830_SMMU_TLBI_PAGE_LIMIT (512) 64-bit TLBIVA* stores
+ * followed by a single TLBSYNC = 1, avoiding full-ASID TLBIASID 50 ms stalls on small unmaps. Fall back
+ * to one TLBIASID(bankAsid) + TLBSYNC = 1 for > 512 pages, explicit TLBIASID/TLBIALL, I/O error,
+ * bare TLBSYNC, or when boot-arg pagani-smmu-tlbi-asid=1 is set. */
+namespace {
+struct AnnibaleTlbSlot {
+    const A830Smmu *owner;
+    uint32_t bank;
+    uint32_t targeted;
+    bool force_asid;
+};
+constexpr unsigned kAnnibaleTlbSlots=16u;
+AnnibaleTlbSlot gAnnibaleTlb[kAnnibaleTlbSlots]={};
+volatile uint32_t gAnnibaleTlbLock=0u;
+int gAnnibaleForceAsid=-1;
+void annibaleTlbLock()
+{
+    while(__atomic_exchange_n(&gAnnibaleTlbLock,1u,__ATOMIC_ACQUIRE)!=0u) {}
+}
+void annibaleTlbUnlock()
+{
+    __atomic_store_n(&gAnnibaleTlbLock,0u,__ATOMIC_RELEASE);
+}
+bool annibaleForceAsidEnabled()
+{
+    int cached=__atomic_load_n(&gAnnibaleForceAsid,__ATOMIC_RELAXED);
+    if(cached>=0)return cached!=0;
+    uint32_t force=0u;
+#ifndef ADRENO830_HOST_TEST
+    PE_parse_boot_argn("pagani-smmu-tlbi-asid",&force,sizeof(force));
+#endif
+    __atomic_store_n(&gAnnibaleForceAsid,force?1:0,__ATOMIC_RELAXED);
+    return force!=0u;
+}
+AnnibaleTlbSlot *annibaleTlbSlotLocked(const A830Smmu *owner,uint32_t bank,bool create)
+{
+    AnnibaleTlbSlot *freeSlot=nullptr;
+    for(unsigned i=0;i<kAnnibaleTlbSlots;++i) {
+        if(gAnnibaleTlb[i].owner==owner && gAnnibaleTlb[i].bank==bank)return &gAnnibaleTlb[i];
+        if(!freeSlot && !gAnnibaleTlb[i].owner)freeSlot=&gAnnibaleTlb[i];
+    }
+    if(create && freeSlot) {
+        freeSlot->owner=owner;freeSlot->bank=bank;freeSlot->targeted=0u;freeSlot->force_asid=false;
+        return freeSlot;
+    }
+    return nullptr;
+}
+} /* namespace */
+static void annibaleTlbResetOwner(const A830Smmu *owner)
+{
+    annibaleTlbLock();
+    for(unsigned i=0;i<kAnnibaleTlbSlots;++i) {
+        if(gAnnibaleTlb[i].owner==owner)gAnnibaleTlb[i]={};
+    }
+    annibaleTlbUnlock();
+}
+
 /* The VM's TLB I/O (ARCHITECTURE 4.6.4): the kit issues TLBIVAL with write64 (one 64-bit store here as on io_), TLBIASID and
  * TLBSYNC with write32, and polls TLBSTATUS with read32 up to its poll budget. A TLBSYNC write starts the clock; a busy status
  * after ten spins waits 1, 2, 4 ... 1024 us before returning, and a sync still busy after 10 ms reads as an I/O error, so the
  * kit fails the transaction and the VM keeps every page (no retry).
- * Annibale: the kit's invalidations (TLBIVA*, TLBIASID, TLBIALL) of a bank are dropped and each TLBSYNC it writes goes out as
- * TLBIASID of the bank's own ASID followed by TLBSYNC = 1 (kernel-sequences 7.5, 14 #12). The kit always writes its
- * invalidations after the leaves are published and completes them with a TLBSYNC, so the one TLBIASID written right before
- * that TLBSYNC covers every dropped one (all leaves are nG: the ASID is the whole space); a TLBSYNC without an invalidation
- * only costs an extra one. */
+ * Annibale (fix25): targeted TLBIVAL/TLBIVA* batches of <= 512 pages are forwarded as single 64-bit stores and completed with
+ * one TLBSYNC = 1; larger batches (> 512 pages), explicit TLBIASID/TLBIALL, teardown, or bare TLBSYNC emit one TLBIASID of the
+ * bank's own ASID followed by TLBSYNC = 1. */
 int A830Smmu::tableBank(size_t at) const
 {
     if(!surveyed_)return -1;
@@ -949,11 +1007,31 @@ int A830Smmu::tableWrite32(void *cookie,size_t at,uint32_t value)
     const int bank=s->tableBank(at);
     const uint32_t reg=uint32_t(at&0xFFF);
     if(bank>=0 && s->annibale_) {
-        if(reg==A830_SMMU_CB_TLBIASID || reg==A830_SMMU_CB_TLBIALL)return 0;   /* the TLBIASID before the TLBSYNC covers it */
+        if(reg==A830_SMMU_CB_TLBIASID || reg==A830_SMMU_CB_TLBIALL) {
+            annibaleTlbLock();
+            if(AnnibaleTlbSlot *slot=annibaleTlbSlotLocked(s,unsigned(bank),true))slot->force_asid=true;
+            annibaleTlbUnlock();
+            return 0;   /* emitted as one TLBIASID right before TLBSYNC */
+        }
         if(reg==A830_SMMU_CB_TLBSYNC) {
-            ++s->writes_;
-            const int failed=s->io_.write32(s->io_.cookie,at-reg+A830_SMMU_CB_TLBIASID,s->bankAsid(unsigned(bank)));
-            if(failed)return failed;
+            bool need_asid=true;
+            if(!annibaleForceAsidEnabled()) {
+                annibaleTlbLock();
+                if(AnnibaleTlbSlot *slot=annibaleTlbSlotLocked(s,unsigned(bank),false)) {
+                    need_asid=slot->force_asid || slot->targeted==0u || slot->targeted>A830_SMMU_TLBI_PAGE_LIMIT;
+                    *slot={};
+                }
+                annibaleTlbUnlock();
+            } else {
+                annibaleTlbLock();
+                if(AnnibaleTlbSlot *slot=annibaleTlbSlotLocked(s,unsigned(bank),false))*slot={};
+                annibaleTlbUnlock();
+            }
+            if(need_asid) {
+                ++s->writes_;
+                const int failed=s->io_.write32(s->io_.cookie,at-reg+A830_SMMU_CB_TLBIASID,s->bankAsid(unsigned(bank)));
+                if(failed)return failed;
+            }
             value=A830SmmuAnnibaleTlbSync;
         }
     }
@@ -967,9 +1045,40 @@ int A830Smmu::tableWrite32(void *cookie,size_t at,uint32_t value)
 int A830Smmu::tableWrite64(void *cookie,size_t at,uint64_t value)
 {
     A830Smmu *s=static_cast<A830Smmu *>(cookie);
+    const int bank=s->tableBank(at);
     const uint32_t reg=uint32_t(at&0xFFF);
-    if(s->annibale_ && s->tableBank(at)>=0 && (reg==A830_SMMU_CB_TLBIVA || reg==A830_SMMU_CB_TLBIVAA ||
-        reg==A830_SMMU_CB_TLBIVAL || reg==A830_SMMU_CB_TLBIVAAL))return 0;   /* the TLBIASID before the TLBSYNC covers it */
+    if(s->annibale_ && bank>=0 && (reg==A830_SMMU_CB_TLBIVA || reg==A830_SMMU_CB_TLBIVAA ||
+        reg==A830_SMMU_CB_TLBIVAL || reg==A830_SMMU_CB_TLBIVAAL)) {
+        if(annibaleForceAsidEnabled()) {
+            annibaleTlbLock();
+            if(AnnibaleTlbSlot *slot=annibaleTlbSlotLocked(s,unsigned(bank),true))slot->force_asid=true;
+            annibaleTlbUnlock();
+            return 0;
+        }
+        bool overflow=false;
+        annibaleTlbLock();
+        AnnibaleTlbSlot *slot=annibaleTlbSlotLocked(s,unsigned(bank),true);
+        if(!slot || slot->force_asid || slot->targeted>=A830_SMMU_TLBI_PAGE_LIMIT) {
+            if(slot)slot->force_asid=true;
+            overflow=true;
+        } else {
+            ++slot->targeted;
+        }
+        annibaleTlbUnlock();
+        if(overflow)return 0;   /* > 512 pages: TLBSYNC will emit one TLBIASID */
+        if(reg==A830_SMMU_CB_TLBIVA || reg==A830_SMMU_CB_TLBIVAL) {
+            const uint32_t asid=s->bankAsid(unsigned(bank));
+            if(asid)value=(value&0x0000FFFFFFFFFFFFull)|(uint64_t(asid)<<48);
+        }
+        ++s->writes_;
+        const int failed=s->io_.write64(s->io_.cookie,at,value);
+        if(failed) {
+            annibaleTlbLock();
+            if(AnnibaleTlbSlot *errSlot=annibaleTlbSlotLocked(s,unsigned(bank),true))errSlot->force_asid=true;
+            annibaleTlbUnlock();
+        }
+        return failed;
+    }
     ++s->writes_;
     return s->io_.write64(s->io_.cookie,at,value);
 }

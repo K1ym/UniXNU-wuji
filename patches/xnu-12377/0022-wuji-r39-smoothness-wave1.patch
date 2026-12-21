@@ -1,0 +1,250 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: port Elden r39 smoothness wave 1 (4 MiB decmpfs, large profile, strip dev debug overhead)
+
+---
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+index 4c4b204..ab0062d 100644
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1781,6 +1781,17 @@ decmpfs_read_compressed(struct vnop_read_args *ap, int *is_compressed, decmpfs_c
+ 
+ 		/* clip to max upl size */
+ 		curUplSize = uplRemaining;
++#if defined(BCM2837) || (PAGE_SHIFT == 12)
++		/* On 4K-page systems, 64 MiB UPLs can exhaust kernel map space (ubc_upl_map kr=0x3 KERN_NO_SPACE).
++		 * Cap each chunk to 4 MiB (or alignment_size if larger) so decompression maps reliably. */
++		int64_t decmpfs_4k_cap = (4LL * 1024 * 1024);
++		if ((int64_t)alignment_size > decmpfs_4k_cap) {
++			decmpfs_4k_cap = (int64_t)alignment_size;
++		}
++		if (curUplSize > decmpfs_4k_cap) {
++			curUplSize = decmpfs_4k_cap;
++		}
++#endif
+ 		if (curUplSize > MAX_UPL_SIZE_BYTES) {
+ 			curUplSize = MAX_UPL_SIZE_BYTES;
+ 		}
+diff --git a/config/MASTER b/config/MASTER
+index 192e99c..3f6d2ca 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -182,7 +182,8 @@ options		IF_BRIDGE				# <if_bridge>
+ #
+ #  configurable kernel event related resources
+ #
+-options   CONFIG_KN_HASHSIZE=64		# <medium,large,xlarge>
++options   CONFIG_KN_HASHSIZE=128	# <large,xlarge>
++options   CONFIG_KN_HASHSIZE=64		# <medium>
+ options   CONFIG_KN_HASHSIZE=48		# <small,xsmall>
+ options   CONFIG_KN_HASHSIZE=20		# <bsmall>
+ 
+@@ -657,7 +658,8 @@ options         IOKIT		#				# <iokit>
+ #  configurable kernel related resources (CONFIG_THREAD_MAX needs to stay in
+ #  sync with bsd/conf/MASTER until we fix the config system... todo XXX
+ #
+-options   CONFIG_THREAD_MAX=2560		# <medium,large,xlarge>
++options   CONFIG_THREAD_MAX=4096	# <large,xlarge>
++options   CONFIG_THREAD_MAX=2560		# <medium>
+ options   CONFIG_THREAD_MAX=1536		# <small,xsmall>
+ options   CONFIG_THREAD_MAX=1024		# <bsmall>
+ 
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index fa3d43f..7e5b351 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -17,9 +17,9 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+-#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 large msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+@@ -47,11 +47,11 @@
+ #  MULTIPATH =      [ multipath mptcp ]
+ #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
+ #  IOKIT_RELEASE =  [ IOKIT_BASE ]
+-#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats ]
+ #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
+ #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
+ #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
+-#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ 
+ #  CPU_COUNTERS_BASE = [ ]
+@@ -61,7 +61,7 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE alternate_debugger PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #if SOC_IS_VIRTUALIZED
+@@ -71,7 +71,7 @@
+ #endif
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+@@ -115,7 +115,7 @@ options		ALTERNATE_DEBUGGER	# <alternate_debugger>
+ 
+ options   CONFIG_VNODES=1024		# <xsmall>
+ 
+-options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall,large>
+ 
+ options	  CONFIG_MACH_APPROXIMATE_TIME
+ 
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 53ede01..7c4de17 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,11 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
++ifneq ($(CURRENT_MACHINE_CONFIG),BCM2837)
+ CFLAGS_DEVELOPMENT += -DIOASSERT=1
++else
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
++endif
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 2496023..61d9776 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -776,6 +776,7 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # sanitizer runtimes.
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
++ifneq ($(CURRENT_MACHINE_CONFIG),BCM2837)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+ # ubsan and kasan specific files, is generated for all builds during the
+@@ -791,6 +792,7 @@ UBSAN_CHECKS_FATAL =
+ UBSAN_DISABLED =
+ endif
+ endif
++endif
+ 
+ endif
+ 
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab..6aef0aa 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool
+diff --git a/osfmk/kern/lock_mtx.c b/osfmk/kern/lock_mtx.c
+index c8e0d1a..a58ca43 100644
+--- a/osfmk/kern/lock_mtx.c
++++ b/osfmk/kern/lock_mtx.c
+@@ -175,7 +175,7 @@ __lck_mtx_lock_is_sleepable_panic(lck_mtx_t *lck)
+ 	panic("Mutex %p is held as a full-mutex (spin-always lock attempted)", lck);
+ }
+ 
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ __abortlike
+ static void
+ __lck_mtx_preemption_disabled_panic(lck_mtx_t *lck, int expected)
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index 067f5e3..ee0c02a 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -180,7 +180,7 @@ lck_ticket_verify(lck_ticket_t *tlock)
+ 	}
+ }
+ 
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ #define HW_LCK_TICKET_VERIFY(lck)      hw_lck_ticket_verify(lck)
+ #define LCK_TICKET_VERIFY(lck)         lck_ticket_verify(lck)
+ #define LCK_TICKET_UNLOCK_VERIFY(l)    ({ \
+@@ -192,7 +192,7 @@ lck_ticket_verify(lck_ticket_t *tlock)
+ #define HW_LCK_TICKET_VERIFY(lck)      ((void)0)
+ #define LCK_TICKET_VERIFY(lck)         ((void)0)
+ #define LCK_TICKET_UNLOCK_VERIFY(l)    ((void)0)
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ MARK_AS_HIBERNATE_TEXT void
+ hw_lck_ticket_init(hw_lck_ticket_t *lck, lck_grp_t *grp)
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 25245be..e405723 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4294,6 +4294,7 @@ dtrace_get_thread_inprobe(thread_t thread)
+ 		return 0;
+ 	}
+ }
++#endif /* CONFIG_DTRACE */
+ 
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+@@ -4370,6 +4371,7 @@ kcov_stksz_set_thread_stack(thread_t thread, vm_offset_t stack)
+ }
+ #endif /* CONFIG_STKSZ */
+ 
++#if CONFIG_DTRACE
+ int64_t
+ dtrace_calc_thread_recent_vtime(thread_t thread)
+ {
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5..1d99d92 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10312,6 +10312,7 @@ zone_early_mem_init(vm_size_t size)
+  */
+ static bool any_zone_test_running = FALSE;
+ 
++#if IOTRACKING
+ static uintptr_t *
+ zone_copy_allocations(zone_t z, uintptr_t *elems, zone_pva_t page_index)
+ {
+@@ -10431,6 +10432,7 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
+ 	kfree_type(vm_offset_t, maxElems, array);
+ 	return KERN_SUCCESS;
+ }
++#endif /* IOTRACKING */
+ 
+ static int
+ zone_ro_basic_test_run(__unused int64_t in, int64_t *out)
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+index 3f37b4b..73b766d 100644
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -85,7 +85,7 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif CONFIG_ZLEAKS && (DEBUG || DEVELOPMENT)
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0

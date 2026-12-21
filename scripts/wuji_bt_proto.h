@@ -238,9 +238,9 @@ bool wuji_bt_should_suppress_ibs_sleep(bool keep_awake,
 
 /* Plan next automatic bring-up attempt for `consec_fails` prior failures.
  * Default schedule (`req_baud` == 0 or unsupported):
- *   0 -> 3200000 baud (51.2 MHz / div=1 LOW_SVS), 0 ms backoff
- *   1 -> 3000000 baud (48.0 MHz / div=1 LOW_SVS), 2000 ms backoff
- *   2 ->  115200 baud (7.3728 MHz / div=4 LOW_SVS), 5000 ms backoff
+ *   0 -> 115200 baud (proven clean boot), 0 ms backoff
+ *   1 -> 115200 baud, 2000 ms backoff
+ *   2 -> 115200 baud, 5000 ms backoff
  *   >= 3 -> false (fault latch for 120 s)
  * If `req_baud` is explicitly set (via `wuji-bt-baud`) to a supported baud
  * (115200, 2000000, 3000000, 3200000, or 4000000), attempt 0 uses `req_baud`

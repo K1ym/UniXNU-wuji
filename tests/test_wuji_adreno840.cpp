@@ -260,6 +260,14 @@ int main() {
     assert(feed("gl\n") && cr.kind == WUJI_CMD_GPU_TRACE);
     assert(feed("gp 0\r") && cr.kind == WUJI_CMD_GPU_PROFILE && cr.arg0 == 0);
 
+    /* fix25: maxlevel=18 unlocks 1200 MHz / b11 (20.8 GB/s DDR) on bin1, safely clamps on bin0 */
+    assert(18u <= Adreno830LevelMax);
+    assert(WUJI_GPU_BIN1_COUNT == 18u);
+    assert(wujiGpuBin1[17].khz == 1200000u && wujiGpuBin1[17].bus == 11u && wujiGpuBin1[17].bus_max == 11u);
+    assert(wujiGpuDdrKbps[11] == 20832031u);
+    assert(WUJI_GPU_BIN0_COUNT == 16u && wujiGpuBin0[15].khz == 1050000u);
+    assert((18u < WUJI_GPU_BIN0_COUNT ? 18u : WUJI_GPU_BIN0_COUNT) == 16u);
+
     printf("wuji sm8850 adreno 840v2 S0+GPUCC+GMU+ZAP+Votes+LLCC+COM4 tests: ALL PASS\n");
     return 0;
 }

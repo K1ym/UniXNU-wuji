@@ -20,6 +20,11 @@ on:
         required: false
         default: true
         type: boolean
+      publish_private_tag:
+        description: 'Publish zip to PRIVATE K1ym/UniXNU-wuji-artifacts release tag (no public binary artifact)'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build-gpu-addon:
@@ -28,35 +33,19 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      PRIV_REPO: 'K1ym/UniXNU-wuji-artifacts'
     steps:
-      - name: Checkout UniXNU-wuji (patches)
+      - name: Checkout UniXNU-wuji (patches & scripts)
         uses: actions/checkout@v4
         with:
           path: wuji
 
-      - name: Checkout UniXNU core + required GPU submodules
-        shell: bash
-        run: |
-          set -euo pipefail
-          git init UniXNU
-          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
-          git -C UniXNU fetch --depth=1 origin "${{ inputs.unixnu_rev }}"
-          git -C UniXNU checkout --detach FETCH_HEAD
-          git -C UniXNU submodule update --init --depth=1 --             drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
-
-      - name: Install macOS build tools (glslang, shaderc, spirv-tools, bison, llvm, ninja, rust)
+      - name: Install macOS build tools (glslang, shaderc, spirv-tools, bison, llvm, ninja)
         shell: bash
         run: |
           set -euo pipefail
           brew install glslang shaderc spirv-tools bison llvm ninja
-          rust_ver=$(python3 -c "import re; s=open('UniXNU/scripts/build-adreno-metal-bridge.py').read(); m=re.search(r'\+([0-9]+\.[0-9]+\.[0-9]+)', s); print(m.group(1) if m else 'stable')")
-          echo "Required Rust toolchain from build-adreno-metal-bridge.py: $rust_ver"
-          if ! rustup toolchain install "$rust_ver" --profile minimal --component rust-src; then
-            echo "Toolchain $rust_ver not on rustup channel; linking active default as $rust_ver"
-            rustup toolchain install stable --profile minimal --component rust-src
-            rustup toolchain link "$rust_ver" "$(rustc +stable --print sysroot)"
-          fi
-          rustup target add --toolchain "$rust_ver" aarch64-apple-ios || rustup target add aarch64-apple-ios
+          xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           /opt/homebrew/opt/llvm/bin/llvm-as --version
           /opt/homebrew/opt/bison/bin/bison --version
@@ -64,120 +53,89 @@ jobs:
           glslc --version
           spirv-val --version
 
-      - name: Fetch pinned metal2vulkan + Mesa and apply UniXNU + Wuji A840 patches
+      - name: Build Wuji GPU Addon (45 Mesa + 3 AdrenoMetal patches + outliner fix)
         shell: bash
         run: |
           set -euo pipefail
-          cp wuji/patches/mesa/wuji-a840-kgsl-chipid.patch UniXNU/patches/mesa/wuji-a840-kgsl-chipid.patch
-          python3 - <<'PY'
-          import json, subprocess, sys
-          from pathlib import Path
-
-          root = Path('UniXNU').resolve()
-          sys.path.insert(0, str(root / 'scripts'))
-          from mesa_patch_identity import validate_recorded_patches
-
-          def checkout(path, pin):
-              path.mkdir(parents=True, exist_ok=True)
-              subprocess.run(['git', 'init', '-q', str(path)], check=True)
-              subprocess.run(['git', '-C', str(path), 'fetch', '--depth=1',
-                              pin.get('mirror', pin['repository']), pin['commit']], check=True)
-              subprocess.run(['git', '-C', str(path), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
-
-          m2v_pin = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
-          checkout(root / '.cache/gpu-reference/metal2vulkan', m2v_pin)
-
-          pins_path = root / 'scripts/data/adreno-compiler-inputs.json'
-          pins = json.loads(pins_path.read_text())
-          if 'patches/mesa/wuji-a840-kgsl-chipid.patch' not in pins['patches']:
-              pins['patches'].append('patches/mesa/wuji-a840-kgsl-chipid.patch')
-              pins_path.write_text(json.dumps(pins, indent=2) + '\n')
-
-          mesa = root / '.cache/mesa-work'
-          checkout(mesa, pins['mesa'])
-          for patch in pins['patches']:
-              subprocess.run(['git', '-C', str(mesa), 'apply', str(root / patch)], check=True)
-          validate_recorded_patches(root, mesa, pins)
-          print('ALL_MESA_PATCHES_VALIDATED_OK (incl. wuji-a840-kgsl-chipid.patch)')
-          PY
-
-      - name: Setup Mesa Python venv
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m venv UniXNU/.cache/mesa-venv
-          UniXNU/.cache/mesa-venv/bin/python -m pip install --upgrade pip
-          UniXNU/.cache/mesa-venv/bin/python -m pip install -r UniXNU/scripts/requirements-adreno-compiler.txt
-
-      - name: Build Turnip (libvulkan_freedreno.dylib with Adreno 840 0x44050A01)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd UniXNU
-          # Xcode 16.4 ld_prime omits LC_DYLD_CHAINED_FIXUPS with -undefined dynamic_lookup unless -Wl,-fixup_chains is explicit
-          python3 - <<'PY'
-          from pathlib import Path
-          bp = Path('scripts/build-turnip-darwin.py')
-          bs = bp.read_text()
-          needle = "(k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
-          repl = "(k, flags + (['-Wl,-fixup_chains'] if 'link_args' in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',"
-          assert needle in bs, 'build-turnip-darwin.py link_args line not found'
-          bp.write_text(bs.replace(needle, repl, 1))
-          PY
-          python3 scripts/build-turnip-darwin.py --target "${{ inputs.target }}"
-          lib="build/mesa-tu-${{ inputs.target }}/src/freedreno/vulkan/libvulkan_freedreno.dylib"
-          ls -lh "$lib"
-          otool -l "$lib" | grep -E 'cmd LC_DYLD_CHAINED_FIXUPS|cmd LC_DYLD_INFO' || true
-          otool -l "$lib" | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS'
-          strings "$lib" | grep -E 'Adreno \(TM\) 840' | head -n 5
-
-      - name: Build metal2vulkan Rust bridge + NativeAdrenoMetal.bundle + NGPUADD2 gpu-addon
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd UniXNU
-          python3 scripts/build-adreno-metal-bridge.py --target "${{ inputs.target }}"
-          python3 scripts/build-adreno-metal-plugin.py --target "${{ inputs.target }}" --no-replay --reuse-bridge
-          mkdir -p build/wuji-out
-          pub_flag=""
-          if [ "${{ inputs.publish }}" = "true" ]; then
-            pub_flag="--publish"
+          pub_args=()
+          if [ "${{ inputs.publish }}" != "true" ]; then
+            pub_args+=(--no-publish)
           fi
-          plugin_dir="build/adreno-metal-plugin"
-          if [ "${{ inputs.target }}" = "ios27" ]; then
-            plugin_dir="build/adreno-metal-plugin27"
+          bash wuji/scripts/build-wuji-gpu-addon-devin.sh \
+            --unixnu-dir "$PWD/UniXNU" \
+            --wuji-dir "$PWD/wuji" \
+            --unixnu-rev "${{ inputs.unixnu_rev }}" \
+            --target "${{ inputs.target }}" \
+            "${pub_args[@]}"
+
+      - name: Publish zip to PRIVATE K1ym/UniXNU-wuji-artifacts release
+        if: inputs.publish_private_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
+          TAG: ${{ inputs.publish_private_tag }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          test -n "${GH_TOKEN}" || { echo "ERROR: secrets.ARTIFACTS_TOKEN is empty" >&2; exit 1; }
+          is_private="$(gh api "repos/${PRIV_REPO}" --jq '.private')"
+          if [ "$is_private" != "true" ]; then
+            echo "ERROR: ${PRIV_REPO} is NOT private (private=$is_private); refusing to publish binaries" >&2
+            exit 1
           fi
-          cp "$plugin_dir/trust.json" build/wuji-out/trust.json
-          ADRENO_PLUGIN_DIR="$PWD/$plugin_dir" python3 scripts/make-gpu-addon.py $pub_flag build/wuji-out/wuji-gpu-addon.bin
+          out_dir="$PWD/wuji/.cache/gpu-addon-${TARGET}"
+          zip_name="wuji-gpu-addon-${TARGET}-${TAG}.zip"
+          stage_dir="$PWD/priv-stage"
+          rm -rf "$stage_dir" && mkdir -p "$stage_dir"
+          for f in wuji-gpu-addon.bin cdhashes.txt SHA256SUMS trust.json build-report.json; do
+            if [ -f "$out_dir/$f" ]; then
+              cp "$out_dir/$f" "$stage_dir/$f"
+            elif [ "$f" = "build-report.json" ]; then
+              echo '{"note":"build-report.json not generated"}' > "$stage_dir/$f"
+            else
+              echo "ERROR: missing required addon output: $out_dir/$f" >&2
+              exit 1
+            fi
+          done
+          (cd "$stage_dir" && zip -q -9 "$PWD/../${zip_name}" wuji-gpu-addon.bin cdhashes.txt SHA256SUMS trust.json build-report.json)
+          ls -lh "$PWD/${zip_name}"
+          if gh release view "$TAG" --repo "$PRIV_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PWD/${zip_name}" --repo "$PRIV_REPO" --clobber
+          else
+            gh release create "$TAG" "$PWD/${zip_name}" \
+              --repo "$PRIV_REPO" \
+              --title "Wuji GPU Addon ${TARGET} (${TAG})" \
+              --notes "Automated private build from ${GITHUB_REPOSITORY}@${GITHUB_SHA} (UniXNU ${{ inputs.unixnu_rev }})"
+          fi
+          rm -rf "$stage_dir" "$PWD/${zip_name}"
+          echo "PASS: published ${zip_name} to PRIVATE ${PRIV_REPO} release ${TAG}"
 
-          # Extract CDHashes of all Mach-O binaries inside the addon for trustcache appending
-          python3 - <<'PY'
-          import hashlib, subprocess, sys
-          from pathlib import Path
-          root = Path('.').resolve()
-          sys.path.insert(0, str(root / 'scripts'))
-          import importlib.util
-          spec = importlib.util.spec_from_file_location('bbr', root / 'scripts/build-boot-runtime.py')
-          bbr = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(bbr)
-          addon = root / 'build/wuji-out/wuji-gpu-addon.bin'
-          work = root / 'build/wuji-out/cdhash-work'
-          work.mkdir(parents=True, exist_ok=True)
-          hashes = bbr.addon_hashes(addon, work)
-          (root / 'build/wuji-out/cdhashes.txt').write_text('\n'.join(hashes) + '\n')
-          sha = hashlib.sha256(addon.read_bytes()).hexdigest()
-          (root / 'build/wuji-out/SHA256SUMS').write_text(f'{sha}  wuji-gpu-addon.bin\n')
-          print(f'wuji-gpu-addon.bin: {addon.stat().st_size} bytes, sha256={sha}')
-          print(f'CDHashes ({len(hashes)}):', hashes)
-          PY
+      - name: Upload sanitized text metadata (when publish_private_tag is set)
+        if: inputs.publish_private_tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: wuji-gpu-addon-meta-${{ inputs.target }}-${{ inputs.publish_private_tag }}
+          path: |
+            wuji/.cache/gpu-addon-${{ inputs.target }}/cdhashes.txt
+            wuji/.cache/gpu-addon-${{ inputs.target }}/SHA256SUMS
+            wuji/.cache/gpu-addon-${{ inputs.target }}/build-report.json
+          if-no-files-found: warn
 
-      - name: Upload Wuji GPU Addon Artifact
+      - name: Upload Wuji GPU Addon Artifact (only when publish_private_tag is empty)
+        if: inputs.publish_private_tag == ''
         uses: actions/upload-artifact@v4
         with:
           name: wuji-gpu-addon-${{ inputs.target }}
           path: |
-            UniXNU/build/wuji-out/wuji-gpu-addon.bin
-            UniXNU/build/wuji-out/cdhashes.txt
-            UniXNU/build/wuji-out/SHA256SUMS
-            UniXNU/build/adreno-metal-plugin*/build-report.json
+            wuji/.cache/gpu-addon-${{ inputs.target }}/wuji-gpu-addon.bin
+            wuji/.cache/gpu-addon-${{ inputs.target }}/cdhashes.txt
+            wuji/.cache/gpu-addon-${{ inputs.target }}/SHA256SUMS
+            wuji/.cache/gpu-addon-${{ inputs.target }}/trust.json
+            wuji/.cache/gpu-addon-${{ inputs.target }}/build-report.json
           if-no-files-found: error
+
+      - name: Clean up built binaries
+        if: always()
+        shell: bash
+        run: |
+          rm -rf wuji/.cache/gpu-addon-* UniXNU/build priv-stage wuji-gpu-addon-*.zip

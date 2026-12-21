@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Build upgraded Wuji (Lenovo Legion Y700 SM8850 / Adreno 840v2) GPU Addon
-# (44-patch Mesa Turnip Gen8 + metal2vulkan v2 bridge + 2-patch AdrenoMetal plugin)
+# (45-patch Mesa Turnip Gen8 + metal2vulkan v2 bridge + 3-patch AdrenoMetal plugin)
 # on a macOS host (e.g. Devin Apple Silicon VM) and stage NGPUADD2 output into
 # WUJI_DIR/.cache/gpu-addon-<target>/wuji-gpu-addon.bin.
 set -euo pipefail
@@ -78,11 +78,13 @@ WUJI_MESA_PATCHES=(
   "wuji-05-a8xx-mutable-ubwc-and-cche-gate.patch"
   "wuji-06-a8xx-tile-cull-load-store-pred.patch"
   "wuji-07-darwin-async-bo-reap.patch"
+  "wuji-08-bo-cache-and-coherent-writeback.patch"
 )
 
 WUJI_ADRENO_METAL_PATCHES=(
   "0001-wuji-ios27-copy-readable-direct.patch"
   "0002-wuji-shared-shader-cache-sandbox-and-no-mesa-threads.patch"
+  "0003-wuji-ios27-triple-buffer-and-hdr-sdr-clamp.patch"
 )
 
 echo "=== Wuji Adreno 840 GPU Addon Build ==="
@@ -122,7 +124,7 @@ fi
 UNIXNU_DIR="$(cd "$UNIXNU_DIR" && pwd)"
 
 # 2. Stage Wuji Mesa patches, update adreno-compiler-inputs.json, checkout Mesa, apply & validate all 44 patches.
-echo "=== [2/7] Staging & validating 36 UniXNU + 8 Wuji A840 Mesa patches ==="
+echo "=== [2/7] Staging & validating 36 UniXNU + ${#WUJI_MESA_PATCHES[@]} Wuji A840 Mesa patches ==="
 for p in "${WUJI_MESA_PATCHES[@]}"; do
   cp "$WUJI_DIR/patches/mesa/$p" "$UNIXNU_DIR/patches/mesa/$p"
 done
@@ -182,7 +184,7 @@ print(f'PASS: ALL {len(pins["patches"])} MESA PATCHES APPLIED & VALIDATED (36 Un
 PY
 
 # 3. Idempotently apply the 2 Wuji AdrenoMetal v2 frontend patches (leaves bridge/patches/* untouched).
-echo "=== [3/7] Applying 2 Wuji AdrenoMetal v2 frontend patches ==="
+echo "=== [3/7] Applying ${#WUJI_ADRENO_METAL_PATCHES[@]} Wuji AdrenoMetal v2 frontend patches ==="
 AM_DIR="$UNIXNU_DIR/drivers/AdrenoMetal"
 for p in "${WUJI_ADRENO_METAL_PATCHES[@]}"; do
   patch_path="$WUJI_DIR/patches/adreno-metal/$p"
@@ -195,8 +197,9 @@ for p in "${WUJI_ADRENO_METAL_PATCHES[@]}"; do
   fi
 done
 
-# 4. Idempotently ensure -Wl,-fixup_chains is passed in build-turnip-darwin.py for Xcode 16.4+ ld_prime.
-echo "=== [4/7] Ensuring -Wl,-fixup_chains in build-turnip-darwin.py ==="
+# 4. Idempotently ensure -Wl,-fixup_chains in build-turnip-darwin.py and disable LLVM
+# Machine Outliner in build-adreno-metal-bridge.py (keeps rust-pac-rewrite.py fail-closed).
+echo "=== [4/7] Ensuring -Wl,-fixup_chains and bridge outliner flag ==="
 python3 - "$UNIXNU_DIR/scripts/build-turnip-darwin.py" <<'PY'
 import sys
 from pathlib import Path
@@ -213,8 +216,32 @@ else:
     print('  [patched] added -Wl,-fixup_chains to build-turnip-darwin.py')
 PY
 
+python3 - "$UNIXNU_DIR/scripts/build-adreno-metal-bridge.py" <<'PY'
+import sys
+from pathlib import Path
+
+bp = Path(sys.argv[1])
+bs = bp.read_text()
+flag = '-C llvm-args=-enable-machine-outliner=never'
+if flag in bs:
+    print('  [already present] -enable-machine-outliner=never in build-adreno-metal-bridge.py')
+else:
+    needle = "if ARM64E:\n    env['RUSTC_BOOTSTRAP'] = '1'\n"
+    inject = (
+        "if ARM64E:\n"
+        "    env['RUSTC_BOOTSTRAP'] = '1'\n"
+        "# Disable LLVM Machine Outliner so arm64e Rust 1.98+ never emits _OUTLINED_FUNCTION_*\n"
+        "# tail-jumps via callee-saved registers while keeping rust-pac-rewrite.py fail-closed.\n"
+        "if '-enable-machine-outliner=never' not in env.get('RUSTFLAGS', ''):\n"
+        "    env['RUSTFLAGS'] = (env.get('RUSTFLAGS', '') + ' -C llvm-args=-enable-machine-outliner=never').strip()\n"
+    )
+    assert needle in bs, 'build-adreno-metal-bridge.py ARM64E/RUSTC_BOOTSTRAP anchor not found'
+    bp.write_text(bs.replace(needle, inject, 1))
+    print('  [patched] injected -enable-machine-outliner=never into build-adreno-metal-bridge.py')
+PY
+
 if [ "$PATCHES_ONLY" = "1" ]; then
-  echo "=== --patches-only complete: all 44 Mesa patches + 2 AdrenoMetal patches verified! ==="
+  echo "=== --patches-only complete: all $((36 + ${#WUJI_MESA_PATCHES[@]})) Mesa patches + ${#WUJI_ADRENO_METAL_PATCHES[@]} AdrenoMetal patches verified! ==="
   exit 0
 fi
 
@@ -237,7 +264,7 @@ done
 
 RUST_VER="$(python3 -c "import re, sys; s=open(sys.argv[1]).read(); m=re.search(r'\+([0-9]+\.[0-9]+\.[0-9]+)', s); print(m.group(1) if m else '1.98.0')" "$UNIXNU_DIR/scripts/build-adreno-metal-bridge.py")"
 echo "  Required Rust toolchain: +$RUST_VER"
-if ! rustup toolchain list | grep -q "^${RUST_VER}"; then
+if ! rustup toolchain list | grep "^${RUST_VER}" >/dev/null; then
   if ! rustup toolchain install "$RUST_VER" --profile minimal --component rust-src; then
     echo "  Toolchain $RUST_VER not on rustup channel; linking stable sysroot as $RUST_VER"
     rustup toolchain install stable --profile minimal --component rust-src
@@ -256,7 +283,7 @@ if [ ! -x "$MESA_VENV/bin/meson" ]; then
 fi
 
 # 6. Build Turnip (libvulkan_freedreno.dylib) + verify mandatory A840 gates.
-echo "=== [6/7] Building Turnip (Adreno 840 Gen8 + 44 patches) for --target $TARGET ==="
+echo "=== [6/7] Building Turnip (Adreno 840 Gen8 + $((36 + ${#WUJI_MESA_PATCHES[@]})) patches) for --target $TARGET ==="
 (
   cd "$UNIXNU_DIR"
   python3 scripts/build-turnip-darwin.py --target "$TARGET"
@@ -314,6 +341,9 @@ trap 'rm -f "$TMP_ADDON"' EXIT
     python3 scripts/make-gpu-addon.py "${PUB_ARGS[@]}" "$TMP_ADDON"
   mv -f "$TMP_ADDON" "$OUT_DIR/wuji-gpu-addon.bin"
   cp "$PLUGIN_DIR/trust.json" "$OUT_DIR/trust.json"
+  if [ -f "$PLUGIN_DIR/build-report.json" ]; then
+    cp "$PLUGIN_DIR/build-report.json" "$OUT_DIR/build-report.json"
+  fi
 
   python3 - "$UNIXNU_DIR" "$OUT_DIR" <<'PY'
 import hashlib

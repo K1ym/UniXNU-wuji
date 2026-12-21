@@ -391,7 +391,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (touch_events != g->last_touch_ev) {
 		g->last_touch_ev = touch_events;
 		if (!screen_off) {
-			g->touch_hold_until_ms = now_ms + 1500ULL;
+			g->touch_hold_until_ms = now_ms + 650ULL;
 			g->boost_count++;
 		}
 	}
@@ -485,7 +485,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				want = cur;
 			}
 		} else {
-			/* Interactive cool floors (fix24): higher Prime/Perf headroom while cool (< 78 C). */
+			/* Interactive cool floors (fix25): higher Prime/Perf headroom while cool (< 84 C). */
 			uint32_t inter_floor = 0U;
 			if (gpu_heavy) {
 				inter_floor = (d == 0U) ? ((top * 90U) / 100U) : ((top * 92U) / 100U);
@@ -514,6 +514,14 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				demand = (lin_demand > cur_scaled) ? lin_demand : cur_scaled;
 			}
 
+			/* fix25: Prevent pure non-interactive background spikes from slamming Prime (d1)
+			 * to max OPP when touch and GPU are both inactive; cap non-interactive d1 busy
+			 * scaling to ~75% OPP while interactive/touch/GPU bursts keep full 4742 MHz. */
+			if (d == 1U && !touch_active && !gpu_active) {
+				uint32_t bg_prime_cap = (top * 75U) / 100U;
+				if (demand > bg_prime_cap) demand = bg_prime_cap;
+			}
+
 			uint32_t target_floor = flr;
 			if (inter_floor > target_floor) target_floor = inter_floor;
 			if (demand > target_floor) target_floor = demand;
@@ -530,15 +538,15 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
 		if (tier == 3U) {
-			/* >= 90 C or WUJI_THERM_EMERGENCY (clears <= 86 C): 35% d0 / 25% d1 */
+			/* >= 94 C or WUJI_THERM_EMERGENCY (clears <= 90 C): 35% d0 / 25% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U);
 			if (want > cap) want = cap;
 		} else if (tier == 2U) {
-			/* >= 84 C (clears <= 81 C): 55% d0 / 42% d1 */
+			/* >= 89 C (clears <= 86 C): 55% d0 / 42% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
 		} else if (tier == 1U) {
-			/* >= 78 C or WUJI_THERM_LIMITED (clears <= 75 C): 70% d0 / 55% d1 */
+			/* >= 84 C or WUJI_THERM_LIMITED (clears <= 81 C): 70% d0 / 55% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
 		}

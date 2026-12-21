@@ -1,0 +1,69 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: port Elden r40 AMP Edge IPI storm fix, unrecommended balance guard, and TG EFFICIENT routing
+
+---
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index d1eceac..db15d62 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1406,6 +1406,11 @@ sched_edge_default_preferred_pset(sched_clutch_t clutch, sched_bucket_t bucket)
+ 	/* Elden R41 / wuji fix23: keep kernel_task and system TGs on E-cluster; allow
+ 	 * non-kernel user TGs' TH_BUCKET_FIXPRI (CARenderServer / Metal workers) on Prime
+ 	 * so steal-silo foreign rebalance pulls spilled user FIXPRI threads back to Prime. */
++	/* fix25 / Elden r40: keep THREAD_GROUP_FLAGS_EFFICIENT TGs strictly on the 6 E-cores. */
++	if (clutch != NULL && clutch->sc_tg != NULL &&
++	    (thread_group_get_flags(clutch->sc_tg) & THREAD_GROUP_FLAGS_EFFICIENT) != 0) {
++		return sched_boot_pset->pset_id;
++	}
+ 	const bool user_fixpri = (bucket == TH_BUCKET_FIXPRI &&
+ 	    clutch != NULL && clutch->sc_tg != NULL &&
+ 	    thread_group_get_id(clutch->sc_tg) > THREAD_GROUP_CELLULAR);
+@@ -1546,7 +1551,9 @@ sched_edge_thread_preferred_pset(thread_t thread)
+ 	if (sched_bucket == TH_BUCKET_FIXPRI &&
+ 	    get_threadtask(thread) != kernel_task) {
+ 		uint64_t tg_id = clutch->sc_tg ? thread_group_get_id(clutch->sc_tg) : THREAD_GROUP_SYSTEM;
+-		if (tg_id != THREAD_GROUP_BACKGROUND &&
++		uint32_t tg_flags = clutch->sc_tg ? thread_group_get_flags(clutch->sc_tg) : 0;
++		if ((tg_flags & THREAD_GROUP_FLAGS_EFFICIENT) == 0 &&
++		    tg_id != THREAD_GROUP_BACKGROUND &&
+ 		    tg_id != THREAD_GROUP_VM &&
+ 		    tg_id != THREAD_GROUP_IO_STORAGE) {
+ 			pset_id_t p_pset = sched_edge_prime_pset_id();
+@@ -5856,10 +5863,14 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
+  * Called with idle_pset's lock held but drops it before returning.
+  */
+ static bool
+-sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pset)
++sched_edge_balance(processor_t idle_processor, processor_set_t idle_pset)
+ {
+ 	assert(idle_processor == current_processor());
++	const bool is_rec = idle_processor->is_recommended && pset_is_recommended(idle_pset);
+ 	pset_unlock(idle_pset);
++	if (!is_rec) {
++		return false;
++	}
+ 
+ 	/*
+ 	 * Iterate over all psets without acquiring pset locks, and racily
+@@ -6683,7 +6694,11 @@ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+ extern int sched_amp_spill_deferred_ipi;
+ extern int sched_amp_pcores_preempt_immediate_ipi;
+ 
++#if defined(BCM2837) && !defined(HAS_IPI)
++int sched_edge_migrate_ipi_immediate = 0;
++#else
+ int sched_edge_migrate_ipi_immediate = 1;
++#endif
+ 
+ sched_ipi_type_t
+ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched_ipi_event_t event)
+@@ -6729,7 +6744,8 @@ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sche
+ 				 */
+ 				uint64_t avg_execution_time_us =
+ 				    os_atomic_load(&preferred_pset->pset_execution_time[thread->th_sched_bucket].pset_avg_thread_execution_time, relaxed);
+-				if ((avg_execution_time_us * NSEC_PER_USEC) >= ml_cpu_signal_deferred_get_timer()) {
++				uint64_t defer_timer_ns = ml_cpu_signal_deferred_get_timer();
++				if (defer_timer_ns != 0 && (avg_execution_time_us * NSEC_PER_USEC) >= defer_timer_ns) {
+ 					return dst_idle ? SCHED_IPI_IDLE : SCHED_IPI_IMMEDIATE;
+ 				}
+ 			}

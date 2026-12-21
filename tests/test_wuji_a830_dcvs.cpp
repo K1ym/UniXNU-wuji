@@ -257,6 +257,61 @@ int main()
     dcvs.serviceTick(env.nowNs);
     assert(env.votedLevel <= 6); /* <= 382 MHz emergency cap */
 
+    /* 9. fix25: Default wakeBoostKhz upgrades 646000 -> 826000 (b7, level 13) and
+     *    pagani-gpu-dcvs-min=342 keeps screen-ON floor at 342 MHz (level 5) while
+     *    screen-OFF still drops cleanly to 160 MHz (level 1). */
+    {
+        pagani_screen_state = 0;
+        FakeEnv env2{};
+        env2.votedLevel = 5;
+        A830PowerIo io2{&env2, fakeRead32, fakeWrite32, fakeBarrier};
+        A830PowerEnv penv2{&env2, fakeNow, fakeSleepUs, fakeDelayUs, fakeLock, fakeUnlock, fakeWait, fakeWake, fakeStartThread};
+        A830PowerConfig pcfg2{};
+        pcfg2.slumber = A830SlumberOff;
+        pcfg2.screenSlumber = A830SlumberOff;
+        pcfg2.ifpc = false;
+        A830PowerOps pops2{};
+        pops2.context = &env2;
+        pops2.lastSubmitted = fakeLastSub;
+        pops2.retired = fakeRetired;
+        A830PowerState power2{};
+        assert(power2.init(pcfg2, io2, penv2, pops2) == kIOReturnSuccess);
+        power2.start(5, 2);
+        A830DcvsConfig cfg2{};
+        assert(cfg2.wakeBoostKhz == 646000u); /* header untouched; A830Dcvs::init lifts to 826000 */
+        cfg2.governor = true;
+        cfg2.minMhz = 342;
+        cfg2.maxMhz = 1200;
+        cfg2.maxGiven = true;
+        cfg2.maxLevel = 18;
+        cfg2.acd = true;
+        cfg2.initialLevel = 5;
+        cfg2.initialBus = 2;
+        cfg2.hostFloorKbps = ddrKbps[6];
+        cfg2.hostBootKbps = ddrKbps[11];
+        A830DcvsTable tbl2{wujiGpuBin1, WUJI_GPU_BIN1_COUNT, ddrKbps, 12};
+        A830DcvsOps dops2{&env2, fakePerfVote, fakeHostDdr, nullptr, nullptr, nullptr};
+        A830Dcvs dcvs2{};
+        assert(dcvs2.init(cfg2, tbl2, io2, penv2, dops2, &power2, nullptr, &tsens) == kIOReturnSuccess);
+        dcvs2.serviceTick(env2.nowNs);
+        assert(dcvs2.stats().floor == 5); /* 342 MHz */
+        assert(dcvs2.stats().ceiling == 18); /* 1200 MHz */
+        dcvs2.noteDisplayWait();
+        dcvs2.serviceTick(env2.nowNs);
+        assert(env2.votedLevel == 13); /* exact wakeBoostKhz = 826 MHz (b7) */
+        assert(env2.votedBus >= 6);
+        /* Screen-ON idle settles at floor 342 MHz (level 5) */
+        env2.nowNs += 500ull * kNsPerMs;
+        dcvs2.serviceTick(env2.nowNs);
+        assert(env2.votedLevel == 5);
+        /* Screen-OFF still drops to 160 MHz (level 1) even with minMhz=342 */
+        pagani_screen_state = 1;
+        env2.nowNs += 16ull * kNsPerMs;
+        dcvs2.serviceTick(env2.nowNs);
+        assert(env2.votedLevel == 1);
+        pagani_screen_state = 0;
+    }
+
     printf("wuji sm8850 adreno 840 A830Dcvs 120Hz pacing tests: ALL PASS (level=%u votes=%u)\n",
            unsigned(env.votedLevel), unsigned(env.voteCalls));
     return 0;

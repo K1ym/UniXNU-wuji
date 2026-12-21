@@ -1,0 +1,72 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index eb6395a..cfe7281 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -578,6 +578,17 @@ static id deviceForPort(unsigned port) {
+             return device;
+         }
+ #else
++#if defined(__arm64e__)
++        // Clamp HDR/EDR tone-mapping to SDR headroom across all processes (including clients
++        // such as Feiniu Photo playing HDR video) unless boot-arg hdr-unlock=1 is set.
++        if (!bootArgSet("hdr-unlock=1")) {
++            setenv("CA_FORCE_SDR_TONEMAP", "1", 1);
++            setenv("CA_MAX_TONEMAP_HEADROOM", "1", 1);
++            setenv("CA_FRAMEBUFFER_EDR_HEADROOM", "1", 1);
++            setenv("CA_LIB_EDR_HEADROOM_REQUEST", "1", 1);
++            setenv("CA_DISABLE_LUMA_BOOST", "1", 1);
++        }
++#endif
+         if (!nativeIsRenderServer()) return device = clientDevice(port);
+ #endif
+         // The discovery releases the accelerator port when it is done; the monitor and the scanout client keep using it.
+@@ -903,17 +914,17 @@ static id deviceForPort(unsigned port) {
+ }
+ @end
+ 
+-#if TARGET_OS_OSX
+-#include <objc/runtime.h>
+-#include <mach/mach_time.h>
+-#include <atomic>
+-// WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
+-//
+ // ca-triple-buffer=1 sets QuartzCore's debug option CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_):
+ // CoreAnimation renders a frame ahead instead of starting each frame only after the last one's buffer came back, which it otherwise
+ // does whenever a frame took longer than a refresh (DroidVM: a heavy window drag from 56-60 to 61-67 frames a second).
++// On iPadOS 27 (backboardd), also set the env var early before QuartzCore reads options.
+ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
++#if TARGET_OS_OSX
+     if (strcmp(getprogname(), "WindowServer") || !publish::bootArgSet("ca-triple-buffer=1")) return;
++#else
++    if (strcmp(getprogname(), "backboardd") || !publish::bootArgSet("ca-triple-buffer=1")) return;
++    setenv("CA_FORCE_TRIPLE_BUFFERED_LATENCY", "1", 1);
++#endif
+     auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+     auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+     // The option's index differs between QuartzCore builds, so it is found by its name.
+@@ -928,6 +939,12 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
+     os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)", set ? "set" : "not found", index);
+ }
+ 
++#if TARGET_OS_OSX
++#include <objc/runtime.h>
++#include <mach/mach_time.h>
++#include <atomic>
++// WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
++
+ // ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which QuartzCore puts on the
+ // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
+ // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..f9d980b 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1433,7 +1433,7 @@ static void armPurgeAge() {
+    if(trimEnv && trimEnv[0]=='1' && trimEnv[1]==0) {
+     const size_t released=nmb_device_release_kept_memory(gDevice);
+     gPressureEvents[2]+=released;
+-    trimTurnipBoCache(1);
++    trimTurnipBoCache(20);
+    }
+   }
+   armPurgeAge();

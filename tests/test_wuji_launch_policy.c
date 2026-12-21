@@ -52,6 +52,13 @@ test_lite_lists(void)
 		"com.apple.watchdogd", "com.apple.identityservicesd", "com.apple.locationd", "com.apple.CommCenter",
 		"com.apple.fairplayd.A2", "com.apple.adid", "com.apple.coreduetd", "com.apple.PerfPowerServices",
 		"com.apple.cameracaptured", "com.apple.passd", "com.apple.fskitd", "com.apple.aonsensed",
+		"com.apple.tailspind", "com.apple.hangreporter", "com.apple.corecaptured", "com.apple.analyticsd",
+		"com.apple.coresymbolicationd", "com.apple.ReportCrash", "com.apple.lskdd", "com.apple.prngseedd",
+		"com.apple.nfcd", "com.apple.seld", "com.apple.modelmanagerd", "com.apple.generativeexperiencesd",
+		"com.apple.privatecloudcomputed", "com.apple.intelligencetasksd", "com.apple.biomed", "com.apple.triald",
+		"com.apple.triald.system", "com.apple.diagnosticd", "com.apple.osanalytics.osanalyticshelper",
+		"com.apple.spindump", "com.apple.symptomsd", "com.apple.suggestd", "com.apple.proactiveeventtracker",
+		"com.apple.homed", "com.apple.UsageTrackingAgent",
 	};
 	for (size_t i = 0; i < sizeof(must) / sizeof(must[0]); i++) {
 		char key[128];
@@ -69,10 +76,12 @@ test_lite_lists(void)
 	assert(count(buf, "<key>") == count(buf, "</key><true/>"));
 	assert(count(buf, "<false/>") == 0);
 	size_t lite1 = len;
+	printf("lite=1 plist bytes: %zu / %d\n", lite1, WUJI_LAUNCH_POLICY_MAX);
 
 	assert(wuji_launch_policy_build(buf, sizeof(buf), 1, 2, "", "", &len) == 0);
 	assert(len > lite1);
 	assert(count(buf, "<key>com.apple.iconservices.iconservicesagent</key><true/>") == 1);
+	printf("lite=2 plist bytes: %zu / %d\n", len, WUJI_LAUNCH_POLICY_MAX);
 
 	/* Unknown lite values mean no lite list. */
 	assert(wuji_launch_policy_build(buf, sizeof(buf), 0, 7, "", "", &len) == 0);
@@ -131,6 +140,7 @@ test_rejects_markup_and_overflow(void)
 	big[sizeof(big) - 1] = '\0';
 	assert(wuji_launch_policy_build(buf, sizeof(buf), 1, 2, big, big, &len) == 0);
 	assert(len < WUJI_LAUNCH_POLICY_MAX);
+	printf("worst-case plist bytes (lite=2 + 2x255): %zu / %d\n", len, WUJI_LAUNCH_POLICY_MAX);
 }
 
 /* The kernel compiles bsd/kern/wuji_launch_policy.h from the patch: it must equal scripts/wuji_launch_policy.h. */

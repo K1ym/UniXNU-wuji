@@ -14,7 +14,7 @@
 
 #include <stddef.h>
 
-#define WUJI_LAUNCH_POLICY_MAX     4096
+#define WUJI_LAUNCH_POLICY_MAX     8192
 #define WUJI_LAUNCH_POLICY_EINVAL  22
 #define WUJI_LAUNCH_POLICY_ENOSPC  28
 
@@ -39,7 +39,13 @@ static const char wuji_launch_policy_lite_jobs[] =
     "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
-    "com.apple.cameracaptured,com.apple.fskitd,com.apple.fskit.fskitd,com.apple.aonsensed";
+    "com.apple.cameracaptured,com.apple.fskitd,com.apple.fskit.fskitd,com.apple.aonsensed,"
+    "com.apple.tailspind,com.apple.hangreporter,com.apple.corecaptured,com.apple.analyticsd,com.apple.coresymbolicationd,"
+    "com.apple.ReportCrash,com.apple.lskdd,com.apple.prngseedd,com.apple.nfcd,com.apple.seld,"
+    "com.apple.modelmanagerd,com.apple.generativeexperiencesd,com.apple.privatecloudcomputed,com.apple.intelligencetasksd,"
+    "com.apple.biomed,com.apple.triald,com.apple.triald.system,com.apple.diagnosticd,com.apple.osanalytics.osanalyticshelper,"
+    "com.apple.spindump,com.apple.symptomsd,com.apple.suggestd,com.apple.proactiveeventtracker,com.apple.homed,"
+    "com.apple.UsageTrackingAgent";
 /* lite=2 also disables the icon service (icons lose their artwork; diagnosis only). */
 static const char wuji_launch_policy_lite2_jobs[] = "com.apple.iconservices.iconservicesagent";
 
