@@ -20,3 +20,5 @@
 0022-wuji-r39-smoothness-wave1.patch
 0023-wuji-r40-sched-edge-ipi-fix.patch
 0024-wuji-v32-union-root-fsid.patch
+0025-wuji-psci-idle.patch
+0026-wuji-webkit-mig-trace.patch

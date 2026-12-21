@@ -272,7 +272,12 @@ WujiBtState *getOrAllocState() {
 	if (st) return st;
 	WujiBtState *cand = static_cast<WujiBtState *>(IOMallocZeroData(sizeof(WujiBtState)));
 	if (!cand) return nullptr;
-	cand->ibsKeepAwake = true;
+	/* Default to fix23-spi0 safe IBS mode (no 0xFE wire suppression); opt-in via wuji-bt-keep-awake=1. */
+	cand->ibsKeepAwake = false;
+	unsigned keepAwake = 0U;
+	if (PE_parse_boot_argn("wuji-bt-keep-awake", &keepAwake, sizeof(keepAwake)) && keepAwake != 0U) {
+		cand->ibsKeepAwake = true;
+	}
 	unsigned allowSleep = 0U;
 	if (PE_parse_boot_argn("wuji-bt-sleep", &allowSleep, sizeof(allowSleep)) && allowSleep != 0U) {
 		cand->ibsKeepAwake = false;
@@ -1029,7 +1034,7 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return 0U;
-	if (wuji_bt_should_suppress_ibs_sleep(st->ibsKeepAwake, !st->stage1Only && st->powered, p, n)) {
+	if (wuji_bt_should_suppress_ibs_sleep(st->ibsKeepAwake, st->ready && !st->stage1Only && st->powered, p, n)) {
 		st->ibsSleepSuppressed++;
 		return 1U;
 	}
@@ -1462,6 +1467,9 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		(void)powerOffInternal(st, "mode-switch");
 	}
 
+	unsigned stopAt = 0U;
+	(void)PE_parse_boot_argn("wuji-bt-stop-at", &stopAt, sizeof(stopAt));
+
 	setStage(st, "resources", -1);
 	int rc = ensureResources(st);
 	if (rc != 0) { setStage(st, "resources-fail", rc); return rc; }
@@ -1474,12 +1482,16 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 			setStage(st, "lun4-fail", -EIO);
 			return -EIO;
 		}
+		IOLog("wuji: bt: step=1/lun4-ok slot=%s blks=%llu\r\n",
+		      st->btSlot, (unsigned long long)st->btPartBlocks);
 		wlog("wuji: bt: lun4-ok slot=%s blks=%llu\r\n",
 		     st->btSlot, (unsigned long long)st->btPartBlocks);
+		if (stopAt == 1U) { setStage(st, "STOP-1-lun4", 0); return 0; }
 		waitForWifiCoexSettle(st);
 	}
 
 	setStage(st, "wcn-pwr", -2);
+	IOLog("wuji: bt: step=2/wcn-pwr-enter owners=0x%x\r\n", wuji_wcn_power_owners());
 	rc = wuji_wcn_power_get(WUJI_WCN_BT);
 	if (rc != 0) { setStage(st, "wcn-pwr-fail", rc); return rc; }
 	st->powered    = true;
@@ -1487,8 +1499,11 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	st->gated      = true;
 	st->ready      = false;
 	resetRxH4Tracker(st);
+	IOLog("wuji: bt: step=2/wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
+	      wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
 	wlog("wuji: bt: wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
 	     wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
+	if (stopAt == 2U) { setStage(st, "STOP-2-wcn-pwr", 0); return 0; }
 
 	/* Hold UART GPIOs 24..27 in GPIO func=0 & drive BT_EN LOW for 100 ms before clocks/release */
 	setUartPins(st, false);
@@ -1520,14 +1535,21 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		return -ENXIO;
 	}
 
+	IOLog("wuji: bt: step=3/gcc-clk-ok wrap=0x%08x fw=0x%08x dfs=%u\r\n",
+	      st->wrapperVer, st->seFwRev, st->dfsEn);
+	if (stopAt == 3U) { setStage(st, "STOP-3-gcc-clk", 0); return 0; }
 	setStage(st, "smmu", -4);
+	IOLog("wuji: bt: step=4/smmu-enter\r\n");
 	if (!smmuProgramBypass(st)) {
 		setStage(st, "smmu-fail", -EIO);
 		(void)powerOffInternal(st, "smmu-fail");
 		return -EIO;
 	}
 
+	IOLog("wuji: bt: step=4/smmu-ok smr=%u cb=%u\r\n", st->smmuPlan.slot, st->smmuPlan.bank);
+	if (stopAt == 4U) { setStage(st, "STOP-4-smmu", 0); return 0; }
 	setStage(st, "geni-prep", -5);
+	IOLog("wuji: bt: step=5/geni-prep-enter\r\n");
 	rc = stopEngine(st);
 	if (rc == 0) rc = prepareGeni(st);
 	if (rc != 0) {
@@ -1535,8 +1557,10 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		(void)powerOffInternal(st, "geni-prep");
 		return rc;
 	}
+	IOLog("wuji: bt: step=5/geni-prep-ok baud=%u se=%ukHz\r\n", st->baud, st->activeSeHz / 1000U);
 	wlog("wuji: bt: geni-prep-ok baud=%u se=%ukHz slot=%u\r\n",
 	     st->baud, st->activeSeHz / 1000U, st->dfsSlot);
+	if (stopAt == 5U) { setStage(st, "STOP-5-geni-prep", 0); return 0; }
 
 	if (!st->serialIrq) {
 		uint32_t rb = 0U;
@@ -1549,8 +1573,10 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		}
 		st->serialIrq = true;
 		geniIrqMask(st, true);
+		IOLog("wuji: bt: step=6/spi-ok intid=%u rb=0x%x\r\n", WUJI_BT_HSUART0_INTID, rb);
 		wlog("wuji: bt: spi-ok intid=%u rb=0x%x wake=0\r\n", WUJI_BT_HSUART0_INTID, rb);
 	}
+	if (stopAt == 6U) { setStage(st, "STOP-6-spi", 0); return 0; }
 
 	/* Optional internal DMA loopback check while WCN7860 is still held in reset */
 	if (runLoopback) {
@@ -1575,8 +1601,9 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	st->swCtrlIo = rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_SW_CTRL) + WUJI_TLMM_PIN_IN_OUT_OFF);
 	setUartPins(st, true);
 	disarmRxWake(st);
+	IOLog("wuji: bt: step=7/bt-en-hi sw=%u\r\n", st->swCtrlIo & 1U);
 	wlog("wuji: bt: bt-en-hi sw=%u\r\n", st->swCtrlIo & 1U);
-
+	if (stopAt == 7U) { setStage(st, "STOP-7-bt-en-hi", 0); return 0; }
 	rc = qbt_geni_start(&st->geni);
 	if (rc != 0) {
 		setStage(st, "geni-start-fail", rc);
@@ -1591,6 +1618,8 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		return rc;
 	}
 
+	IOLog("wuji: bt: step=8/geni-started target=%u keep=%u\r\n", targetBaud, st->ibsKeepAwake ? 1U : 0U);
+	if (stopAt == 8U) { setStage(st, "STOP-8-geni-start", 0); return 0; }
 	setStage(st, "qbt-boot", -9);
 	rc = qbt_boot(st->core, targetBaud, st->mac);
 	struct qbt_info info;
@@ -1905,7 +1934,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 				uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(avail));
 				if (n > 0U) {
 					const bool wifiCoex =
-					    ((wuji_wcn_power_owners() & WUJI_WCN_WLAN) != 0U) &&
+					    ((wuji_wcn_power_owners() & WUJI_WCN_OWNER_WLAN) != 0U) &&
 					    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U);
 					(void)wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
 					                             txFilterEmitCb, txFilterCmdHookCb, st);

@@ -196,6 +196,7 @@ uint32_t             gCachedScanGen = 0U;
 uint64_t             gScanStartMs = 0ULL;
 wuji_wifi_air_state  gAir;
 uint64_t             gLinkUpMs = 0ULL;
+int8_t               gLastLinkUp = -1;
 thread_call_t        gCachedScanCall = nullptr;
 
 /* Batched RX mbuf chain + spare pool */
@@ -274,8 +275,14 @@ void postEvent(uint32_t code, const void *payload, size_t length) {
 }
 
 void postLink(bool up) {
-	gLinkUpMs = up ? continuousMs() : 0ULL;
 	if (!gIf) return;
+	const int8_t next = up ? 1 : 0;
+	if (gLastLinkUp == next) {
+		if (up && gLinkUpMs == 0ULL) gLinkUpMs = continuousMs();
+		return;
+	}
+	gLastLinkUp = next;
+	gLinkUpMs = up ? continuousMs() : 0ULL;
 	ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
 	struct {
 		struct net_event_data data;
@@ -304,7 +311,9 @@ void postRssiChanged(int32_t rssiDbm) {
 }
 
 void postLinkDown(bool involuntary, int reason) {
+	const bool wasUp = (gLastLinkUp != 0);
 	postLink(false);
+	if (!wasUp && !involuntary) return;
 	wuji_wifi_link_event ev{};
 	ev.down        = 1U;
 	ev.involuntary = involuntary ? 1U : 0U;
@@ -443,10 +452,12 @@ void onConnectDone(int result) {
 	default:             gAssocResult = kAssocFailed;  break;
 	}
 	bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
-	netLog(6, "join result=%d (a80211=%d) state=%u", result, gAssocResult, snap.state);
-	postLink(result == NW_RES_OK);
+	const bool linkUp = (result == NW_RES_OK);
+	const bool linkChanged = (gLastLinkUp != (linkUp ? 1 : 0));
+	netLog(6, "join result=%d (a80211=%d) state=%u chg=%d", result, gAssocResult, snap.state, linkChanged ? 1 : 0);
+	postLink(linkUp);
 	if (pending) postAssocResult();
-	if (result == NW_RES_OK) {
+	if (linkUp && (linkChanged || pending)) {
 		postEvent(kEvSsidChanged, nullptr, 0U);
 		postEvent(kEvBssidChanged, nullptr, 0U);
 		wuji_wifi_link_event lev{};
@@ -1862,6 +1873,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 		netLog(3, "bpf_attach failed: %d", e);
 	}
 	gIf = ifp;
+	gLastLinkUp = -1;
 	ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 
 	nw_wifi_set_events(&kNetEvents);

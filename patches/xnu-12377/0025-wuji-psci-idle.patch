@@ -1,0 +1,284 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: SM8850 (canoe) PSCI 1.1 retention idle (C4/CL5/SS3, default=1)
+
+---
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -115,6 +115,265 @@
+ //  1 : normal
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ * SM8850 (qcom,canoe / TB324ZC) Oryon PSCI 1.1 hierarchical retention idle (canoe_v2.dts):
++ *   cluster0 (cpu@0..cpu@500, mask 0x3f):
++ *     medium-cluster0-c4:  param=0x00000004, entry=93us,   exit=129us,  min_res=560us   (10752 ticks @ 19.2MHz)
++ *     medium-cluster-cl5:  param=0x01000054, entry=2150us, exit=1983us, min_res=9144us  (175565 ticks @ 19.2MHz)
++ *   cluster1 (cpu@10000..cpu@10100, mask 0xc0):
++ *     large-cluster1-c4:   param=0x00000004, entry=172us,  exit=130us,  min_res=686us   (13172 ticks @ 19.2MHz)
++ *     large-cluster-cl5:   param=0x01000054, entry=2150us, exit=1983us, min_res=9144us  (175565 ticks @ 19.2MHz)
++ *   subsystem:
++ *     cluster-ss3:         param=0x0200c354, entry=2800us, exit=4400us, min_res=10150us (194880 ticks @ 19.2MHz)
++ *
++ * Boot-arg wuji-psci-idle=<mask> (safe default = 1u):
++ *   bit 0 (0x1): C4 per-core retention (0x00000004)
++ *   bit 1 (0x2): CL5 cluster retention (0x01000054, enables PSCI OSI mode)
++ *   bit 2 (0x4): SS3 APSS subsystem sleep (0x0200c354, OSI + screen-off + UFS/DRV-2 idle + all 8 CPUs idle)
++ *   bit 3 (0x8): restrict C4/CL5 to screen-off only
++ */
++struct wuji_psci_cpu_stat {
++	uint64_t wfi_cnt;
++	uint64_t c4_cnt;
++	uint64_t c4_ticks;
++	uint64_t cl5_cnt;
++	uint64_t cl5_ticks;
++	uint64_t ss3_cnt;
++	uint64_t ss3_ticks;
++	uint32_t denied_cnt;
++	uint32_t err_cnt;
++	uint32_t last_err_state;
++	int32_t  last_err_rc;
++	uint32_t ufs_veto_cnt;
++	uint32_t drv2_veto_cnt;
++};
++
++extern uint32_t wuji_psci_idle_boot_mode;
++extern uint32_t wuji_psci_idle_mode;
++extern uint32_t wuji_psci_idle_ready;
++extern uint32_t wuji_psci_idle_mask;
++extern uint32_t wuji_psci_in_smc;
++extern uint32_t wuji_psci_ss3_inhibit;
++extern uint32_t wuji_psci_in_ss3;
++extern int32_t  wuji_psci_osi_ok;
++extern int32_t  wuji_psci_osi_rc;
++extern struct wuji_psci_cpu_stat wuji_psci_stats[8];
++extern int64_t  wuji_psci_enable_osi(void);
++
++extern volatile uint32_t pagani_screen_state __attribute__((weak_import));
++extern uint32_t adreno830_screen_off(void) __attribute__((weak_import));
++extern volatile uint32_t native_ufs_active_io __attribute__((weak_import));
++extern volatile uint64_t native_ufs_last_io_ticks __attribute__((weak_import));
++extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
++
++TUNABLE(uint32_t, wuji_psci_idle_boot_mode, "wuji-psci-idle", 1u);
++uint32_t wuji_psci_idle_mode = 1u;
++uint32_t wuji_psci_idle_ready = 0u;
++uint32_t wuji_psci_idle_mask = 0u;
++uint32_t wuji_psci_in_smc = 0u;
++uint32_t wuji_psci_ss3_inhibit = 0u;
++uint32_t wuji_psci_in_ss3 = 0u;
++int32_t  wuji_psci_osi_ok = 0;
++int32_t  wuji_psci_osi_rc = -1;
++static uint32_t wuji_psci_arm_state = 0u;
++struct wuji_psci_cpu_stat wuji_psci_stats[8];
++
++static inline int64_t
++wuji_psci_smc(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a0;
++	register uint64_t x2 __asm__("x2") = a1;
++	register uint64_t x3 __asm__("x3") = a2;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return (int64_t)x0;
++}
++
++int64_t
++wuji_psci_enable_osi(void)
++{
++	if (__atomic_load_n(&wuji_psci_osi_ok, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	const int64_t rc = wuji_psci_smc(0x8400000FULL, 1ULL, 0ULL, 0ULL);
++	__atomic_store_n(&wuji_psci_osi_rc, (int32_t)rc, __ATOMIC_RELEASE);
++	if (rc == 0) {
++		__atomic_store_n(&wuji_psci_osi_ok, 1, __ATOMIC_RELEASE);
++	}
++	return rc;
++}
++
++static inline void
++wuji_psci_try_arm(uint32_t cpu)
++{
++	if (cpu != 0u || __atomic_load_n(&wuji_psci_arm_state, __ATOMIC_ACQUIRE) != 0u) {
++		return;
++	}
++	/* Wait until 10 s after timer start (19.2 MHz) so all secondary CPUs and drivers are up. */
++	if (mach_absolute_time() < 19200000ULL * 10ULL) {
++		return;
++	}
++	uint32_t expected = 0u;
++	if (!__atomic_compare_exchange_n(&wuji_psci_arm_state, &expected, 1u, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		return;
++	}
++	if (!__atomic_load_n(&wuji_psci_idle_ready, __ATOMIC_ACQUIRE)) {
++		const uint32_t m = wuji_psci_idle_boot_mode & 0xfu;
++		__atomic_store_n(&wuji_psci_idle_mode, m, __ATOMIC_RELEASE);
++		if ((m & 6u) != 0u) {
++			(void)wuji_psci_enable_osi();
++		}
++		__atomic_store_n(&wuji_psci_idle_ready, 1u, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&wuji_psci_arm_state, 2u, __ATOMIC_RELEASE);
++}
++
++static inline bool
++wuji_psci_screen_is_off(void)
++{
++	if (&pagani_screen_state != NULL &&
++	    (__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
++		return true;
++	}
++	if (&adreno830_screen_off != NULL && adreno830_screen_off() != 0u) {
++		return true;
++	}
++	return false;
++}
++
++static inline void
++wuji_psci_idle_enter(cpu_data_t *cdp)
++{
++	const uint32_t cpu = (uint32_t)cdp->cpu_number;
++	if (cpu >= 8u) {
++		__builtin_arm_wfi();
++		return;
++	}
++	if (!__atomic_load_n(&wuji_psci_idle_ready, __ATOMIC_ACQUIRE)) {
++		wuji_psci_try_arm(cpu);
++		__builtin_arm_wfi();
++		return;
++	}
++	const uint32_t mode = __atomic_load_n(&wuji_psci_idle_mode, __ATOMIC_ACQUIRE);
++	if (mode == 0u) {
++		wuji_psci_stats[cpu].wfi_cnt++;
++		__builtin_arm_wfi();
++		return;
++	}
++	struct wuji_psci_cpu_stat *st = &wuji_psci_stats[cpu];
++	const uint64_t pop = cdp->rtcPop;
++	uint64_t now = 0ULL;
++	uint64_t rem_ticks = ~0ULL;
++	if (pop != 0ULL && pop != EndOfAllTime) {
++		now = mach_absolute_time();
++		rem_ticks = (pop > now) ? (pop - now) : 0ULL;
++	}
++	const bool scr_off = wuji_psci_screen_is_off();
++	const uint32_t bit = 1u << cpu;
++	const uint32_t cl_mask = (cpu < 6u) ? 0x3fu : 0xc0u; /* canoe_v2.dts: cluster0=0..5, cluster1=6..7 */
++	const uint64_t min_c4 = (cpu < 6u) ? 10752ULL : 13172ULL; /* 560us / 686us @ 19.2MHz */
++	const uint32_t mask = __atomic_or_fetch(&wuji_psci_idle_mask, bit, __ATOMIC_ACQ_REL);
++	uint32_t state = 0u;
++	if (!(mode & 8u) || scr_off) {
++		if ((mode & 1u) && rem_ticks >= min_c4) {
++			state = 0x00000004u;
++		}
++		if ((mode & 2u) && __atomic_load_n(&wuji_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us */
++			state = 0x01000054u;
++		}
++		if ((mode & 4u) && __atomic_load_n(&wuji_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    mask == 0xffu && scr_off && rem_ticks >= 194880ULL) { /* 10150us */
++			bool ss3_ok = (__atomic_load_n(&wuji_psci_ss3_inhibit, __ATOMIC_ACQUIRE) == 0u);
++			if (ss3_ok && &sm8750_rpmh_drv2_owner != NULL &&
++			    __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
++				ss3_ok = false;
++				st->drv2_veto_cnt++;
++			}
++			if (ss3_ok && &native_ufs_active_io != NULL) {
++				if (now == 0ULL) {
++					now = mach_absolute_time();
++				}
++				const uint32_t uio = __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE);
++				const uint64_t ulast = (&native_ufs_last_io_ticks != NULL) ?
++				    __atomic_load_n(&native_ufs_last_io_ticks, __ATOMIC_ACQUIRE) : 0ULL;
++				/* Require zero outstanding UFS commands AND >=12ms since last I/O (>10ms AHIT H8). */
++				if (uio != 0u || (ulast != 0ULL && (now < ulast || (now - ulast) < 230400ULL))) {
++					ss3_ok = false;
++					st->ufs_veto_cnt++;
++				}
++			}
++			if (ss3_ok) {
++				state = 0x0200c354u;
++			}
++		}
++	}
++	if (state != 0u) {
++		bool ss3_entered = false;
++		__atomic_fetch_add(&wuji_psci_in_smc, 1u, __ATOMIC_ACQ_REL);
++		if (state == 0x0200c354u) {
++			__atomic_fetch_add(&wuji_psci_in_ss3, 1u, __ATOMIC_ACQ_REL);
++			ss3_entered = true;
++			if (__atomic_load_n(&wuji_psci_ss3_inhibit, __ATOMIC_ACQUIRE) != 0u ||
++			    (&sm8750_rpmh_drv2_owner != NULL &&
++			     __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) ||
++			    (&native_ufs_active_io != NULL &&
++			     __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE) != 0u)) {
++				__atomic_fetch_sub(&wuji_psci_in_ss3, 1u, __ATOMIC_RELEASE);
++				ss3_entered = false;
++				state = 0x01000054u;
++			}
++		}
++		if (__atomic_load_n(&wuji_psci_idle_mode, __ATOMIC_ACQUIRE) != 0u) {
++			const uint64_t t0 = mach_absolute_time();
++			const int64_t rc = wuji_psci_smc(0xC4000001ULL, (uint64_t)state, 0ULL, 0ULL);
++			const uint64_t dt = mach_absolute_time() - t0;
++			if (rc == 0) {
++				if (state == 0x0200c354u) {
++					st->ss3_cnt++;
++					st->ss3_ticks += dt;
++				} else if (state == 0x01000054u) {
++					st->cl5_cnt++;
++					st->cl5_ticks += dt;
++				} else {
++					st->c4_cnt++;
++					st->c4_ticks += dt;
++				}
++			} else if (rc == -3) { /* PSCI_DENIED: concurrent sibling wake in OSI */
++				st->denied_cnt++;
++				__builtin_arm_wfi();
++			} else {
++				st->err_cnt++;
++				st->last_err_rc = (int32_t)rc;
++				st->last_err_state = state;
++				if (st->err_cnt >= 16u) {
++					const uint32_t clr = (state == 0x0200c354u) ? 4u :
++					    (state == 0x01000054u) ? 2u : 1u;
++					__atomic_fetch_and(&wuji_psci_idle_mode, ~clr, __ATOMIC_RELEASE);
++				}
++				__builtin_arm_wfi();
++			}
++		} else {
++			st->wfi_cnt++;
++			__builtin_arm_wfi();
++		}
++		if (ss3_entered) {
++			__atomic_fetch_sub(&wuji_psci_in_ss3, 1u, __ATOMIC_RELEASE);
++		}
++		__atomic_fetch_sub(&wuji_psci_in_smc, 1u, __ATOMIC_RELEASE);
++	} else {
++		st->wfi_cnt++;
++		__builtin_arm_wfi();
++	}
++	__atomic_fetch_and(&wuji_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
++}
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+ #if DEVELOPMENT || DEBUG
+ 
+ // wfi_flags
+@@ -629,7 +888,11 @@
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		wuji_psci_idle_enter(cpu_data_ptr);
++#else
+ 		__builtin_arm_wfi();
++#endif
+ #endif
+ 
+ #if defined(APPLETYPHOON)

@@ -44,6 +44,26 @@ extern "C" void wuji_te_present_stats(uint32_t *imm_out, uint32_t *def_out, uint
 extern "C" void wuji_te_get_diag(uint32_t *hz_out, uint32_t *period_us_out, uint32_t *relocks_out);
 extern "C" size_t wuji_cpufreq_format_diag(char *buf, size_t cap);
 extern "C" void wuji_cpufreq_set_mode(uint32_t mode);
+struct wuji_psci_cpu_stat {
+	uint64_t wfi_cnt;
+	uint64_t c4_cnt;
+	uint64_t c4_ticks;
+	uint64_t cl5_cnt;
+	uint64_t cl5_ticks;
+	uint64_t ss3_cnt;
+	uint64_t ss3_ticks;
+	uint32_t denied_cnt;
+	uint32_t err_cnt;
+	uint32_t last_err_state;
+	int32_t  last_err_rc;
+	uint32_t ufs_veto_cnt;
+	uint32_t drv2_veto_cnt;
+};
+extern "C" uint32_t wuji_psci_idle_mode __attribute__((weak_import));
+extern "C" uint32_t wuji_psci_idle_ready __attribute__((weak_import));
+extern "C" int32_t  wuji_psci_osi_ok __attribute__((weak_import));
+extern "C" int32_t  wuji_psci_osi_rc __attribute__((weak_import));
+extern "C" struct wuji_psci_cpu_stat wuji_psci_stats[8] __attribute__((weak_import));
 extern "C" size_t wuji_disp_format_diag(char *buf, size_t cap);
 extern "C" size_t wuji_boot_log_copy(char *dst, size_t cap);
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
@@ -847,6 +867,30 @@ usb_handle_console_cmd(char ch)
 		size_t n = wuji_cpufreq_format_diag(fbuf, sizeof(fbuf));
 		usb_ring_puts("\r\n[wuji-cpufreq]\r\n");
 		if (n > 0U) (void)wuji_log_ring_write(&gUsb.ring, fbuf, n);
+		if (&wuji_psci_idle_mode != nullptr && (const void *)wuji_psci_stats != nullptr) {
+			uint64_t wfi = 0, c4 = 0, cl5 = 0, ss3 = 0;
+			uint32_t den = 0, err = 0;
+			for (unsigned ci = 0; ci < 8U; ci++) {
+				wfi += wuji_psci_stats[ci].wfi_cnt;
+				c4  += wuji_psci_stats[ci].c4_cnt;
+				cl5 += wuji_psci_stats[ci].cl5_cnt;
+				ss3 += wuji_psci_stats[ci].ss3_cnt;
+				den += wuji_psci_stats[ci].denied_cnt;
+				err += wuji_psci_stats[ci].err_cnt;
+			}
+			char pbuf[192];
+			int pn = snprintf(pbuf, sizeof(pbuf),
+			    "  PSCI mode=%u rdy=%u osi=%d(%d) c4=%llu cl5=%llu ss3=%llu wfi=%llu den=%u err=%u
+",
+			    (unsigned)wuji_psci_idle_mode,
+			    (&wuji_psci_idle_ready != nullptr) ? (unsigned)wuji_psci_idle_ready : 0U,
+			    (&wuji_psci_osi_ok != nullptr) ? (int)wuji_psci_osi_ok : 0,
+			    (&wuji_psci_osi_rc != nullptr) ? (int)wuji_psci_osi_rc : -1,
+			    (unsigned long long)c4, (unsigned long long)cl5,
+			    (unsigned long long)ss3, (unsigned long long)wfi,
+			    (unsigned)den, (unsigned)err);
+			if (pn > 0) (void)wuji_log_ring_write(&gUsb.ring, pbuf, (size_t)pn);
+		}
 		break;
 	}
 	case WUJI_CMD_DISP_DIAG: {

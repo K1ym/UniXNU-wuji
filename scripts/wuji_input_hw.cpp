@@ -10,6 +10,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <mach/kmod.h>
 #include "wuji_goodix_proto.h"
@@ -28,6 +29,7 @@ extern "C" void wuji_hid_input_static_init(void) __asm__("__GLOBAL__sub_I_wuji_h
 extern "C" IOService *wuji_hid_input_allocate(void);
 extern "C" IOService *wuji_hid_buttons_allocate(void);
 extern "C" IOReturn wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
+extern "C" IOReturn wuji_hid_input_send_touch_ts(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN], uint64_t timeStamp);
 extern "C" IOReturn wuji_hid_input_send_buttons(IOService *svc, const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 extern "C" { volatile uint32_t pagani_input_touch_events = 0; }
 extern "C" volatile uint32_t pagani_screen_state;
@@ -146,6 +148,10 @@ struct WujiInputState {
 	IOService *hidSvc;    /* Touch-only IOHIDDevice, published with __ATOMIC_RELEASE in S1 */
 	IOService *btnHidSvc; /* Buttons-only IOHIDDevice, published with __ATOMIC_RELEASE in S1 */
 	thread_call_t pollCall;
+	uint32_t pollWake;
+	uint32_t pollThreadStarted;
+	uint32_t spiMaxHz;
+	uint64_t lastThpNowNs;
 	uint16_t scanTime;
 	uint8_t prevTouchCnt;
 	bool hadTouch;
@@ -1156,8 +1162,9 @@ wuji_te_get_diag(uint32_t *hz, uint32_t *period_us, uint32_t *locks)
 }
 
 /* --- Poll touch + buttons and publish Apple HID reports --- */
-static void
-wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
+/* Returns next sleep interval in microseconds (250 us active / 2 ms idle / 50 ms screen-off). */
+static uint32_t
+wuji_input_poll_once(void)
 {
 	IOService *hid    = __atomic_load_n(&gIn.hidSvc, __ATOMIC_ACQUIRE);
 	IOService *btnHid = __atomic_load_n(&gIn.btnHidSvc, __ATOMIC_ACQUIRE);
@@ -1229,6 +1236,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	bool irq_low = false;
 	bool poll_now = false;
 	bool probe_hdr_first = false;
+	uint64_t edge_abs_ts = 0ULL;
 	if (screen_off) {
 		gIn.activeTailUntilNs = 0ULL;
 		gIn.prevIrqLow = false;
@@ -1257,6 +1265,8 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		irq_low = gIn.tlmm && !tlmm_get_in(kGpioTouchIrq);
 		bool irq_falling = (irq_low && !gIn.prevIrqLow);
 		if (irq_falling) {
+			/* Latch exact mach_absolute_time() on GPIO 158 falling edge BEFORE SPI DMA read! */
+			edge_abs_ts = mach_absolute_time();
 			__atomic_fetch_add(&gIn.irqEdgeCount, 1U, __ATOMIC_RELAXED);
 		}
 		gIn.prevIrqLow = irq_low;
@@ -1288,6 +1298,9 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 	}
 
 	if (__atomic_load_n(&gIn.chipReady, __ATOMIC_ACQUIRE) && hid && poll_now) {
+		if (edge_abs_ts == 0ULL) {
+			edge_abs_ts = mach_absolute_time();
+		}
 		__atomic_fetch_add(&gIn.tchPolls, 1U, __ATOMIC_RELAXED);
 		struct wuji_touch_frame frame;
 		int rc = -1;
@@ -1382,13 +1395,24 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 						gIn.lastMeta = meta;
 						__atomic_fetch_add(&gIn.thpOkFrames, 1U, __ATOMIC_RELAXED);
 						wuji_goodix_transpose_thp_tx_major(raw_grid, gIn.thpGridBuf, tx_cnt, rx_cnt);
-						rc = wuji_thp_tracker_process(&gIn.thp, gIn.thpGridBuf, WUJI_THP_PRESS_PEAK, &frame);
+						uint32_t now_ms = (uint32_t)(poll_now_ns / 1000000ULL);
+						uint32_t dt_us = 8333U;
+						if (gIn.lastThpNowNs != 0ULL && poll_now_ns > gIn.lastThpNowNs) {
+							uint64_t diff_us = (poll_now_ns - gIn.lastThpNowNs) / 1000ULL;
+							if (diff_us >= 1000ULL && diff_us <= 100000ULL) {
+								dt_us = (uint32_t)diff_us;
+							}
+						}
+						gIn.lastThpNowNs = poll_now_ns;
+						rc = wuji_thp_tracker_process_ex(&gIn.thp, gIn.thpGridBuf, WUJI_THP_PRESS_PEAK, now_ms, dt_us, &frame);
 						if (rc > 0 && (gIn.swapXy || gIn.invertX || gIn.invertY)) {
 							for (uint8_t i = 0; i < frame.count; i++) {
-								uint16_t dx = frame.pts[i].x, dy = frame.pts[i].y;
-								wuji_touch_map_coords(dx, dy, WUJI_DISP_WIDTH, WUJI_DISP_HEIGHT,
+								uint16_t sx = frame.pts[i].x_sub, sy = frame.pts[i].y_sub;
+								wuji_touch_map_coords_subpx(sx, sy, WUJI_TOUCH_SUBPX_MAX_X, WUJI_TOUCH_SUBPX_MAX_Y,
 								    gIn.swapXy, gIn.invertX, gIn.invertY,
-								    &frame.pts[i].x, &frame.pts[i].y);
+								    &frame.pts[i].x_sub, &frame.pts[i].y_sub);
+								frame.pts[i].x = (uint16_t)(((uint32_t)frame.pts[i].x_sub + 5U) / 10U);
+								frame.pts[i].y = (uint16_t)(((uint32_t)frame.pts[i].y_sub + 5U) / 10U);
 							}
 						}
 						if (!screen_off) {
@@ -1437,7 +1461,7 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 					 * Genuine bottom-edge swipes naturally start at y>=2550 (within gEdgeYBottomPx=10). */
 					uint8_t rpt[WUJI_HID_TOUCH_RPT_LEN];
 					wuji_hid_encode_touch_report_ex(&frame, &gIn.lastSentFrame, gIn.scanTime, rpt);
-					(void)wuji_hid_input_send_touch(hid, rpt);
+					(void)wuji_hid_input_send_touch_ts(hid, rpt, edge_abs_ts);
 					if (frame.count > 0U) {
 						__atomic_fetch_add(&pagani_input_touch_events, 1U, __ATOMIC_RELEASE);
 						if (!gIn.hadTouch) {
@@ -1503,32 +1527,39 @@ wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
-	if (gIn.pollCall) {
+	/* Dedicated polling thread cadence (TLMM summary GIC INTID 240 remains MASKED!):
+	 * - Screen OFF: 50 ms (physical buttons only, zero SPI DMA)
+	 * - Active / tail / warmup (fast bus): 250 us GPIO 158 falling-edge poll
+	 * - Screen ON idle (fast bus): 2 ms */
+	bool keep_fast = (!screen_off && (gIn.hadTouch || poll_now_ns < gIn.activeTailUntilNs ||
+	                  (gIn.thpMode && !gIn.thp.base_ready)));
+	if (screen_off) return 50000U;
+	if (fast_bus && keep_fast) return 250U;
+	if (fast_bus) return 2000U;
+	return (gIn.hadTouch || irq_low) ? 8000U : 16000U;
+}
+
+static void
+wuji_input_poll_cb(thread_call_param_t, thread_call_param_t)
+{
+	uint32_t sleep_us = wuji_input_poll_once();
+	if (gIn.pollCall && !__atomic_load_n(&gIn.pollThreadStarted, __ATOMIC_ACQUIRE)) {
 		uint64_t dl = 0;
-		bool keep_fast = (!screen_off && (gIn.hadTouch || poll_now_ns < gIn.activeTailUntilNs ||
-		                  (gIn.thpMode && !gIn.thp.base_ready)));
-		if (screen_off) {
-			/* fix22: Screen-OFF standby — no SPI DMA, physical button polling only at 20 Hz (50 ms). */
-			clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
-			thread_call_enter_delayed(gIn.pollCall, dl);
-		} else if (fast_bus && keep_fast) {
-			/* fix20/fix21: 1 ms zero-leeway SYS_CRITICAL cadence during active touch AND 2.5 s
-			 * post-lift interaction tail keeps rapid keyboard typing locked at crisp 120 Hz. */
-			clock_interval_to_deadline(1000U, NSEC_PER_USEC, &dl);
-			thread_call_enter_delayed_with_leeway(gIn.pollCall, nullptr, dl, 0ULL,
-			                                      THREAD_CALL_DELAY_SYS_CRITICAL);
-		} else if (fast_bus) {
-			/* Screen-ON idle: 3 ms with tight 2 ms leeway (wakes in 3..5 ms, never XNU-coalesced to 15 ms). */
-			uint64_t leeway = 0;
-			clock_interval_to_deadline(3000U, NSEC_PER_USEC, &dl);
-			nanoseconds_to_absolutetime(2000000ULL, &leeway);
-			thread_call_enter_delayed_with_leeway(gIn.pollCall, nullptr, dl, leeway,
-			                                      THREAD_CALL_DELAY_SYS_CRITICAL | THREAD_CALL_DELAY_LEEWAY);
-		} else {
-			uint32_t ms = (gIn.hadTouch || irq_low) ? 8U : 16U;
-			clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-			thread_call_enter_delayed(gIn.pollCall, dl);
-		}
+		clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &dl);
+		thread_call_enter_delayed(gIn.pollCall, dl);
+	}
+}
+
+static void
+wuji_input_poll_thread(void *, wait_result_t)
+{
+	thread_set_thread_name(current_thread(), "wuji-touch");
+	/* Dedicated GPIO 158 polling loop; SM8850 TLMM summary INTID 240 stays MASKED. */
+	for (;;) {
+		uint32_t sleep_us = wuji_input_poll_once();
+		assert_wait_timeout(reinterpret_cast<event_t>(&gIn.pollWake),
+		                    THREAD_UNINT, sleep_us, NSEC_PER_USEC);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
 
@@ -1621,7 +1652,6 @@ stage_s1_tlmm_hid(void)
 		}
 	}
 
-	gIn.pollCall = thread_call_allocate(wuji_input_poll_cb, nullptr);
 	if (__atomic_load_n(&gIn.tePeriodAbs, __ATOMIC_ACQUIRE) != 0ULL && !gIn.teRelockCall) {
 		gIn.teRelockCall = thread_call_allocate(wuji_te_relock_cb, nullptr);
 		if (gIn.teRelockCall) {
@@ -1630,10 +1660,19 @@ stage_s1_tlmm_hid(void)
 			thread_call_enter_delayed(gIn.teRelockCall, te_dl);
 		}
 	}
-	if (gIn.pollCall) {
-		uint64_t dl = 0;
-		clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
-		thread_call_enter_delayed(gIn.pollCall, dl);
+	thread_t poll_th = nullptr;
+	if (kernel_thread_start(wuji_input_poll_thread, nullptr, &poll_th) == KERN_SUCCESS) {
+		__atomic_store_n(&gIn.pollThreadStarted, 1U, __ATOMIC_RELEASE);
+		thread_deallocate(poll_th);
+		printf("wuji: in: dedicated touch poll thread started (250us/2ms, INTID240 masked)\n");
+	} else {
+		/* Safe fallback if kernel_thread_start fails */
+		gIn.pollCall = thread_call_allocate(wuji_input_poll_cb, nullptr);
+		if (gIn.pollCall) {
+			uint64_t dl = 0;
+			clock_interval_to_deadline(50U, NSEC_PER_MSEC, &dl);
+			thread_call_enter_delayed(gIn.pollCall, dl);
+		}
 	}
 }
 
@@ -1907,6 +1946,11 @@ wuji_input_probe(void)
 	v = 0; if (PE_parse_boot_argn("touch-inv-y", &v, sizeof(v)) && v) gIn.invertY = true;
 	unsigned use_geni = 1; /* r36: enable GCC-clocked QUP4 SE19 hardware SPI by default (wuji-touch-geni=0 forces GPIO-SPI) */
 	(void)PE_parse_boot_argn("wuji-touch-geni", &use_geni, sizeof(use_geni));
+	unsigned spi_mhz = 20; /* safe default: 20 MHz */
+	(void)PE_parse_boot_argn("wuji-touch-spi-mhz", &spi_mhz, sizeof(spi_mhz));
+	if (spi_mhz < 1U) spi_mhz = 1U;
+	if (spi_mhz > 40U) spi_mhz = 40U;
+	gIn.spiMaxHz = spi_mhz * 1000000U;
 
 	wuji_btn_debouncer_init(&gIn.btnDeb, 2U);
 	gIn.l4bApid = -1; gIn.s4Apid = -1; gIn.s4Own = 0xFFU; gIn.s6Apid = -1; gIn.s6Rt = 0xFFU;
@@ -2048,9 +2092,9 @@ wuji_input_probe(void)
 							mmio_wr32(gIn.se19, 0x278U /* SE_SPI_PRE_POST_CMD_DLY */, 0U);
 							gIn.s5bRc = 3U; /* link_fail unless one speed passes */
 							struct wuji_spi_clk_cand cands[WUJI_SPI_CAND_MAX];
-							/* fix22: Cap Goodix GT9976N SPI at 20 MHz (sel=5 se=100M div=5 = 20 MHz): proven fix20
-							 * stability (torn=0, fail=0, idle_maxd=12, ~1.43 ms/frame) without 25/30 MHz torn frames. */
-							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, 20000000U, cands, WUJI_SPI_CAND_MAX);
+							/* Boot-arg wuji-touch-spi-mhz (safe default 20 MHz: sel=5 se=100M div=5). */
+							uint32_t max_hz = gIn.spiMaxHz ? gIn.spiMaxHz : 20000000U;
+							size_t ncands = wuji_gcc_rcg2_build_spi_plan(gIn.dfsHz, max_hz, cands, WUJI_SPI_CAND_MAX);
 							if (ncands == 0U) {
 								cands[0].clk_sel = 0U; cands[0].div = 1U;
 								cands[0].se_hz = gIn.seClkHz ? gIn.seClkHz : 19200000U;

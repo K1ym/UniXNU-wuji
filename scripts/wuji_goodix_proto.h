@@ -16,6 +16,8 @@ extern "C" {
 #define WUJI_TOUCH_MAX_CONTACTS  10U
 #define WUJI_DISP_WIDTH          1600U
 #define WUJI_DISP_HEIGHT         2560U
+#define WUJI_TOUCH_SUBPX_MAX_X   16000U /* 0.1 px subpixel resolution */
+#define WUJI_TOUCH_SUBPX_MAX_Y   25600U /* 0.1 px subpixel resolution */
 #define WUJI_RAW_MAX_X_DEFAULT   16000U
 #define WUJI_RAW_MAX_Y_DEFAULT   25600U
 
@@ -41,7 +43,10 @@ extern "C" {
 #define WUJI_HID_REPORT_TOUCH    1U
 #define WUJI_HID_REPORT_BUTTONS  2U
 #define WUJI_HID_REPORT_KEYBOARD 3U
-#define WUJI_HID_TOUCH_RPT_LEN   64U  /* 1B ID + 10*(1B flags + 1B id + 2B x + 2B y) + 1B count + 2B scan_time */
+#define WUJI_HID_TOUCH_SLOT_LEN  8U   /* 1B flags + 1B id + 2B x + 2B y + 1B width + 1B height */
+#define WUJI_HID_TOUCH_CNT_OFF   81U  /* 1B ID + 10 * 8B */
+#define WUJI_HID_TOUCH_TIME_OFF  82U  /* 2B scan_time (100 us units) */
+#define WUJI_HID_TOUCH_RPT_LEN   84U  /* 1B ID + 10*8B + 1B count + 2B scan_time */
 #define WUJI_HID_BUTTON_RPT_LEN  2U   /* 1B ID + 1B bitmask (Power, Vol+, Vol-, AC Home) */
 
 #define WUJI_BTN_POWER           (1U << 0)
@@ -54,7 +59,11 @@ struct wuji_touch_point {
 	uint8_t  id;
 	uint16_t x;       /* display coords 0..WUJI_DISP_WIDTH */
 	uint16_t y;       /* display coords 0..WUJI_DISP_HEIGHT */
-	uint16_t w;       /* width/pressure */
+	uint16_t x_sub;   /* subpixel coords 0..WUJI_TOUCH_SUBPX_MAX_X (0.1 px) */
+	uint16_t y_sub;   /* subpixel coords 0..WUJI_TOUCH_SUBPX_MAX_Y (0.1 px) */
+	uint16_t w;       /* width/pressure peak */
+	uint8_t  major_r; /* major contact radius in 0.1 mm (35..100 = 3.5..10.0 mm) */
+	uint8_t  minor_r; /* minor contact radius in 0.1 mm (35..100 = 3.5..10.0 mm) */
 };
 
 struct wuji_touch_frame {
@@ -78,23 +87,32 @@ struct wuji_goodix_version {
 /* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
-#define WUJI_THP_PRESS_PEAK       155
-#define WUJI_THP_RELEASE_PEAK     105
-#define WUJI_THP_INSTANT_PEAK     185  /* >=185 & >=2 cells -> 1-frame instant tap; 155..184 -> 2-frame (~16 ms) */
-#define WUJI_THP_PRESS_SUM3X3     250
-#define WUJI_THP_RELEASE_SUM3X3   140
-#define WUJI_THP_IDLE_CELL_MAX    95   /* per-cell idle baseline update gate (isolated edge noise never freezes panel) */
-#define WUJI_THP_CMR_BG_MAX       120  /* exclude |diff| > 120 when computing trimmed common-mode background mean */
-#define WUJI_THP_ROW_CMR_CLAMP    140  /* per-RX-row CMR clamp (cancels horizontal OLED scan & bottom-bezel drift) */
-#define WUJI_THP_COL_CMR_CLAMP    140  /* per-TX-col CMR clamp (cancels vertical TX excitation ripples) */
-#define WUJI_THP_REBAL_CM_LIMIT   150  /* persistent |cm_offset| > 150 triggers baseline recalibration */
-#define WUJI_THP_REBAL_JUMP_CELL  120  /* >25% of cells with |net| > 120 triggers immediate recalibration */
-#define WUJI_THP_REBAL_FINGERS    5U   /* >=5 simultaneous contacts for >=15 frames triggers recalibration */
-#define WUJI_THP_REBAL_STREAK     15U
-#define WUJI_THP_PALM_MAX_CELLS   48U  /* connected component >48 cells filtered as palm (allows wide thumb swipes) */
-#define WUJI_THP_STUCK_FRAMES     1200U /* >10s stationary <15px auto-lifts & locally re-converges */
-#define WUJI_THP_IDLE_DRIFT_MAX   120
-#define WUJI_THP_GLITCH_DELTA     2000
+#define WUJI_THP_PRESS_PEAK          160   /* unified 1-frame confirm with pos_cells >= 2 */
+#define WUJI_THP_RELEASE_PEAK        85    /* clean hysteresis exit threshold */
+#define WUJI_THP_INSTANT_PEAK        160   /* unified 1-frame confirm */
+#define WUJI_THP_PRESS_SUM3X3        250
+#define WUJI_THP_RELEASE_SUM3X3      130
+#define WUJI_THP_STAT_MATCH_Q8       358   /* 1.40 cells (~82 px) stationary match radius */
+#define WUJI_THP_IDLE_CELL_MAX       95    /* per-cell idle baseline update gate */
+#define WUJI_THP_IDLE_EMA_MIN_MS     400U  /* wait >400 ms after last touch before thermal EMA */
+#define WUJI_THP_REBAL_COOLDOWN_MS   2000U /* block abrupt mid-use full rebal near touches */
+#define WUJI_THP_CMR_BG_MAX          120
+#define WUJI_THP_ROW_CMR_CLAMP       140   /* per-RX-row CMR clamp (cancels horizontal OLED scan) */
+#define WUJI_THP_COL_CMR_CLAMP       140   /* per-TX-col CMR clamp (cancels vertical TX ripples) */
+#define WUJI_THP_REBAL_CM_LIMIT      150   /* kept for legacy reference; CM median handles drift */
+#define WUJI_THP_REBAL_JUMP_CELL     200   /* >25% of cells with |net| > 200 (only when idle >2s) */
+#define WUJI_THP_REBAL_FINGERS       5U    /* >=5 simultaneous contacts for >=15 frames triggers recal */
+#define WUJI_THP_REBAL_STREAK        15U
+#define WUJI_THP_PALM_MAX_CELLS      48U   /* connected component >48 cells filtered as palm */
+#define WUJI_THP_STUCK_FRAMES        1200U /* >10s stationary <15px auto-lifts & locally re-converges */
+#define WUJI_THP_IDLE_DRIFT_MAX      120
+#define WUJI_THP_GLITCH_DELTA        2000
+#define WUJI_THP_RADIUS_MIN_01MM     35U   /* 3.5 mm */
+#define WUJI_THP_RADIUS_MAX_01MM     100U  /* 10.0 mm */
+#define WUJI_THP_RADIUS_DEF_01MM     50U   /* 5.0 mm default fingertip radius */
+#define WUJI_ONE_EURO_MIN_CUTOFF_Q16 131072 /* 2.0 Hz in Q16.16 */
+#define WUJI_ONE_EURO_D_CUTOFF_Q16   262144 /* 4.0 Hz in Q16.16 (responsive velocity tracking) */
+#define WUJI_ONE_EURO_BETA_Q16       360    /* ~0.0055 Hz per subpx/s (snappy flicks, steady idle) */
 
 struct wuji_goodix_ic_info {
 	uint16_t length;
@@ -130,18 +148,28 @@ struct wuji_thp_frame_meta {
 };
 
 struct wuji_thp_slot {
-	uint8_t  state;     /* 0 = free, 1 = pending (1st frame), 2 = confirmed active */
-	uint8_t  drop_flag; /* 1 if previous frame saw sharp liftoff capacitance drop */
-	uint16_t r_q;       /* Q8 row coordinate */
-	uint16_t c_q;       /* Q8 col coordinate */
-	int16_t  vr_q;      /* previous-frame Q8 row velocity (for velocity-aware match radius) */
-	int16_t  vc_q;      /* previous-frame Q8 col velocity (for velocity-aware match radius) */
-	uint16_t smooth_x;  /* smoothed display X (0..WUJI_DISP_WIDTH) */
-	uint16_t smooth_y;  /* smoothed display Y (0..WUJI_DISP_HEIGHT) */
-	uint16_t anchor_x;  /* stuck-slot stationary anchor X */
-	uint16_t anchor_y;  /* stuck-slot stationary anchor Y */
+	uint8_t  state;        /* 0 = free, 1 = pending, 2 = confirmed active */
+	uint8_t  filt_init;    /* 1 once Q16.16 One-Euro filter state is seeded */
+	uint8_t  major_r;      /* 2nd-moment major radius (0.1 mm, 35..100) */
+	uint8_t  minor_r;      /* 2nd-moment minor radius (0.1 mm, 35..100) */
+	uint16_t r_q;          /* Q8 row coordinate */
+	uint16_t c_q;          /* Q8 col coordinate */
+	int16_t  vr_q;         /* previous-frame Q8 row velocity */
+	int16_t  vc_q;         /* previous-frame Q8 col velocity */
+	uint16_t smooth_x_sub; /* One-Euro smoothed X (0..16000 subpx) */
+	uint16_t smooth_y_sub; /* One-Euro smoothed Y (0..25600 subpx) */
+	uint16_t smooth_x;     /* display X (0..1600) */
+	uint16_t smooth_y;     /* display Y (0..2560) */
+	uint16_t anchor_x;     /* stuck-slot stationary anchor X */
+	uint16_t anchor_y;     /* stuck-slot stationary anchor Y */
 	uint16_t still_frames;
-	uint16_t weight;    /* peak net diff */
+	uint16_t weight;       /* peak net diff */
+	int32_t  filt_x_q16;   /* One-Euro filtered X (subpx in Q16.16) */
+	int32_t  filt_y_q16;   /* One-Euro filtered Y (subpx in Q16.16) */
+	int32_t  dx_filt_q16;  /* One-Euro filtered dX/dt (subpx/s in Q16.16) */
+	int32_t  dy_filt_q16;  /* One-Euro filtered dY/dt (subpx/s in Q16.16) */
+	int32_t  prev_raw_x_sub;
+	int32_t  prev_raw_y_sub;
 };
 
 struct wuji_thp_top_cell {
@@ -164,8 +192,11 @@ struct wuji_thp_tracker {
 	int16_t  press_peak_cfg;   /* runtime-tunable via COM4 `e <press> <rel>` (0 = use arg/default) */
 	int16_t  release_peak_cfg; /* runtime-tunable via COM4 `e <press> <rel>` (0 = auto ~68% / WUJI_THP_RELEASE_PEAK) */
 	int16_t  baseline[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
-	int32_t  base_q5[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];   /* Q5 fixed-point baseline for zero-drift 1/32 IIR */
+	int32_t  base_q6[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];   /* Q6 fixed-point slow 1/64 thermal EMA baseline */
 	int32_t  base_accum[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	uint32_t last_touch_ms;
+	uint8_t  has_touch_ts;
+	int32_t  noise_floor;
 	struct wuji_thp_slot slots[WUJI_TOUCH_MAX_CONTACTS];
 	struct wuji_touch_frame prev;
 	/* Calibration & runtime telemetry (read by wuji: tch-cal: & COM4 `m`) */
@@ -207,10 +238,18 @@ size_t   wuji_goodix_build_write_tx(uint32_t addr, const uint8_t *data, size_t l
 bool     wuji_goodix_parse_version(const uint8_t buf[GT9976_VERSION_LEN], struct wuji_goodix_version *out);
 bool     wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix_ic_info *out);
 
+void     wuji_touch_map_coords_subpx(uint32_t raw_x, uint32_t raw_y,
+                                     uint32_t raw_max_x, uint32_t raw_max_y,
+                                     bool swap_xy, bool invert_x, bool invert_y,
+                                     uint16_t *sub_x, uint16_t *sub_y);
 void     wuji_touch_map_coords(uint32_t raw_x, uint32_t raw_y,
                                uint32_t raw_max_x, uint32_t raw_max_y,
                                bool swap_xy, bool invert_x, bool invert_y,
                                uint16_t *disp_x, uint16_t *disp_y);
+int32_t  wuji_one_euro_step_q16(int32_t raw_sub, int32_t *filt_q16, int32_t *d_filt_q16,
+                                int32_t *prev_raw_sub, uint8_t *initialized,
+                                uint32_t dt_us, int32_t min_cutoff_q16,
+                                int32_t beta_q16, int32_t d_cutoff_q16);
 
 /* Mode A: Goodix Berlin-D standard coordinate packet parser. Returns >=0 on valid frame, -1 on invalid. */
 int      wuji_goodix_parse_coord_packet(const uint8_t *pkt, size_t pkt_len,
@@ -232,6 +271,9 @@ const int16_t *wuji_goodix_extract_thp_mutual(const uint8_t *frame_buf, size_t f
 void     wuji_thp_tracker_init(struct wuji_thp_tracker *t, uint8_t rows, uint8_t cols);
 void     wuji_thp_tracker_recal(struct wuji_thp_tracker *t, bool skip_warmup);
 void     wuji_thp_tracker_set_thresholds(struct wuji_thp_tracker *t, int16_t press_peak, int16_t release_peak);
+int      wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
+                                     int16_t thresh, uint32_t now_ms, uint32_t dt_us,
+                                     struct wuji_touch_frame *out);
 int      wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
                                   int16_t thresh, struct wuji_touch_frame *out);
 

@@ -1,0 +1,65 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: one-shot rate-limited tracer for MACF-denied kobject MIG calls
+
+---
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -147,6 +147,41 @@
+ extern char *proc_name_address(void *p);
+ struct proc;
+ extern int proc_pid(struct proc *p);
++
++#if CONFIG_MACF
++#define WUJI_MIG_TRACE_CAP 16U
++struct wuji_mig_deny_ent {
++	uint32_t ktype;
++	int32_t  msgh_id;
++};
++static struct wuji_mig_deny_ent wuji_mig_deny_seen[WUJI_MIG_TRACE_CAP];
++static uint32_t wuji_mig_deny_count = 0U;
++
++static void
++wuji_trace_mig_deny(struct proc *p, ipc_port_t port, int idx, int msgh_id, kern_return_t kr)
++{
++	uint32_t n = __atomic_load_n(&wuji_mig_deny_count, __ATOMIC_ACQUIRE);
++	if (n >= WUJI_MIG_TRACE_CAP) {
++		return;
++	}
++	const uint32_t ktype = (port != IP_NULL) ? (uint32_t)ip_type(port) : 0U;
++	for (uint32_t i = 0U; i < n; i++) {
++		if (wuji_mig_deny_seen[i].ktype == ktype &&
++		    wuji_mig_deny_seen[i].msgh_id == msgh_id) {
++			return;
++		}
++	}
++	uint32_t slot = __atomic_fetch_add(&wuji_mig_deny_count, 1U, __ATOMIC_ACQ_REL);
++	if (slot >= WUJI_MIG_TRACE_CAP) {
++		return;
++	}
++	wuji_mig_deny_seen[slot].ktype = ktype;
++	wuji_mig_deny_seen[slot].msgh_id = msgh_id;
++	const char *pname = (p != NULL) ? proc_name_address(p) : "?";
++	printf("wuji-mig-deny: proc=%s ktype=%u kidx=%d msgh_id=%d rc=%d\n",
++	    pname ? pname : "?", ktype, idx, msgh_id, (int)kr);
++}
++#endif /* CONFIG_MACF */
+ 
+ typedef struct {
+ 	mach_msg_id_t num;
+@@ -458,7 +493,7 @@
+  */
+ static kern_return_t
+ ipc_kobject_server_internal(
+-	__unused ipc_port_t port,
++	ipc_port_t          port,
+ 	ipc_kmsg_t          request,
+ 	ipc_kmsg_t          *replyp)
+ {
+@@ -575,6 +610,7 @@
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
+ 		if (kr != KERN_SUCCESS) {
++			wuji_trace_mig_deny(curproc, port, idx, request_msgh_id, kr);
+ 			ipc_kobject_set_reply_error_status(reply, kr);
+ 			goto skip_kobjcall;
+ 		}

@@ -244,10 +244,10 @@ wuji_goodix_parse_ic_info(const uint8_t *buf, size_t buf_len, struct wuji_goodix
 }
 
 void
-wuji_touch_map_coords(uint32_t raw_x, uint32_t raw_y,
-                      uint32_t raw_max_x, uint32_t raw_max_y,
-                      bool swap_xy, bool invert_x, bool invert_y,
-                      uint16_t *disp_x, uint16_t *disp_y)
+wuji_touch_map_coords_subpx(uint32_t raw_x, uint32_t raw_y,
+                            uint32_t raw_max_x, uint32_t raw_max_y,
+                            bool swap_xy, bool invert_x, bool invert_y,
+                            uint16_t *sub_x, uint16_t *sub_y)
 {
 	if (raw_max_x == 0U) raw_max_x = WUJI_RAW_MAX_X_DEFAULT;
 	if (raw_max_y == 0U) raw_max_y = WUJI_RAW_MAX_Y_DEFAULT;
@@ -261,8 +261,25 @@ wuji_touch_map_coords(uint32_t raw_x, uint32_t raw_y,
 	if (invert_x) raw_x = raw_max_x - raw_x;
 	if (invert_y) raw_y = raw_max_y - raw_y;
 
-	uint32_t dx = (raw_x * WUJI_DISP_WIDTH + (raw_max_x / 2U)) / raw_max_x;
-	uint32_t dy = (raw_y * WUJI_DISP_HEIGHT + (raw_max_y / 2U)) / raw_max_y;
+	uint64_t sx = ((uint64_t)raw_x * WUJI_TOUCH_SUBPX_MAX_X + (raw_max_x / 2U)) / raw_max_x;
+	uint64_t sy = ((uint64_t)raw_y * WUJI_TOUCH_SUBPX_MAX_Y + (raw_max_y / 2U)) / raw_max_y;
+	if (sx > WUJI_TOUCH_SUBPX_MAX_X) sx = WUJI_TOUCH_SUBPX_MAX_X;
+	if (sy > WUJI_TOUCH_SUBPX_MAX_Y) sy = WUJI_TOUCH_SUBPX_MAX_Y;
+	*sub_x = (uint16_t)sx;
+	*sub_y = (uint16_t)sy;
+}
+
+void
+wuji_touch_map_coords(uint32_t raw_x, uint32_t raw_y,
+                      uint32_t raw_max_x, uint32_t raw_max_y,
+                      bool swap_xy, bool invert_x, bool invert_y,
+                      uint16_t *disp_x, uint16_t *disp_y)
+{
+	uint16_t sx = 0, sy = 0;
+	wuji_touch_map_coords_subpx(raw_x, raw_y, raw_max_x, raw_max_y,
+	                            swap_xy, invert_x, invert_y, &sx, &sy);
+	uint32_t dx = ((uint32_t)sx + 5U) / 10U;
+	uint32_t dy = ((uint32_t)sy + 5U) / 10U;
 	if (dx > WUJI_DISP_WIDTH)  dx = WUJI_DISP_WIDTH;
 	if (dy > WUJI_DISP_HEIGHT) dy = WUJI_DISP_HEIGHT;
 	*disp_x = (uint16_t)dx;
@@ -321,13 +338,24 @@ wuji_goodix_parse_coord_packet(const uint8_t *pkt, size_t pkt_len,
 		uint16_t rx = rd_le16(p + 2U);
 		uint16_t ry = rd_le16(p + 4U);
 		uint16_t rw = rd_le16(p + 6U);
-		uint16_t dx = 0, dy = 0;
-		wuji_touch_map_coords(rx, ry, raw_max_x, raw_max_y, swap_xy, invert_x, invert_y, &dx, &dy);
-		out->pts[out_cnt].valid = 1U;
-		out->pts[out_cnt].id = id;
-		out->pts[out_cnt].x = dx;
-		out->pts[out_cnt].y = dy;
-		out->pts[out_cnt].w = rw;
+		uint16_t sx = 0, sy = 0;
+		wuji_touch_map_coords_subpx(rx, ry, raw_max_x, raw_max_y, swap_xy, invert_x, invert_y, &sx, &sy);
+		uint16_t dx = (uint16_t)(((uint32_t)sx + 5U) / 10U);
+		uint16_t dy = (uint16_t)(((uint32_t)sy + 5U) / 10U);
+		if (dx > WUJI_DISP_WIDTH)  dx = WUJI_DISP_WIDTH;
+		if (dy > WUJI_DISP_HEIGHT) dy = WUJI_DISP_HEIGHT;
+		uint32_t r01 = (rw > 0U) ? ((uint32_t)rw * 25U / 10U) : WUJI_THP_RADIUS_DEF_01MM;
+		if (r01 < WUJI_THP_RADIUS_MIN_01MM) r01 = WUJI_THP_RADIUS_MIN_01MM;
+		if (r01 > WUJI_THP_RADIUS_MAX_01MM) r01 = WUJI_THP_RADIUS_MAX_01MM;
+		out->pts[out_cnt].valid   = 1U;
+		out->pts[out_cnt].id      = id;
+		out->pts[out_cnt].x       = dx;
+		out->pts[out_cnt].y       = dy;
+		out->pts[out_cnt].x_sub   = sx;
+		out->pts[out_cnt].y_sub   = sy;
+		out->pts[out_cnt].w       = rw;
+		out->pts[out_cnt].major_r = (uint8_t)r01;
+		out->pts[out_cnt].minor_r = (uint8_t)r01;
 		out_cnt++;
 	}
 	out->count = out_cnt;
@@ -492,6 +520,8 @@ wuji_thp_tracker_recal(struct wuji_thp_tracker *t, bool skip_warmup)
 	t->quiet_frames = 0U;
 	t->multi_finger_streak = 0U;
 	t->cm_bad_streak = 0U;
+	t->has_touch_ts = 0U;
+	t->last_touch_ms = 0U;
 	for (size_t i = 0; i < n; i++) t->base_accum[i] = 0;
 	for (size_t i = 0; i < sizeof(t->slots); i++) ((uint8_t *)t->slots)[i] = 0;
 	for (size_t i = 0; i < sizeof(t->prev); i++) ((uint8_t *)&t->prev)[i] = 0;
@@ -507,7 +537,7 @@ wuji_thp_tracker_set_thresholds(struct wuji_thp_tracker *t, int16_t press_peak, 
 		if (release_peak >= 20 && release_peak < press_peak) {
 			t->release_peak_cfg = release_peak;
 		} else {
-			int32_t rel = ((int32_t)press_peak * 68) / 100;
+			int32_t rel = ((int32_t)press_peak * 53) / 100;
 			if (rel < 40) rel = 40;
 			if (rel >= press_peak) rel = press_peak - 1;
 			t->release_peak_cfg = (int16_t)rel;
@@ -568,9 +598,124 @@ thp_median_i32(int32_t *a, size_t n)
 	return (int32_t)(((int64_t)lo_m + (int64_t)hi_m) / 2LL);
 }
 
+/* Pure integer 64-bit floor square root (zero FP instructions). */
+static uint64_t
+thp_isqrt64(uint64_t x)
+{
+	uint64_t res = 0ULL;
+	uint64_t bit = 1ULL << 62;
+	while (bit > x) bit >>= 2;
+	while (bit != 0ULL) {
+		if (x >= res + bit) {
+			x -= res + bit;
+			res = (res >> 1) + bit;
+		} else {
+			res >>= 1;
+		}
+		bit >>= 2;
+	}
+	return res;
+}
+
+/* Pure integer Q16.16 One-Euro smoothing factor alpha = (2*pi*fc*dt) / (1 + 2*pi*fc*dt). */
+static int32_t
+thp_one_euro_alpha_q16(int32_t cutoff_q16, uint32_t dt_us)
+{
+	if (dt_us < 1000U) dt_us = 1000U;
+	if (dt_us > 100000U) dt_us = 100000U;
+	if (cutoff_q16 < 6553) cutoff_q16 = 6553;
+	if (cutoff_q16 > 65536000) cutoff_q16 = 65536000;
+	uint64_t t1 = ((uint64_t)411775U * (uint64_t)dt_us) / 1000000ULL;
+	uint64_t k_q16 = (t1 * (uint64_t)cutoff_q16) >> 16;
+	uint64_t alpha = (k_q16 << 16) / (65536ULL + k_q16);
+	if (alpha < 1ULL) alpha = 1ULL;
+	if (alpha > 65535ULL) alpha = 65535ULL;
+	return (int32_t)alpha;
+}
+
+int32_t
+wuji_one_euro_step_q16(int32_t raw_sub, int32_t *filt_q16, int32_t *d_filt_q16,
+                       int32_t *prev_raw_sub, uint8_t *initialized,
+                       uint32_t dt_us, int32_t min_cutoff_q16,
+                       int32_t beta_q16, int32_t d_cutoff_q16)
+{
+	if (!filt_q16 || !d_filt_q16 || !prev_raw_sub || !initialized) {
+		return raw_sub;
+	}
+	if (dt_us < 1000U) dt_us = 1000U;
+	if (dt_us > 100000U) dt_us = 100000U;
+	if (!*initialized) {
+		*initialized  = 1U;
+		*filt_q16     = (int32_t)((int64_t)raw_sub << 16);
+		*d_filt_q16   = 0;
+		*prev_raw_sub = raw_sub;
+		return raw_sub;
+	}
+	int64_t dx = ((int64_t)(raw_sub - *prev_raw_sub) * 1000000LL) / (int64_t)dt_us;
+	if (dx > 500000LL) dx = 500000LL;
+	if (dx < -500000LL) dx = -500000LL;
+	*prev_raw_sub = raw_sub;
+
+	int32_t alpha_d = thp_one_euro_alpha_q16(d_cutoff_q16, dt_us);
+	int64_t d_prev  = (int64_t)*d_filt_q16;
+	int64_t d_new   = d_prev + (((dx - d_prev) * (int64_t)alpha_d) >> 16);
+	*d_filt_q16 = (int32_t)d_new;
+
+	int64_t edx = (d_new < 0) ? -d_new : d_new;
+	int64_t cutoff_q16 = (int64_t)min_cutoff_q16 + (int64_t)beta_q16 * edx;
+	if (cutoff_q16 > 65536000LL) cutoff_q16 = 65536000LL;
+	int32_t alpha = thp_one_euro_alpha_q16((int32_t)cutoff_q16, dt_us);
+
+	int64_t raw_q16 = (int64_t)raw_sub << 16;
+	int64_t f_prev  = (int64_t)*filt_q16;
+	int64_t f_new   = f_prev + (((raw_q16 - f_prev) * (int64_t)alpha) >> 16);
+	*filt_q16 = (int32_t)f_new;
+
+	int32_t out = (int32_t)((f_new >= 0) ? ((f_new + 32768LL) >> 16)
+	                                     : ((f_new - 32768LL) >> 16));
+	return out;
+}
+
+/* Half-cell edge mapping: maps [0.5, dim-1.5] linearly onto [0, max_subpx], clamped cleanly
+ * so edge touches/swipes (Control Center, Notification Center, Home Bar, Back gesture) reach
+ * exact 0 and 16000/25600 while preserving panel center alignment. */
+static void
+thp_map_cell_q8_to_subpx(const struct wuji_thp_tracker *t,
+                         int32_t r_q, int32_t c_q,
+                         uint16_t *sub_x_out, uint16_t *sub_y_out,
+                         uint16_t *x_out, uint16_t *y_out)
+{
+	int32_t max_c_q = (int32_t)(t->cols - 1U) * 256;
+	int32_t max_r_q = (int32_t)(t->rows - 1U) * 256;
+	int32_t edge_off = 128; /* 0.5 cell offset */
+	int32_t span_c = (t->cols > 2U) ? (int32_t)(t->cols - 2U) * 256 : max_c_q;
+	int32_t span_r = (t->rows > 2U) ? (int32_t)(t->rows - 2U) * 256 : max_r_q;
+	int32_t adj_c = c_q - ((t->cols > 2U) ? edge_off : 0);
+	int32_t adj_r = r_q - ((t->rows > 2U) ? edge_off : 0);
+	if (adj_c < 0) adj_c = 0;
+	if (adj_c > span_c) adj_c = span_c;
+	if (adj_r < 0) adj_r = 0;
+	if (adj_r > span_r) adj_r = span_r;
+
+	uint16_t sx = 0, sy = 0;
+	wuji_touch_map_coords_subpx((uint32_t)adj_c, (uint32_t)adj_r,
+	                            (uint32_t)span_c, (uint32_t)span_r,
+	                            false, false, false, &sx, &sy);
+	uint16_t dx = (uint16_t)(((uint32_t)sx + 5U) / 10U);
+	uint16_t dy = (uint16_t)(((uint32_t)sy + 5U) / 10U);
+	if (dx > WUJI_DISP_WIDTH)  dx = WUJI_DISP_WIDTH;
+	if (dy > WUJI_DISP_HEIGHT) dy = WUJI_DISP_HEIGHT;
+	*sub_x_out = sx;
+	*sub_y_out = sy;
+	*x_out     = dx;
+	*y_out     = dy;
+}
+
 struct thp_cand {
 	uint16_t r_q;
 	uint16_t c_q;
+	uint16_t x_sub;
+	uint16_t y_sub;
 	uint16_t x;
 	uint16_t y;
 	int32_t  peak;
@@ -578,19 +723,27 @@ struct thp_cand {
 	uint8_t  pos_cells;
 	uint8_t  peak_r;
 	uint8_t  peak_c;
+	uint8_t  major_r;
+	uint8_t  minor_r;
 };
 
+/* Adaptive 5x5 centroid (pedestal = max(noise_floor, peak/8)) + 2D parabolic peak refinement
+ * + weighted 2nd-moment MajorRadius/MinorRadius (0.1 mm, clamped 3.5..10.0 mm). Pure integer math. */
 static bool
 thp_box_centroid(const struct wuji_thp_tracker *t,
                  int r_lo, int r_hi, int c_lo, int c_hi,
                  int32_t ped, uint8_t peak_r, uint8_t peak_c,
+                 bool apply_parabolic,
                  uint16_t *r_q_out, uint16_t *c_q_out,
-                 uint16_t *x_out, uint16_t *y_out)
+                 uint16_t *sub_x_out, uint16_t *sub_y_out,
+                 uint16_t *x_out, uint16_t *y_out,
+                 uint8_t *major_r_out, uint8_t *minor_r_out)
 {
 	if (r_lo < 0) r_lo = 0;
 	if (r_hi >= (int)t->rows) r_hi = (int)t->rows - 1;
 	if (c_lo < 0) c_lo = 0;
 	if (c_hi >= (int)t->cols) c_hi = (int)t->cols - 1;
+
 	int64_t sum_w = 0, sum_r = 0, sum_c = 0;
 	for (int nr = r_lo; nr <= r_hi; nr++) {
 		for (int nc = c_lo; nc <= c_hi; nc++) {
@@ -599,44 +752,114 @@ thp_box_centroid(const struct wuji_thp_tracker *t,
 			int32_t nd = t->net_scratch[nidx];
 			if (nd > ped) {
 				int32_t w = nd - ped;
-				sum_w += w;
-				sum_r += (int64_t)w * nr;
-				sum_c += (int64_t)w * nc;
+				sum_w += (int64_t)w;
+				sum_r += (int64_t)w * (int64_t)nr;
+				sum_c += (int64_t)w * (int64_t)nc;
 			}
 		}
 	}
 	if (sum_w <= 0) return false;
-	uint32_t max_c_q = (uint32_t)(t->cols - 1U) * 256U;
-	uint32_t max_r_q = (uint32_t)(t->rows - 1U) * 256U;
-	int32_t cx_q = (int32_t)((sum_c * 256LL + (sum_w / 2LL)) / sum_w);
+
+	int32_t max_c_q = (int32_t)(t->cols - 1U) * 256;
+	int32_t max_r_q = (int32_t)(t->rows - 1U) * 256;
 	int32_t ry_q = (int32_t)((sum_r * 256LL + (sum_w / 2LL)) / sum_w);
+	int32_t cx_q = (int32_t)((sum_c * 256LL + (sum_w / 2LL)) / sum_w);
+
+	/* 2D quadratic/parabolic peak refinement on cardinal neighbors (immune to diagonal hover fringe). */
+	if (apply_parabolic) {
+		int32_t f0 = t->net_scratch[(size_t)peak_r * t->cols + (size_t)peak_c];
+		if (peak_r > 0U && peak_r + 1U < t->rows) {
+			int32_t fm = t->net_scratch[(size_t)(peak_r - 1U) * t->cols + (size_t)peak_c];
+			int32_t fp = t->net_scratch[(size_t)(peak_r + 1U) * t->cols + (size_t)peak_c];
+			if (fm < 0) fm = 0;
+			if (fp < 0) fp = 0;
+			int32_t den = 2 * f0 - fm - fp;
+			if (den > 0) {
+				int32_t dr_p = ((fp - fm) * 128) / den;
+				if (dr_p > 128) dr_p = 128;
+				if (dr_p < -128) dr_p = -128;
+				int32_t pr_q = (int32_t)peak_r * 256 + dr_p;
+				ry_q = (ry_q + pr_q * 2 + 1) / 3;
+			}
+		}
+		if (peak_c > 0U && peak_c + 1U < t->cols) {
+			int32_t fm = t->net_scratch[(size_t)peak_r * t->cols + (size_t)(peak_c - 1U)];
+			int32_t fp = t->net_scratch[(size_t)peak_r * t->cols + (size_t)(peak_c + 1U)];
+			if (fm < 0) fm = 0;
+			if (fp < 0) fp = 0;
+			int32_t den = 2 * f0 - fm - fp;
+			if (den > 0) {
+				int32_t dc_p = ((fp - fm) * 128) / den;
+				if (dc_p > 128) dc_p = 128;
+				if (dc_p < -128) dc_p = -128;
+				int32_t pc_q = (int32_t)peak_c * 256 + dc_p;
+				cx_q = (cx_q + pc_q * 2 + 1) / 3;
+			}
+		}
+	}
+
 	if (cx_q < 0) cx_q = 0;
-	if (cx_q > (int32_t)max_c_q) cx_q = (int32_t)max_c_q;
+	if (cx_q > max_c_q) cx_q = max_c_q;
 	if (ry_q < 0) ry_q = 0;
-	if (ry_q > (int32_t)max_r_q) ry_q = (int32_t)max_r_q;
-	/* Gentle bezel-only edge extrapolation (<15 px from physical left/right/top edges):
-	 * preserves 4-edge swipe reach without pulling keyboard keys or landscape Dock taps into edge zone. */
-	if (peak_c == 0U && cx_q < 64) {
-		cx_q = (cx_q > 16) ? (cx_q - 16) : 0;
-	} else if (peak_c == (uint8_t)(t->cols - 1U) && cx_q > (int32_t)max_c_q - 64) {
-		cx_q = (cx_q + 16 < (int32_t)max_c_q) ? (cx_q + 16) : (int32_t)max_c_q;
+	if (ry_q > max_r_q) ry_q = max_r_q;
+
+	/* Weighted 2nd-moment covariance matrix in Q16 cell^2 units -> eigenvalues -> 0.1 mm radius. */
+	uint8_t maj_r = WUJI_THP_RADIUS_DEF_01MM;
+	uint8_t min_r = WUJI_THP_RADIUS_DEF_01MM;
+	if (major_r_out || minor_r_out) {
+		int64_t sum_rr = 0, sum_cc = 0, sum_rc = 0;
+		for (int nr = r_lo; nr <= r_hi; nr++) {
+			for (int nc = c_lo; nc <= c_hi; nc++) {
+				size_t nidx = (size_t)nr * t->cols + (size_t)nc;
+				if (t->palm_vis[nidx] == 2U) continue;
+				int32_t nd = t->net_scratch[nidx];
+				if (nd > ped) {
+					int64_t w  = (int64_t)(nd - ped);
+					int64_t dr = (int64_t)nr * 256LL - (int64_t)ry_q;
+					int64_t dc = (int64_t)nc * 256LL - (int64_t)cx_q;
+					sum_rr += w * dr * dr;
+					sum_cc += w * dc * dc;
+					sum_rc += w * dr * dc;
+				}
+			}
+		}
+		int64_t var_r = sum_rr / sum_w;
+		int64_t var_c = sum_cc / sum_w;
+		int64_t cov   = sum_rc / sum_w;
+		int64_t trace = var_r + var_c;
+		int64_t diff  = var_r - var_c;
+		uint64_t d2   = (uint64_t)(diff * diff) + 4ULL * (uint64_t)(cov * cov);
+		int64_t disc  = (int64_t)thp_isqrt64(d2);
+		int64_t lmax  = (trace + disc) / 2LL;
+		int64_t lmin  = (trace - disc) / 2LL;
+		if (lmax < 0) lmax = 0;
+		if (lmin < 0) lmin = 0;
+		/* Panel pitch ~4.44 mm/cell -> 2*sigma in 0.1 mm = (sigma_q8 * 89) / 256. */
+		uint64_t smax_q8 = thp_isqrt64((uint64_t)lmax);
+		uint64_t smin_q8 = thp_isqrt64((uint64_t)lmin);
+		uint32_t r_maj = (uint32_t)((smax_q8 * 89ULL + 128ULL) >> 8);
+		uint32_t r_min = (uint32_t)((smin_q8 * 89ULL + 128ULL) >> 8);
+		if (r_maj < WUJI_THP_RADIUS_MIN_01MM) r_maj = WUJI_THP_RADIUS_MIN_01MM;
+		if (r_maj > WUJI_THP_RADIUS_MAX_01MM) r_maj = WUJI_THP_RADIUS_MAX_01MM;
+		if (r_min < WUJI_THP_RADIUS_MIN_01MM) r_min = WUJI_THP_RADIUS_MIN_01MM;
+		if (r_min > WUJI_THP_RADIUS_MAX_01MM) r_min = WUJI_THP_RADIUS_MAX_01MM;
+		if (r_min > r_maj) r_min = r_maj;
+		maj_r = (uint8_t)r_maj;
+		min_r = (uint8_t)r_min;
 	}
-	if (peak_r == 0U && ry_q < 64) {
-		ry_q = (ry_q > 16) ? (ry_q - 16) : 0;
-	}
-	uint16_t dx = 0, dy = 0;
-	wuji_touch_map_coords((uint32_t)cx_q, (uint32_t)ry_q, max_c_q, max_r_q,
-	                      false, false, false, &dx, &dy);
+
+	thp_map_cell_q8_to_subpx(t, ry_q, cx_q, sub_x_out, sub_y_out, x_out, y_out);
 	*r_q_out = (uint16_t)ry_q;
 	*c_q_out = (uint16_t)cx_q;
-	*x_out   = dx;
-	*y_out   = dy;
+	if (major_r_out) *major_r_out = maj_r;
+	if (minor_r_out) *minor_r_out = min_r;
 	return true;
 }
 
 int
-wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
-                         int16_t thresh, struct wuji_touch_frame *out)
+wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
+                            int16_t thresh, uint32_t now_ms, uint32_t dt_us,
+                            struct wuji_touch_frame *out)
 {
 	if (!t || !grid || !out || t->rows < 3U || t->cols < 3U) {
 		return -1;
@@ -656,8 +879,7 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 	t->last_max = g_max;
 	t->valid_frames++;
 
-	/* Phase 1: Startup warmup — discard first 64 valid frames (~0.55 s) while GT9976N AFE/AGC
-	 * and display EMI settle, then average the next 32 valid frames (~0.28 s) into Q5 baseline. */
+	/* Phase 1: Startup warmup — discard first 64 valid frames, then average next 32 into Q6 baseline. */
 	if (!t->base_ready) {
 		if (t->warmup_skipped < WUJI_THP_WARMUP_SKIP) {
 			t->warmup_skipped++;
@@ -676,10 +898,11 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 				if (avg > 32767) avg = 32767;
 				if (avg < -32768) avg = -32768;
 				t->baseline[i] = (int16_t)avg;
-				t->base_q5[i]  = avg << 5;
+				t->base_q6[i]  = avg << 6;
 				b_sum += avg;
 			}
 			t->last_base_avg = (int16_t)(b_sum / (int64_t)n);
+			t->noise_floor = 16;
 			t->base_ready = 1U;
 		} else {
 			t->last_base_avg = (int16_t)(g_sum / (int64_t)n);
@@ -687,54 +910,34 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		return 0;
 	}
 
-	/* Phase 2: Whole-frame Common-Mode Rejection (CMR)
-	 * Compute diff[i] = ref[i] - raw[i]. Exclude |diff| > 100 candidate touch cells and take the
-	 * trimmed background mean cm_offset; if <10% of cells qualify (e.g. cold-start global AFE shift),
-	 * fall back to exact median so global drift cancels completely to ~0! */
+	/* Phase 2: Whole-frame Common-Mode MEDIAN Rejection (CMR).
+	 * Exact median cancels uniform thermal warming shifts (+280, +350, etc.) to 0
+	 * BEFORE peak detection — zero ghost touches and zero abrupt mid-use recalibrations! */
 	int64_t base_sum = 0;
-	int64_t bg_sum = 0;
-	size_t  bg_cnt = 0;
 	size_t  huge_cells = 0;
 	for (size_t i = 0; i < n; i++) {
 		int32_t d = thp_touch_diff(grid[i], t->baseline[i]);
 		t->net_scratch[i] = d;
 		t->med_scratch[i] = d;
-		int32_t ad = thp_i32_abs(d);
-		if (ad <= WUJI_THP_CMR_BG_MAX) {
-			bg_sum += (int64_t)d;
-			bg_cnt++;
-		}
-		if (ad > WUJI_THP_GLITCH_DELTA) huge_cells++;
+		if (thp_i32_abs(d) > WUJI_THP_GLITCH_DELTA) huge_cells++;
 		base_sum += (int64_t)t->baseline[i];
 	}
 	t->last_base_avg = (int16_t)(base_sum / (int64_t)n);
 
-	/* Whole-frame catastrophic glitch guard (>30% cells jump >2000 in raw diff) */
 	if (huge_cells * 10U > n * 3U) {
 		t->glitch_drops++;
 		*out = t->prev;
 		return (int)out->count;
 	}
 
-	int32_t cm_offset = 0;
-	if (bg_cnt * 10U >= n) {
-		cm_offset = (int32_t)((bg_sum >= 0) ? ((bg_sum + (int64_t)(bg_cnt / 2U)) / (int64_t)bg_cnt)
-		                                    : ((bg_sum - (int64_t)(bg_cnt / 2U)) / (int64_t)bg_cnt));
-	} else {
-		cm_offset = thp_median_i32(t->med_scratch, n);
-	}
+	int32_t cm_offset = thp_median_i32(t->med_scratch, n);
 	t->last_cm_offset = cm_offset;
 
-	/* Apply global CMR: net[i] = diff[i] - cm_offset */
 	for (size_t i = 0; i < n; i++) {
 		t->net_scratch[i] -= cm_offset;
 	}
 
-	/* Phase 2b: 2D Separable Row (RX) + Column (TX) Median Common-Mode Rejection
-	 * 1) Per-RX-row median across all 28 TX cols cancels horizontal OLED display scan waves and
-	 *    bright-screen bottom-bezel (rx=41..43) coupling that otherwise merges with Home Indicator swipes.
-	 * 2) Per-TX-col median across all 44 RX rows cancels vertical TX-line excitation ripples.
-	 * Both medians are untouched by 3x3 fingertips and 7x7 palms (3<14, 7<14, 7<22). */
+	/* Phase 2b: 2D Separable Row (RX) + Column (TX) Median Common-Mode Rejection */
 	if (t->cols >= 12U) {
 		for (uint8_t r = 0; r < t->rows; r++) {
 			size_t row_off = (size_t)r * t->cols;
@@ -767,10 +970,11 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		}
 	}
 
-	/* Gather Top-5 cells & jump-cell stats after global + per-TX-column CMR */
 	int32_t max_abs_net = 0;
 	int32_t max_pos_net = 0;
 	size_t  jump_cells = 0;
+	size_t  bg_cnt = 0;
+	int64_t bg_abs_sum = 0;
 	t->top5_cnt = 0U;
 	for (uint8_t r = 0; r < t->rows; r++) {
 		for (uint8_t c = 0; c < t->cols; c++) {
@@ -780,8 +984,11 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			int32_t an = thp_i32_abs(net);
 			if (an > max_abs_net) max_abs_net = an;
 			if (an > WUJI_THP_REBAL_JUMP_CELL) jump_cells++;
+			if (an < 64) {
+				bg_abs_sum += (int64_t)an;
+				bg_cnt++;
+			}
 
-			/* Maintain Top-5 highest net cells for COM4 `m` diagnostic */
 			uint8_t pos = t->top5_cnt;
 			if (pos < 5U) {
 				t->top5_cnt++;
@@ -801,47 +1008,50 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			t->top5[pos].net = net;
 		}
 	}
+	if (bg_cnt * 2U >= n) {
+		int32_t est = (int32_t)((bg_abs_sum * 3LL) / (int64_t)bg_cnt);
+		if (est < 16) est = 16;
+		if (est > 45) est = 45;
+		t->noise_floor = est;
+	} else if (t->noise_floor < 16) {
+		t->noise_floor = 16;
+	}
 
-	/* Anti-Stuck Safety Valve 1: >25% of cells simultaneously jump >120 even AFTER CMR -> immediate rebal! */
-	if (jump_cells * 4U > n) {
+	uint8_t active_before = 0U;
+	for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
+		if (t->slots[s].state != 0U) active_before++;
+	}
+	bool touch_cooldown_done = (!t->has_touch_ts || (uint32_t)(now_ms - t->last_touch_ms) > WUJI_THP_REBAL_COOLDOWN_MS);
+	/* Disable abrupt mid-use full rebal while hand/warmth is present or right after touch! */
+	if (active_before == 0U && touch_cooldown_done && jump_cells * 4U > n) {
 		wuji_thp_tracker_recal(t, true);
 		return 0;
 	}
-	/* Anti-Stuck Safety Valve 2: persistent |cm_offset| > 150 for >=15 frames -> rebal! */
-	if (thp_i32_abs(cm_offset) > WUJI_THP_REBAL_CM_LIMIT) {
-		t->cm_bad_streak++;
-		if (t->cm_bad_streak >= WUJI_THP_REBAL_STREAK) {
-			wuji_thp_tracker_recal(t, true);
-			return 0;
-		}
-	} else {
-		t->cm_bad_streak = 0U;
-	}
+	t->cm_bad_streak = 0U;
 
 	if (max_pos_net > t->max_peak_diff) {
 		t->max_peak_diff = max_pos_net;
 	}
 
-	/* Effective dual-threshold hysteresis (runtime-tunable via COM4 `e <press> <rel>`) */
+	/* Clean hysteresis dual-threshold (enter >= 160, exit <= 85 by default) */
 	int32_t press_peak = (t->press_peak_cfg > 0) ? (int32_t)t->press_peak_cfg
 	                                             : ((thresh > 0) ? (int32_t)thresh : WUJI_THP_PRESS_PEAK);
 	int32_t release_peak = (t->release_peak_cfg > 0)
 	    ? (int32_t)t->release_peak_cfg
 	    : ((press_peak == WUJI_THP_PRESS_PEAK) ? (int32_t)WUJI_THP_RELEASE_PEAK
-	                                           : ((press_peak * 68) / 100));
+	                                           : ((press_peak * 53) / 100));
 	if (release_peak < 40) release_peak = 40;
 	if (release_peak >= press_peak) release_peak = (press_peak > 1) ? (press_peak - 1) : 1;
-	int32_t press_sum    = (press_peak * 16) / 10;
-	int32_t release_sum  = (release_peak * 15) / 10;
+	int32_t press_sum    = (press_peak * 15) / 10;
+	int32_t release_sum  = (release_peak * 14) / 10;
 	int32_t neighbor_min = press_peak / 4;
 	if (neighbor_min < 20) neighbor_min = 20;
-	int32_t centroid_min = release_peak / 4;
-	if (centroid_min < 16) centroid_min = 16;
+	int32_t noise_floor  = (t->noise_floor >= 16) ? t->noise_floor : 16;
 	t->last_press_peak   = (int16_t)press_peak;
 	t->last_release_peak = (int16_t)release_peak;
 
-	/* Phase 3: Palm rejection via connected-component area (>36 cells above release_peak -> palm!) */
-	for (size_t i = 0; i < n; i++) t->palm_vis[i] = 0U; /* 0=unvisited, 1=finger-sized, 2=palm */
+	/* Phase 3: Palm rejection via connected-component area (>48 cells above release_peak -> palm) */
+	for (size_t i = 0; i < n; i++) t->palm_vis[i] = 0U;
 	for (size_t i = 0; i < n; i++) {
 		if (t->palm_vis[i] != 0U || t->net_scratch[i] < release_peak) continue;
 		size_t qh = 0U, qt = 0U;
@@ -866,13 +1076,13 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		if (qt > WUJI_THP_PALM_MAX_CELLS) {
 			t->palm_drops++;
 			for (size_t k = 0; k < qt; k++) {
-				t->palm_vis[t->bfs_q[k]] = 2U; /* mark entire component as palm */
+				t->palm_vis[t->bfs_q[k]] = 2U;
 			}
 		}
 	}
 
-	/* Collect local positive maxima above release_peak (excluding palm components) with
-	 * dynamic pedestal-subtracted 3x3 centroids (eliminates grid-line snapping & hover-fringe skew). */
+	/* Collect local positive maxima above release_peak with adaptive 5x5 centroid
+	 * (pedestal = max(noise_floor, peak/8)) + 2D parabolic refinement + 2nd-moment radius. */
 	struct thp_cand raw_cands[16];
 	uint8_t raw_cnt = 0;
 
@@ -911,11 +1121,15 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			}
 			if (sum3x3 < release_sum) continue;
 
-			int32_t ped = d / 5;
-			if (ped < centroid_min) ped = centroid_min;
+			int32_t ped = d / 8;
+			if (ped < noise_floor) ped = noise_floor;
 			struct thp_cand item;
-			if (!thp_box_centroid(t, (int)r - 1, (int)r + 1, (int)c - 1, (int)c + 1,
-			                      ped, r, c, &item.r_q, &item.c_q, &item.x, &item.y)) {
+			if (!thp_box_centroid(t, (int)r - 2, (int)r + 2, (int)c - 2, (int)c + 2,
+			                      ped, r, c, true,
+			                      &item.r_q, &item.c_q,
+			                      &item.x_sub, &item.y_sub,
+			                      &item.x, &item.y,
+			                      &item.major_r, &item.minor_r)) {
 				continue;
 			}
 			item.peak      = d;
@@ -940,10 +1154,8 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		}
 	}
 
-	/* Same-finger Peak NMS + union-box centroid merge:
-	 * A broad flat thumb pad with a shallow dip between two cells (<=2.24 cells apart, valley >= 65%
-	 * of weaker peak) merges into ONE rock-steady contact instead of spawning a ghost key tap;
-	 * two distinct fingers on adjacent keys (~3 cells apart or separated by a low valley) stay separate. */
+	/* Tightened Peak NMS: merge ONLY immediate neighbors (dr^2 + dc^2 <= 2) OR broad flat-top
+	 * split peaks within dr^2 + dc^2 <= 5 whose valley is >= 80% of the weaker peak. */
 	struct thp_cand cands[WUJI_TOUCH_MAX_CONTACTS];
 	uint8_t cand_cnt = 0;
 	for (uint8_t ri = 0; ri < raw_cnt; ri++) {
@@ -951,37 +1163,43 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		for (uint8_t ai = 0; ai < cand_cnt; ai++) {
 			int dr_i = (int)raw_cands[ri].peak_r - (int)cands[ai].peak_r;
 			int dc_i = (int)raw_cands[ri].peak_c - (int)cands[ai].peak_c;
-			int32_t dr_q = (int32_t)raw_cands[ri].r_q - (int32_t)cands[ai].r_q;
-			int32_t dc_q = (int32_t)raw_cands[ri].c_q - (int32_t)cands[ai].c_q;
-			if (dr_i * dr_i + dc_i * dc_i > 5 &&
-			    (int64_t)dr_q * dr_q + (int64_t)dc_q * dc_q > 563LL * 563LL) {
-				continue;
-			}
-			int32_t valley = raw_cands[ri].peak;
-			bool has_mid = false;
-			for (int k = 1; k <= 3; k++) {
-				int sr = ((int)cands[ai].peak_r * (4 - k) + (int)raw_cands[ri].peak_r * k + 2) / 4;
-				int sc = ((int)cands[ai].peak_c * (4 - k) + (int)raw_cands[ri].peak_c * k + 2) / 4;
-				if ((sr == (int)cands[ai].peak_r && sc == (int)cands[ai].peak_c) ||
-				    (sr == (int)raw_cands[ri].peak_r && sc == (int)raw_cands[ri].peak_c)) {
-					continue;
+			int d2_i = dr_i * dr_i + dc_i * dc_i;
+			bool should_merge = false;
+			if (d2_i <= 2) {
+				should_merge = true;
+			} else if (d2_i <= 5) {
+				int32_t valley = raw_cands[ri].peak;
+				bool has_mid = false;
+				for (int k = 1; k <= 3; k++) {
+					int sr = ((int)cands[ai].peak_r * (4 - k) + (int)raw_cands[ri].peak_r * k + 2) / 4;
+					int sc = ((int)cands[ai].peak_c * (4 - k) + (int)raw_cands[ri].peak_c * k + 2) / 4;
+					if ((sr == (int)cands[ai].peak_r && sc == (int)cands[ai].peak_c) ||
+					    (sr == (int)raw_cands[ri].peak_r && sc == (int)raw_cands[ri].peak_c)) {
+						continue;
+					}
+					int32_t v = t->net_scratch[(size_t)sr * t->cols + (size_t)sc];
+					if (!has_mid || v < valley) {
+						valley = v;
+						has_mid = true;
+					}
 				}
-				int32_t v = t->net_scratch[(size_t)sr * t->cols + (size_t)sc];
-				if (!has_mid || v < valley) {
-					valley = v;
-					has_mid = true;
+				if (has_mid && valley * 100 >= raw_cands[ri].peak * 80) {
+					should_merge = true;
 				}
 			}
-			if (has_mid && valley * 100 >= raw_cands[ri].peak * 65) {
-				int r_lo = (cands[ai].peak_r < raw_cands[ri].peak_r ? (int)cands[ai].peak_r : (int)raw_cands[ri].peak_r) - 1;
-				int r_hi = (cands[ai].peak_r > raw_cands[ri].peak_r ? (int)cands[ai].peak_r : (int)raw_cands[ri].peak_r) + 1;
-				int c_lo = (cands[ai].peak_c < raw_cands[ri].peak_c ? (int)cands[ai].peak_c : (int)raw_cands[ri].peak_c) - 1;
-				int c_hi = (cands[ai].peak_c > raw_cands[ri].peak_c ? (int)cands[ai].peak_c : (int)raw_cands[ri].peak_c) + 1;
-				int32_t ped = cands[ai].peak / 5;
-				if (ped < centroid_min) ped = centroid_min;
+			if (should_merge) {
+				int r_lo = (cands[ai].peak_r < raw_cands[ri].peak_r ? (int)cands[ai].peak_r : (int)raw_cands[ri].peak_r) - 2;
+				int r_hi = (cands[ai].peak_r > raw_cands[ri].peak_r ? (int)cands[ai].peak_r : (int)raw_cands[ri].peak_r) + 2;
+				int c_lo = (cands[ai].peak_c < raw_cands[ri].peak_c ? (int)cands[ai].peak_c : (int)raw_cands[ri].peak_c) - 2;
+				int c_hi = (cands[ai].peak_c > raw_cands[ri].peak_c ? (int)cands[ai].peak_c : (int)raw_cands[ri].peak_c) + 2;
+				int32_t ped = cands[ai].peak / 8;
+				if (ped < noise_floor) ped = noise_floor;
 				(void)thp_box_centroid(t, r_lo, r_hi, c_lo, c_hi, ped,
-				                       cands[ai].peak_r, cands[ai].peak_c,
-				                       &cands[ai].r_q, &cands[ai].c_q, &cands[ai].x, &cands[ai].y);
+				                       cands[ai].peak_r, cands[ai].peak_c, false,
+				                       &cands[ai].r_q, &cands[ai].c_q,
+				                       &cands[ai].x_sub, &cands[ai].y_sub,
+				                       &cands[ai].x, &cands[ai].y,
+				                       &cands[ai].major_r, &cands[ai].minor_r);
 				if (raw_cands[ri].pos_cells > cands[ai].pos_cells) {
 					cands[ai].pos_cells = raw_cands[ri].pos_cells;
 				}
@@ -1005,22 +1223,21 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		slot_handled[i]    = false;
 	}
 
-	/* Pass 1: closest-pair velocity-aware matching for confirmed active slots (state == 2).
-	 * Stationary/typing slots use a tight 2.2-cell (~130 px) radius so alternating keyboard taps
-	 * ~155..250 px apart NEVER steal slots or teleport into swipes; already-moving flings expand
-	 * directionally up to 3.8 cells (~225 px). */
+	/* Pass 1: closest-pair velocity-aware matching (tight 358 Q8 ~82 px stationary radius). */
+	const int32_t stat_r  = WUJI_THP_STAT_MATCH_Q8;
+	const int64_t stat_d2 = (int64_t)stat_r * (int64_t)stat_r;
 	for (uint8_t iter = 0; iter < WUJI_TOUCH_MAX_CONTACTS; iter++) {
 		int best_s = -1, best_ci = -1;
 		int64_t best_d2 = 0;
 		for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 			if (t->slots[s].state != 2U || slot_handled[s]) continue;
-			int32_t prev_vr = (int32_t)t->slots[s].vr_q;
-			int32_t prev_vc = (int32_t)t->slots[s].vc_q;
+			int32_t prev_vr  = (int32_t)t->slots[s].vr_q;
+			int32_t prev_vc  = (int32_t)t->slots[s].vc_q;
 			int32_t prev_spd = thp_i32_abs(prev_vr) + thp_i32_abs(prev_vc);
-			int32_t max_r = 563; /* 2.20 cells (~130 px) stationary/slow */
+			int32_t max_r    = stat_r;
 			if (prev_spd > 128) {
-				max_r += ((prev_spd - 128) * 3) / 4;
-				if (max_r > 973) max_r = 973; /* up to 3.80 cells (~225 px) when flinging fast */
+				max_r += prev_spd;
+				if (max_r > 973) max_r = 973;
 			}
 			int64_t max_d2 = (int64_t)max_r * (int64_t)max_r;
 			for (uint8_t ci = 0; ci < cand_cnt; ci++) {
@@ -1029,11 +1246,7 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 				int64_t dc = (int64_t)cands[ci].c_q - (int64_t)t->slots[s].c_q;
 				int64_t d2 = dr * dr + dc * dc;
 				if (d2 > max_d2) continue;
-				if (d2 > 563LL * 563LL && (dr * (int64_t)prev_vr + dc * (int64_t)prev_vc) <= 0LL) continue;
-				/* Never match a fresh rising peak (>prev+100) to a dying/lifting slot >1.8 cells away */
-				if (t->slots[s].drop_flag != 0U &&
-				    cands[ci].peak > (int32_t)t->slots[s].weight + 100 &&
-				    d2 > 461LL * 461LL) continue;
+				if (d2 > stat_d2 && (dr * (int64_t)prev_vr + dc * (int64_t)prev_vc) <= 0LL) continue;
 				if (best_s < 0 || d2 < best_d2) {
 					best_d2 = d2;
 					best_s  = (int)s;
@@ -1048,44 +1261,52 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		slot_handled[s] = true;
 		cand_used[ci]   = true;
 
-		uint16_t prev_weight = t->slots[s].weight;
-		/* Sustained liftoff collapse: if previous frame already flagged sharp liftoff drop and peak
-		 * continues falling below press_peak, release cleanly at frozen key coord (no hover cling!). */
-		if (t->slots[s].drop_flag != 0U && cands[ci].peak < press_peak &&
-		    cands[ci].peak <= (int32_t)prev_weight) {
-			continue;
-		}
-
 		int32_t vr = (int32_t)cands[ci].r_q - (int32_t)t->slots[s].r_q;
 		int32_t vc = (int32_t)cands[ci].c_q - (int32_t)t->slots[s].c_q;
 		if (vr > 1536) vr = 1536; else if (vr < -1536) vr = -1536;
 		if (vc > 1536) vc = 1536; else if (vc < -1536) vc = -1536;
-		t->slots[s].vr_q   = (int16_t)vr;
-		t->slots[s].vc_q   = (int16_t)vc;
-		t->slots[s].r_q    = cands[ci].r_q;
-		t->slots[s].c_q    = cands[ci].c_q;
-		t->slots[s].weight = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
+		t->slots[s].vr_q    = (int16_t)vr;
+		t->slots[s].vc_q    = (int16_t)vc;
+		t->slots[s].r_q     = cands[ci].r_q;
+		t->slots[s].c_q     = cands[ci].c_q;
+		t->slots[s].major_r = cands[ci].major_r;
+		t->slots[s].minor_r = cands[ci].minor_r;
+		t->slots[s].weight  = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
 
-		int32_t jx = thp_i32_abs((int32_t)cands[ci].x - (int32_t)t->slots[s].smooth_x);
-		int32_t jy = thp_i32_abs((int32_t)cands[ci].y - (int32_t)t->slots[s].smooth_y);
-		int32_t dist = jx + jy;
-		bool liftoff_drop = (prev_weight >= 180U &&
-		    (int32_t)cands[ci].peak * 10 < (int32_t)prev_weight * 6 && dist < 40);
-		t->slots[s].drop_flag = liftoff_drop ? 1U : 0U;
-		/* fix21: Crisp 120 Hz tracking (2 px deadband, responsive small drags, 1:1 >20 px) */
-		if (liftoff_drop || dist <= 2) {
-			/* Hold steady against micro-jitter & liftoff centroid shrink */
-		} else if (dist > 20) {
-			t->slots[s].smooth_x = cands[ci].x;
-			t->slots[s].smooth_y = cands[ci].y;
-		} else if (dist > 8) {
-			t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 7U + (uint32_t)t->slots[s].smooth_x + 4U) / 8U);
-			t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 7U + (uint32_t)t->slots[s].smooth_y + 4U) / 8U);
-		} else {
-			t->slots[s].smooth_x = (uint16_t)(((uint32_t)cands[ci].x * 5U + (uint32_t)t->slots[s].smooth_x * 3U + 4U) / 8U);
-			t->slots[s].smooth_y = (uint16_t)(((uint32_t)cands[ci].y * 5U + (uint32_t)t->slots[s].smooth_y * 3U + 4U) / 8U);
-		}
-		/* Stuck-slot protection: stationary <15 px for >10s (1200 frames) -> auto-lift & locally re-converge */
+		/* Smooth integer fixed-point Q16.16 One-Euro Filter (NO liftoff_drop freeze). */
+		uint8_t init_x = t->slots[s].filt_init;
+		uint8_t init_y = t->slots[s].filt_init;
+		int32_t fx = wuji_one_euro_step_q16((int32_t)cands[ci].x_sub,
+		                                    &t->slots[s].filt_x_q16,
+		                                    &t->slots[s].dx_filt_q16,
+		                                    &t->slots[s].prev_raw_x_sub,
+		                                    &init_x,
+		                                    dt_us,
+		                                    WUJI_ONE_EURO_MIN_CUTOFF_Q16,
+		                                    WUJI_ONE_EURO_BETA_Q16,
+		                                    WUJI_ONE_EURO_D_CUTOFF_Q16);
+		int32_t fy = wuji_one_euro_step_q16((int32_t)cands[ci].y_sub,
+		                                    &t->slots[s].filt_y_q16,
+		                                    &t->slots[s].dy_filt_q16,
+		                                    &t->slots[s].prev_raw_y_sub,
+		                                    &init_y,
+		                                    dt_us,
+		                                    WUJI_ONE_EURO_MIN_CUTOFF_Q16,
+		                                    WUJI_ONE_EURO_BETA_Q16,
+		                                    WUJI_ONE_EURO_D_CUTOFF_Q16);
+		t->slots[s].filt_init = 1U;
+		if (fx < 0) fx = 0;
+		if (fx > (int32_t)WUJI_TOUCH_SUBPX_MAX_X) fx = (int32_t)WUJI_TOUCH_SUBPX_MAX_X;
+		if (fy < 0) fy = 0;
+		if (fy > (int32_t)WUJI_TOUCH_SUBPX_MAX_Y) fy = (int32_t)WUJI_TOUCH_SUBPX_MAX_Y;
+		t->slots[s].smooth_x_sub = (uint16_t)fx;
+		t->slots[s].smooth_y_sub = (uint16_t)fy;
+		t->slots[s].smooth_x = (uint16_t)(((uint32_t)fx + 5U) / 10U);
+		t->slots[s].smooth_y = (uint16_t)(((uint32_t)fy + 5U) / 10U);
+		if (t->slots[s].smooth_x > WUJI_DISP_WIDTH)  t->slots[s].smooth_x = WUJI_DISP_WIDTH;
+		if (t->slots[s].smooth_y > WUJI_DISP_HEIGHT) t->slots[s].smooth_y = WUJI_DISP_HEIGHT;
+
+		/* Stuck-slot protection: stationary <15 px for >10s (1200 frames) -> auto-lift & local re-converge */
 		int32_t ax = thp_i32_abs((int32_t)t->slots[s].smooth_x - (int32_t)t->slots[s].anchor_x);
 		int32_t ay = thp_i32_abs((int32_t)t->slots[s].smooth_y - (int32_t)t->slots[s].anchor_y);
 		if (ax + ay < 15) {
@@ -1096,7 +1317,6 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 			t->slots[s].still_frames = 0U;
 		}
 		if (t->slots[s].still_frames >= WUJI_THP_STUCK_FRAMES) {
-			/* Local 5x5 baseline re-convergence + release slot */
 			int cr = (int)(t->slots[s].r_q >> 8);
 			int cc = (int)(t->slots[s].c_q >> 8);
 			for (int dr = -2; dr <= 2; dr++) {
@@ -1105,81 +1325,37 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 					if (nr < 0 || nr >= (int)t->rows || nc < 0 || nc >= (int)t->cols) continue;
 					size_t nidx = (size_t)nr * t->cols + (size_t)nc;
 					t->baseline[nidx] = grid[nidx];
-					t->base_q5[nidx]  = (int32_t)grid[nidx] << 5;
+					t->base_q6[nidx]  = (int32_t)grid[nidx] << 6;
 				}
 			}
 			t->slots[s].state = 0U;
+			t->slots[s].filt_init = 0U;
 			t->slots[s].still_frames = 0U;
 		} else {
 			slot_matched[s] = true;
 		}
 	}
 
-	/* Pass 2: promote pending 1st-frame slots (state == 1) -> confirmed (state == 2) on 2nd consecutive frame */
-	for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
-		if (t->slots[s].state != 1U) continue;
-		int best_ci = -1;
-		int64_t best_d2 = 563LL * 563LL;
-		for (uint8_t ci = 0; ci < cand_cnt; ci++) {
-			if (cand_used[ci]) continue;
-			uint8_t cr = (uint8_t)(cands[ci].r_q >> 8);
-			bool edge_row = (cr == 0U || cr >= (uint8_t)(t->rows - 2U));
-			int32_t eff_press_sum = edge_row ? ((press_sum * 2) / 3) : press_sum;
-			if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
-			int64_t dr = (int64_t)cands[ci].r_q - (int64_t)t->slots[s].r_q;
-			int64_t dc = (int64_t)cands[ci].c_q - (int64_t)t->slots[s].c_q;
-			int64_t d2 = dr * dr + dc * dc;
-			if (d2 <= best_d2) {
-				best_d2 = d2;
-				best_ci = (int)ci;
-			}
-		}
-		if (best_ci >= 0) {
-			uint8_t ci = (uint8_t)best_ci;
-			cand_used[ci] = true;
-			slot_matched[s] = true;
-			int32_t vr = (int32_t)cands[ci].r_q - (int32_t)t->slots[s].r_q;
-			int32_t vc = (int32_t)cands[ci].c_q - (int32_t)t->slots[s].c_q;
-			t->slots[s].state        = 2U;
-			t->slots[s].drop_flag    = 0U;
-			t->slots[s].vr_q         = (int16_t)vr;
-			t->slots[s].vc_q         = (int16_t)vc;
-			t->slots[s].r_q          = cands[ci].r_q;
-			t->slots[s].c_q          = cands[ci].c_q;
-			t->slots[s].smooth_x     = cands[ci].x;
-			t->slots[s].smooth_y     = cands[ci].y;
-			t->slots[s].anchor_x     = cands[ci].x;
-			t->slots[s].anchor_y     = cands[ci].y;
-			t->slots[s].still_frames = 0U;
-			t->slots[s].weight       = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
-		}
-	}
-
-	/* Clear unmatched slots */
+	/* Clear unmatched slots cleanly */
 	for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 		if (!slot_matched[s]) {
 			t->slots[s].state        = 0U;
-			t->slots[s].drop_flag    = 0U;
+			t->slots[s].filt_init    = 0U;
 			t->slots[s].vr_q         = 0;
 			t->slots[s].vc_q         = 0;
 			t->slots[s].still_frames = 0U;
+			t->slots[s].filt_x_q16   = 0;
+			t->slots[s].filt_y_q16   = 0;
+			t->slots[s].dx_filt_q16  = 0;
+			t->slots[s].dy_filt_q16  = 0;
 		}
 	}
 
-	/* Pass 3: Two-tier debounce confirmation:
-	 * - Clear fingertip (peak >= instant_peak && pos_cells >= 2 && sum3x3 >= press_sum): 1-frame instant confirm (state=2)
-	 * - Light touch (press_peak <= peak < instant_peak && pos_cells >= 2 && sum3x3 >= press_sum): 2-frame confirm
-	 * Never reuse a slot index that just lifted on this exact frame so HID emits Lift-Up (0x0C) on
-	 * the lifted slot AND Touch-Down (0x07) on a distinct slot instead of a same-ID swipe teleport! */
-	int32_t instant_peak = (press_peak > WUJI_THP_INSTANT_PEAK) ? press_peak : WUJI_THP_INSTANT_PEAK;
+	/* Pass 2: Unified 1-frame confirm (peak >= enter && sum3x3 >= press_sum && pos_cells >= 2).
+	 * No bottom-2-row threshold boost (prevents Safari toolbar ghost taps!). */
 	for (uint8_t ci = 0; ci < cand_cnt; ci++) {
 		if (cand_used[ci]) continue;
-		uint8_t cr = (uint8_t)(cands[ci].r_q >> 8);
-		bool edge_row = (cr == 0U || cr >= (uint8_t)(t->rows - 2U));
-		int32_t eff_press_sum = edge_row ? ((press_sum * 2) / 3) : press_sum;
-		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
-		bool instant_ok = (cands[ci].peak >= instant_peak && cands[ci].pos_cells >= 2U) ||
-		                  (cr >= (uint8_t)(t->rows - 2U) && cands[ci].peak >= press_peak && cands[ci].pos_cells >= 2U);
+		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < press_sum || cands[ci].pos_cells < 2U) continue;
 		int pick = -1;
 		for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 			if (t->slots[s].state == 0U && !slot_was_active[s]) {
@@ -1197,38 +1373,48 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 		}
 		if (pick >= 0) {
 			uint8_t s = (uint8_t)pick;
-			t->slots[s].state        = instant_ok ? 2U : 1U;
-			t->slots[s].drop_flag    = 0U;
-			t->slots[s].vr_q         = 0;
-			t->slots[s].vc_q         = 0;
-			t->slots[s].r_q          = cands[ci].r_q;
-			t->slots[s].c_q          = cands[ci].c_q;
-			t->slots[s].smooth_x     = cands[ci].x;
-			t->slots[s].smooth_y     = cands[ci].y;
-			t->slots[s].anchor_x     = cands[ci].x;
-			t->slots[s].anchor_y     = cands[ci].y;
-			t->slots[s].still_frames = 0U;
-			t->slots[s].weight       = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
+			t->slots[s].state          = 2U;
+			t->slots[s].filt_init      = 1U;
+			t->slots[s].major_r        = cands[ci].major_r;
+			t->slots[s].minor_r        = cands[ci].minor_r;
+			t->slots[s].vr_q           = 0;
+			t->slots[s].vc_q           = 0;
+			t->slots[s].r_q            = cands[ci].r_q;
+			t->slots[s].c_q            = cands[ci].c_q;
+			t->slots[s].smooth_x_sub   = cands[ci].x_sub;
+			t->slots[s].smooth_y_sub   = cands[ci].y_sub;
+			t->slots[s].smooth_x       = cands[ci].x;
+			t->slots[s].smooth_y       = cands[ci].y;
+			t->slots[s].anchor_x       = cands[ci].x;
+			t->slots[s].anchor_y       = cands[ci].y;
+			t->slots[s].still_frames   = 0U;
+			t->slots[s].weight         = (uint16_t)(cands[ci].peak > 65535 ? 65535 : cands[ci].peak);
+			t->slots[s].filt_x_q16     = (int32_t)((int64_t)cands[ci].x_sub << 16);
+			t->slots[s].filt_y_q16     = (int32_t)((int64_t)cands[ci].y_sub << 16);
+			t->slots[s].dx_filt_q16    = 0;
+			t->slots[s].dy_filt_q16    = 0;
+			t->slots[s].prev_raw_x_sub = (int32_t)cands[ci].x_sub;
+			t->slots[s].prev_raw_y_sub = (int32_t)cands[ci].y_sub;
 		}
 	}
 
-	/* Emit confirmed touches only */
 	uint8_t out_cnt = 0;
-	uint8_t pending_cnt = 0;
 	for (uint8_t s = 0; s < WUJI_TOUCH_MAX_CONTACTS; s++) {
 		if (t->slots[s].state == 2U) {
-			out->pts[out_cnt].valid = 1U;
-			out->pts[out_cnt].id    = s;
-			out->pts[out_cnt].x     = t->slots[s].smooth_x;
-			out->pts[out_cnt].y     = t->slots[s].smooth_y;
-			out->pts[out_cnt].w     = t->slots[s].weight;
+			out->pts[out_cnt].valid   = 1U;
+			out->pts[out_cnt].id      = s;
+			out->pts[out_cnt].x       = t->slots[s].smooth_x;
+			out->pts[out_cnt].y       = t->slots[s].smooth_y;
+			out->pts[out_cnt].x_sub   = t->slots[s].smooth_x_sub;
+			out->pts[out_cnt].y_sub   = t->slots[s].smooth_y_sub;
+			out->pts[out_cnt].w       = t->slots[s].weight;
+			out->pts[out_cnt].major_r = t->slots[s].major_r;
+			out->pts[out_cnt].minor_r = t->slots[s].minor_r;
 			out_cnt++;
-		} else if (t->slots[s].state == 1U) {
-			pending_cnt++;
 		}
 	}
 
-	/* Anti-Stuck Safety Valve 3: >=5 simultaneous fingers for >=15 consecutive frames -> clear & recal! */
+	/* Anti-Stuck Safety Valve: >=5 simultaneous fingers for >=15 consecutive frames -> clear & recal */
 	if (out_cnt >= WUJI_THP_REBAL_FINGERS) {
 		t->multi_finger_streak++;
 		if (t->multi_finger_streak >= WUJI_THP_REBAL_STREAK) {
@@ -1244,28 +1430,45 @@ wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
 	t->prev = *out;
 
 	if (out_cnt > 0U) {
-		t->last_touch_x = out->pts[0].x;
-		t->last_touch_y = out->pts[0].y;
-		t->quiet_frames = 0U;
-	} else if (pending_cnt == 0U) {
-		/* Per-cell idle 1/32 Q5 IIR baseline tracking: localized edge noise never freezes the rest of the panel */
+		t->last_touch_x  = out->pts[0].x;
+		t->last_touch_y  = out->pts[0].y;
+		t->last_touch_ms = now_ms;
+		t->has_touch_ts  = 1U;
+		t->quiet_frames  = 0U;
+	} else {
 		t->last_idle_maxd = max_abs_net;
-		for (size_t i = 0; i < n; i++) {
-			if (thp_i32_abs(t->net_scratch[i]) < WUJI_THP_IDLE_CELL_MAX) {
-				int32_t q5 = t->base_q5[i];
-				q5 = q5 - ((q5 + 16) >> 5) + (int32_t)grid[i];
-				t->base_q5[i] = q5;
-				int32_t b = (q5 + 16) >> 5;
+		bool ema_allowed = (max_pos_net < press_peak) &&
+		                   (!t->has_touch_ts || (uint32_t)(now_ms - t->last_touch_ms) > WUJI_THP_IDLE_EMA_MIN_MS);
+		if (ema_allowed) {
+			/* Slow per-cell thermal baseline EMA (1/64 Q6) with negative-cap clamp. */
+			for (size_t i = 0; i < n; i++) {
+				int32_t net = t->net_scratch[i];
+				if (net > 16) continue; /* never let lingering finger pull baseline downward */
+				if (thp_i32_abs(net) >= WUJI_THP_IDLE_CELL_MAX) continue;
+				int32_t b_cur = t->baseline[i];
+				int32_t delta = (int32_t)grid[i] - b_cur;
+				if (delta < -8) delta = -8;
+				if (delta > 32) delta = 32;
+				int32_t q6 = t->base_q6[i] + delta;
+				t->base_q6[i] = q6;
+				int32_t b = (q6 >= 0) ? ((q6 + 32) >> 6) : ((q6 - 32) >> 6);
 				if (b > 32767) b = 32767;
 				if (b < -32768) b = -32768;
 				t->baseline[i] = (int16_t)b;
 			}
 		}
-	} else {
-		t->quiet_frames = 0U;
 	}
 
 	return (int)out_cnt;
+}
+
+int
+wuji_thp_tracker_process(struct wuji_thp_tracker *t, const int16_t *grid,
+                         int16_t thresh, struct wuji_touch_frame *out)
+{
+	if (!t) return -1;
+	uint32_t fake_ms = (t->valid_frames + 1U) * 8U;
+	return wuji_thp_tracker_process_ex(t, grid, thresh, fake_ms, 8333U, out);
 }
 
 void
@@ -1342,19 +1545,29 @@ wuji_btn_debouncer_update(struct wuji_btn_debouncer *d, uint8_t raw_mask, uint8_
 	0x65, 0x11,        /*   Unit (Centimeter) */ \
 	0x09, 0x30,        /*   Usage (X) */ \
 	0x15, 0x00,        /*   Logical Min (0) */ \
-	0x26, 0x40, 0x06,  /*   Logical Max (1600) */ \
+	0x26, 0x80, 0x3E,  /*   Logical Max (16000 -> 0.1 px subpixel) */ \
 	0x35, 0x00,        /*   Physical Min (0) */ \
-	0x46, 0xAB, 0x04,  /*   Physical Max (1195 -> 11.95 cm) */ \
+	0x46, 0xAB, 0x04,  /*   Physical Max (1195 -> 119.5 mm) */ \
 	0x75, 0x10,        /*   Report Size (16) */ \
 	0x95, 0x01,        /*   Report Count (1) */ \
 	0x81, 0x02,        /*   Input (Data,Var,Abs) */ \
 	0x09, 0x31,        /*   Usage (Y) */ \
 	0x15, 0x00,        /*   Logical Min (0) */ \
-	0x26, 0x00, 0x0A,  /*   Logical Max (2560) */ \
+	0x26, 0x00, 0x64,  /*   Logical Max (25600 -> 0.1 px subpixel) */ \
 	0x35, 0x00,        /*   Physical Min (0) */ \
-	0x46, 0x78, 0x07,  /*   Physical Max (1912 -> 19.12 cm) */ \
+	0x46, 0x78, 0x07,  /*   Physical Max (1912 -> 191.2 mm) */ \
 	0x75, 0x10,        /*   Report Size (16) */ \
 	0x95, 0x01,        /*   Report Count (1) */ \
+	0x81, 0x02,        /*   Input (Data,Var,Abs) */ \
+	0x05, 0x0D,        /*   Usage Page (Digitizer) */ \
+	0x09, 0x48,        /*   Usage (Width, 0.1 mm / 0.01 cm) */ \
+	0x09, 0x49,        /*   Usage (Height, 0.1 mm / 0.01 cm) */ \
+	0x15, 0x00,        /*   Logical Min (0) */ \
+	0x26, 0xFF, 0x00,  /*   Logical Max (255 -> 25.5 mm) */ \
+	0x35, 0x00,        /*   Physical Min (0) */ \
+	0x46, 0xFF, 0x00,  /*   Physical Max (255 -> 25.5 mm) */ \
+	0x75, 0x08,        /*   Report Size (8) */ \
+	0x95, 0x02,        /*   Report Count (2) */ \
 	0x81, 0x02,        /*   Input (Data,Var,Abs) */ \
 	0x55, 0x00,        /*   Unit Exponent (0) */ \
 	0x65, 0x00,        /*   Unit (None) */ \
@@ -1383,12 +1596,16 @@ static const uint8_t kWujiHidReportDescriptor[] = {
 	0x75, 0x08,        /* Report Size (8) */
 	0x95, 0x01,        /* Report Count (1) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x55, 0x0C,        /* Unit Exponent (-4: 100 us) */
+	0x66, 0x01, 0x10,  /* Unit (Seconds, SI Time) */
 	0x09, 0x56,        /* Usage (Relative Scan Time) */
 	0x15, 0x00,        /* Logical Min (0) */
 	0x27, 0xFF, 0xFF, 0x00, 0x00, /* Logical Max (65535) */
 	0x75, 0x10,        /* Report Size (16) */
 	0x95, 0x01,        /* Report Count (1) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x55, 0x00,        /* Unit Exponent (0) */
+	0x65, 0x00,        /* Unit (None) */
 	0xC0,              /* End Collection (Touch Screen) */
 
 	/* --- Report ID 2: Consumer Control Buttons (0x0C / 0x01) --- */
@@ -1439,12 +1656,16 @@ static const uint8_t kWujiHidTouchDescriptor[] = {
 	0x75, 0x08,        /* Report Size (8) */
 	0x95, 0x01,        /* Report Count (1) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x55, 0x0C,        /* Unit Exponent (-4: 100 us) */
+	0x66, 0x01, 0x10,  /* Unit (Seconds, SI Time) */
 	0x09, 0x56,        /* Usage (Relative Scan Time) */
 	0x15, 0x00,        /* Logical Min (0) */
 	0x27, 0xFF, 0xFF, 0x00, 0x00, /* Logical Max (65535) */
 	0x75, 0x10,        /* Report Size (16) */
 	0x95, 0x01,        /* Report Count (1) */
 	0x81, 0x02,        /* Input (Data,Var,Abs) */
+	0x55, 0x00,        /* Unit Exponent (0) */
+	0x65, 0x00,        /* Unit (None) */
 	0xC0,              /* End Collection (Touch Screen) */
 
 	0x05, 0x0C,        /* Usage Page (Consumer) - matches 24A446 Peppy Touch Display (never emitted) */
@@ -1557,38 +1778,53 @@ wuji_hid_encode_touch_report_ex(const struct wuji_touch_frame *frame,
 	}
 
 	for (uint8_t slot = 0; slot < WUJI_TOUCH_MAX_CONTACTS; slot++) {
-		uint8_t *dst = out + 1U + (size_t)slot * 6U;
+		uint8_t *dst = out + 1U + (size_t)slot * WUJI_HID_TOUCH_SLOT_LEN;
 		if (cur_by_slot[slot] != NULL) {
 			/* Active contact: TipSwitch=1, InRange=1, TouchValid=1, Untouch=0 */
 			dst[0] = 0x07U;
 			dst[1] = slot;
-			uint16_t x = cur_by_slot[slot]->x;
-			uint16_t y = cur_by_slot[slot]->y;
-			if (x > WUJI_DISP_WIDTH)  x = WUJI_DISP_WIDTH;
-			if (y > WUJI_DISP_HEIGHT) y = WUJI_DISP_HEIGHT;
-			dst[2] = (uint8_t)(x & 0xFFU);
-			dst[3] = (uint8_t)(x >> 8);
-			dst[4] = (uint8_t)(y & 0xFFU);
-			dst[5] = (uint8_t)(y >> 8);
-		} else {
-			/* Lifted / inactive slot: TipSwitch=0, InRange=0, TouchValid=1, Untouch=1 */
+			const struct wuji_touch_point *pt = cur_by_slot[slot];
+			uint16_t sx = (pt->x_sub != 0U || pt->x == 0U) ? pt->x_sub : (uint16_t)(pt->x * 10U);
+			uint16_t sy = (pt->y_sub != 0U || pt->y == 0U) ? pt->y_sub : (uint16_t)(pt->y * 10U);
+			if (sx > WUJI_TOUCH_SUBPX_MAX_X) sx = WUJI_TOUCH_SUBPX_MAX_X;
+			if (sy > WUJI_TOUCH_SUBPX_MAX_Y) sy = WUJI_TOUCH_SUBPX_MAX_Y;
+			uint32_t maj_r = pt->major_r ? (uint32_t)pt->major_r : WUJI_THP_RADIUS_DEF_01MM;
+			uint32_t min_r = pt->minor_r ? (uint32_t)pt->minor_r : maj_r;
+			uint32_t wd = maj_r * 2U;
+			uint32_t ht = min_r * 2U;
+			if (wd > 255U) wd = 255U;
+			if (ht > 255U) ht = 255U;
+			dst[2] = (uint8_t)(sx & 0xFFU);
+			dst[3] = (uint8_t)(sx >> 8);
+			dst[4] = (uint8_t)(sy & 0xFFU);
+			dst[5] = (uint8_t)(sy >> 8);
+			dst[6] = (uint8_t)wd;
+			dst[7] = (uint8_t)ht;
+		} else if (prev_by_slot[slot] != NULL) {
+			/* Genuine Lift-Up transition: TipSwitch=0, InRange=0, TouchValid=1, Untouch=1,
+			 * preserving last subpixel coordinates so UITouchPhaseEnded stays on target. */
 			dst[0] = 0x0CU;
 			dst[1] = slot;
-			if (prev_by_slot[slot] != NULL) {
-				uint16_t x = prev_by_slot[slot]->x;
-				uint16_t y = prev_by_slot[slot]->y;
-				if (x > WUJI_DISP_WIDTH)  x = WUJI_DISP_WIDTH;
-				if (y > WUJI_DISP_HEIGHT) y = WUJI_DISP_HEIGHT;
-				dst[2] = (uint8_t)(x & 0xFFU);
-				dst[3] = (uint8_t)(x >> 8);
-				dst[4] = (uint8_t)(y & 0xFFU);
-				dst[5] = (uint8_t)(y >> 8);
-			}
+			const struct wuji_touch_point *pt = prev_by_slot[slot];
+			uint16_t sx = (pt->x_sub != 0U || pt->x == 0U) ? pt->x_sub : (uint16_t)(pt->x * 10U);
+			uint16_t sy = (pt->y_sub != 0U || pt->y == 0U) ? pt->y_sub : (uint16_t)(pt->y * 10U);
+			if (sx > WUJI_TOUCH_SUBPX_MAX_X) sx = WUJI_TOUCH_SUBPX_MAX_X;
+			if (sy > WUJI_TOUCH_SUBPX_MAX_Y) sy = WUJI_TOUCH_SUBPX_MAX_Y;
+			dst[2] = (uint8_t)(sx & 0xFFU);
+			dst[3] = (uint8_t)(sx >> 8);
+			dst[4] = (uint8_t)(sy & 0xFFU);
+			dst[5] = (uint8_t)(sy >> 8);
+			dst[6] = 0U;
+			dst[7] = 0U;
+		} else {
+			/* Unused idle slot: TouchValid=0, TipSwitch=0, InRange=0, Untouch=0 */
+			dst[0] = 0x00U;
+			dst[1] = slot;
 		}
 	}
-	out[61] = active_cnt;
-	out[62] = (uint8_t)(scan_time & 0xFFU);
-	out[63] = (uint8_t)(scan_time >> 8);
+	out[WUJI_HID_TOUCH_CNT_OFF]      = active_cnt;
+	out[WUJI_HID_TOUCH_TIME_OFF]     = (uint8_t)(scan_time & 0xFFU);
+	out[WUJI_HID_TOUCH_TIME_OFF + 1] = (uint8_t)(scan_time >> 8);
 }
 
 void

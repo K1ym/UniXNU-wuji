@@ -23,6 +23,8 @@
 #endif
 #include "wuji_goodix_proto.h"
 
+extern "C" uint64_t mach_absolute_time(void);
+
 /* --- Native iPadOS 27 (24A446 arm64e PAC) kIOHIDDigitizerEventFromEdgeTip (0x800) Wrapper ---
  * Verified against 24A446 kernelcache IOHIDEventDriver (220 vtable slots, IOHIDFamily-2238.120.5).
  * Every single slot is PAC-verified against kSlotDiversity[] before switching the touch driver's
@@ -317,6 +319,7 @@ public:
 	void setButtonsOnly() { buttonsOnly = true; }
 	void tryInstallEdge() { ensureEdgeInstalled(); }
 	IOReturn publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN]);
+	IOReturn publishTouchReportWithTime(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN], uint64_t timeStamp);
 	IOReturn publishButtonReport(const uint8_t report[WUJI_HID_BUTTON_RPT_LEN]);
 	void getDiagnostics(uint32_t *desc_cnt, uint32_t *open_cnt,
 	                    uint32_t *rep_ok, int32_t *rep_err,
@@ -325,7 +328,9 @@ public:
 private:
 	void ensureEdgeInstalled();
 
-	IOBufferMemoryDescriptor *touchBuf;
+	static constexpr unsigned kTouchBufRing = 8U;
+	IOBufferMemoryDescriptor *touchBufs[kTouchBufRing];
+	uint32_t touchBufIdx;
 	IOBufferMemoryDescriptor *btnBuf;
 	bool buttonsOnly;
 	bool edgeChecked;
@@ -343,7 +348,8 @@ OSDefineMetaClassAndStructors(WujiHidInput, IOHIDDevice)
 bool
 WujiHidInput::init(OSDictionary *properties)
 {
-	touchBuf = nullptr;
+	for (unsigned i = 0; i < kTouchBufRing; i++) touchBufs[i] = nullptr;
+	touchBufIdx = 0;
 	btnBuf = nullptr;
 	edgeChecked = false;
 	descCount = 0;
@@ -378,7 +384,7 @@ WujiHidInput::init(OSDictionary *properties)
 void
 WujiHidInput::free()
 {
-	OSSafeReleaseNULL(touchBuf);
+	for (unsigned i = 0; i < kTouchBufRing; i++) OSSafeReleaseNULL(touchBufs[i]);
 	OSSafeReleaseNULL(btnBuf);
 	super::free();
 }
@@ -392,13 +398,16 @@ WujiHidInput::start(IOService *provider)
 			return false;
 		}
 	} else {
-		touchBuf = IOBufferMemoryDescriptor::withCapacity(WUJI_HID_TOUCH_RPT_LEN, kIODirectionOutIn, false);
-		if (!touchBuf) {
-			return false;
+		for (unsigned i = 0; i < kTouchBufRing; i++) {
+			touchBufs[i] = IOBufferMemoryDescriptor::withCapacity(WUJI_HID_TOUCH_RPT_LEN, kIODirectionOutIn, false);
+			if (!touchBufs[i]) {
+				for (unsigned j = 0; j < i; j++) OSSafeReleaseNULL(touchBufs[j]);
+				return false;
+			}
 		}
 	}
 	if (!super::start(provider)) {
-		OSSafeReleaseNULL(touchBuf);
+		for (unsigned i = 0; i < kTouchBufRing; i++) OSSafeReleaseNULL(touchBufs[i]);
 		OSSafeReleaseNULL(btnBuf);
 		return false;
 	}
@@ -477,25 +486,39 @@ WujiHidInput::ensureEdgeInstalled()
 }
 
 IOReturn
-WujiHidInput::publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
+WujiHidInput::publishTouchReportWithTime(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN], uint64_t timeStamp)
 {
-	if (!touchBuf) {
+	uint32_t idx = __atomic_fetch_add(&touchBufIdx, 1U, __ATOMIC_RELAXED) & (kTouchBufRing - 1U);
+	IOBufferMemoryDescriptor *buf = touchBufs[idx];
+	if (!buf) {
 		return kIOReturnNotReady;
 	}
 	ensureEdgeInstalled();
-	void *dst = touchBuf->getBytesNoCopy();
+	void *dst = buf->getBytesNoCopy();
 	if (!dst) {
 		return kIOReturnNoMemory;
 	}
 	memcpy(dst, report, WUJI_HID_TOUCH_RPT_LEN);
-	touchBuf->setLength(WUJI_HID_TOUCH_RPT_LEN);
-	IOReturn rc = handleReport(touchBuf, WUJI_HID_RPT_INPUT, 0);
+	buf->setLength(WUJI_HID_TOUCH_RPT_LEN);
+	uint64_t ts = (timeStamp != 0ULL) ? timeStamp : mach_absolute_time();
+#if defined(WUJI_HID_USE_PUBLIC_IOHID)
+	IOReturn rc = handleReportWithTimeAsync(ts, buf, WUJI_HID_RPT_INPUT, 0, 0, nullptr);
+#else
+	(void)ts;
+	IOReturn rc = handleReport(buf, WUJI_HID_RPT_INPUT, 0);
+#endif
 	if (rc == kIOReturnSuccess) {
 		__atomic_fetch_add(&repOkCount, 1U, __ATOMIC_RELAXED);
 	} else {
 		__atomic_store_n(&lastRepErr, (int32_t)rc, __ATOMIC_RELAXED);
 	}
 	return rc;
+}
+
+IOReturn
+WujiHidInput::publishTouchReport(const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
+{
+	return publishTouchReportWithTime(report, 0ULL);
 }
 
 IOReturn
@@ -606,10 +629,16 @@ wuji_hid_buttons_allocate(void)
 }
 
 IOReturn
-wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
+wuji_hid_input_send_touch_ts(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN], uint64_t timeStamp)
 {
 	WujiHidInput *hid = OSDynamicCast(WujiHidInput, svc);
-	return hid ? hid->publishTouchReport(report) : kIOReturnNotReady;
+	return hid ? hid->publishTouchReportWithTime(report, timeStamp) : kIOReturnNotReady;
+}
+
+IOReturn
+wuji_hid_input_send_touch(IOService *svc, const uint8_t report[WUJI_HID_TOUCH_RPT_LEN])
+{
+	return wuji_hid_input_send_touch_ts(svc, report, 0ULL);
 }
 
 IOReturn

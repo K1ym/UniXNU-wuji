@@ -1153,6 +1153,137 @@ sendAossLoadState(AdspRuntime *rt)
 	return ok;
 }
 
+
+/* Canoe (SM8850) LLCC v6 Island SCID 12 configuration for ADSP 6-axis IMU.
+ * Offsets & parameters verified directly against stock llcc-qcom.ko:
+ *   - Windows (Device-nGnRE, EL1-accessible under Gunyah):
+ *       ch0=0x31800000, bcast_or=0x34800000, bcast_and=0x34C00000 (0x200000 each)
+ *   - llcc_v6_reg_offset: HW_INFO=0x64000, STATUS0=0x6400C, ATTR0..3=0x41000/08/10/14 + 64*s,
+ *       offset[9]=0x42018 (byte[43]), offset[14]=0x42040 (byte[48]).
+ *   - canoe_data[19] (usecase 46, SCID 12): max_cap=0x1f01 (7937 KiB), priority=7,
+ *       fixed_size=1, bonus_ways=0x7fffffff, res_ways=0, cache_mode=0, ptw=0,
+ *       write_scid_en=0, write_scid_cacheable_en=0, activate_on_init=0,
+ *       byte[43]=1 (0x42018 bit 12), byte[48]=1 (0x42040 bit 12).
+ * Disjoint from GPU SCID 9/11; read-before-write preserves non-zero firmware values;
+ * never fails ADSP cold-boot on mismatch. Boot-arg wuji-adsp-llcc=0 bypasses. */
+void
+configureAdspIslandScid12()
+{
+	unsigned enable = 1U;
+	(void)PE_parse_boot_argn("wuji-adsp-llcc", &enable, sizeof(enable));
+	if (enable == 0U) {
+		wuji_boot_log("wuji: adsp: llcc scid12 bypassed (wuji-adsp-llcc=0)\r\n");
+		return;
+	}
+
+	constexpr uint64_t kLlccCh0Pa      = 0x31800000ULL;
+	constexpr uint64_t kLlccBcastOrPa  = 0x34800000ULL;
+	constexpr uint64_t kLlccBcastAndPa = 0x34C00000ULL;
+	constexpr uint64_t kLlccWinBytes   = 0x00200000ULL;
+
+	constexpr uint64_t kHwInfoOff      = 0x64000ULL;
+	constexpr uint64_t kStatus0Off     = 0x6400CULL;
+	constexpr uint64_t kAttr0Base      = 0x41000ULL;
+	constexpr uint64_t kAttr1Base      = 0x41008ULL;
+	constexpr uint64_t kAttr2Base      = 0x41010ULL;
+	constexpr uint64_t kAttr3Base      = 0x41014ULL;
+	constexpr uint64_t kAttrStride     = 0x40ULL;
+	constexpr uint64_t kOff42018       = 0x42018ULL;
+	constexpr uint64_t kOff42040       = 0x42040ULL;
+
+	constexpr uint32_t kScid           = 12U;
+	constexpr uint32_t kScidBit        = (1U << kScid);
+	constexpr uint32_t kMaxCapKib      = 0x1F01U;     /* 7937 KiB */
+	constexpr uint32_t kWantAttr0      = 0x00000000U; /* res_ways = 0 */
+	constexpr uint32_t kWantAttr1      = 0x7FFFFFFFU; /* bonus_ways */
+	constexpr uint32_t kWantAttr2      = (1U << 8) | (7U << 12); /* fixed_size=1, prio=7 */
+
+	Window ch0 = {}, bOr = {}, bAnd = {};
+	if (!mapWindow(ch0, kLlccCh0Pa, kLlccWinBytes, kIOMapInhibitCache) ||
+	    !mapWindow(bOr, kLlccBcastOrPa, kLlccWinBytes, kIOMapInhibitCache) ||
+	    !mapWindow(bAnd, kLlccBcastAndPa, kLlccWinBytes, kIOMapInhibitCache)) {
+		unmapWindow(bAnd);
+		unmapWindow(bOr);
+		unmapWindow(ch0);
+		wuji_boot_log("wuji: adsp: llcc scid12 map failed (continuing)\r\n");
+		return;
+	}
+
+	const uint32_t hwVer = rd32(bOr, kHwInfoOff);
+	const uint32_t status0 = rd32(ch0, kStatus0Off);
+	const uint32_t banks = status0 >> 28;
+	if (hwVer < 0x06000000U || banks == 0U || banks > 15U) {
+		unmapWindow(bAnd);
+		unmapWindow(bOr);
+		unmapWindow(ch0);
+		wuji_boot_log("wuji: adsp: llcc scid12 unsupported ver=0x%08x st0=0x%08x banks=%u\r\n",
+		              hwVer, status0, banks);
+		return;
+	}
+
+	const uint32_t wantAttr3 = static_cast<uint32_t>(((static_cast<uint64_t>(kMaxCapKib) * 1024ULL) / banks) >> 6);
+	struct RegSpec { uint64_t off; uint32_t want; uint32_t before; uint32_t after; bool wrote; bool kept; bool bad; };
+	RegSpec attrs[4] = {
+		{ kAttr0Base + kAttrStride * kScid, kWantAttr0, 0U, 0U, false, false, false },
+		{ kAttr1Base + kAttrStride * kScid, kWantAttr1, 0U, 0U, false, false, false },
+		{ kAttr2Base + kAttrStride * kScid, kWantAttr2, 0U, 0U, false, false, false },
+		{ kAttr3Base + kAttrStride * kScid, wantAttr3,  0U, 0U, false, false, false },
+	};
+
+	unsigned mismatches = 0U;
+	for (unsigned i = 0U; i < 4U; ++i) {
+		attrs[i].before = rd32(bOr, attrs[i].off);
+		if (attrs[i].before != 0U) {
+			attrs[i].after = attrs[i].before;
+			attrs[i].kept  = true;
+			continue;
+		}
+		if (attrs[i].want == 0U) {
+			attrs[i].after = 0U;
+			continue;
+		}
+		wr32(bOr, attrs[i].off, attrs[i].want);
+		attrs[i].wrote = true;
+		attrs[i].after = rd32(bOr, attrs[i].off);
+		if (attrs[i].after != attrs[i].want) {
+			attrs[i].bad = true;
+			mismatches++;
+		}
+	}
+
+	const uint64_t bitRegs[2] = { kOff42018, kOff42040 };
+	uint32_t bPre[2] = {}, bPost[2] = {};
+	for (unsigned i = 0U; i < 2U; ++i) {
+		bPre[i] = rd32(bOr, bitRegs[i]);
+		if ((bPre[i] & kScidBit) != 0U) {
+			bPost[i] = bPre[i];
+			continue;
+		}
+		const uint32_t target = bPre[i] | kScidBit;
+		wr32(bOr, bitRegs[i], target);
+		bPost[i] = rd32(bOr, bitRegs[i]);
+		if ((bPost[i] & kScidBit) == 0U) {
+			mismatches++;
+		}
+	}
+
+	const uint32_t trpOr  = rd32(bOr,  static_cast<uint64_t>(kScid) * 0x1000ULL + 4ULL);
+	const uint32_t trpAnd = rd32(bAnd, static_cast<uint64_t>(kScid) * 0x1000ULL + 4ULL);
+
+	unmapWindow(bAnd);
+	unmapWindow(bOr);
+	unmapWindow(ch0);
+
+	wuji_boot_log("wuji: adsp: llcc scid12 ver=0x%08x banks=%u a0=%x->%x a1=%x->%x a2=%x->%x a3=%x->%x\r\n",
+	              hwVer, banks,
+	              attrs[0].before, attrs[0].after,
+	              attrs[1].before, attrs[1].after,
+	              attrs[2].before, attrs[2].after,
+	              attrs[3].before, attrs[3].after);
+	wuji_boot_log("wuji: adsp: llcc scid12 42018=%x->%x 42040=%x->%x trp=%x/%x mis=%u\r\n",
+	              bPre[0], bPost[0], bPre[1], bPost[1], trpOr, trpAnd, mismatches);
+}
+
 bool
 coldBootAdsp(AdspRuntime *rt)
 {
@@ -1299,6 +1430,8 @@ coldBootAdsp(AdspRuntime *rt)
 	}
 	setStage(rt, WUJI_ADSP_STATE_LOADED);
 	wuji_boot_log("wuji: adsp: adsp-load ok (%u KiB)\r\n", (unsigned)rt->diag.adsp_kib);
+
+	configureAdspIslandScid12();
 
 	const uint64_t began = mach_absolute_time();
 	Sm8750SmcResult adspAuth = {};

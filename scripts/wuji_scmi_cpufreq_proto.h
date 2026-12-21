@@ -121,13 +121,13 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
 
-/* Track A: SM8850 thermal wall tiers (decidegrees C) with hysteresis */
-#define WUJI_THERM_TIER1_ENTER_DC     840  /* >= 84.0 C or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
-#define WUJI_THERM_TIER1_CLEAR_DC     810  /* <= 81.0 C clears tier 1 -> tier 0 */
-#define WUJI_THERM_TIER2_ENTER_DC     890  /* >= 89.0 C -> cap 55% d0 / 42% d1 */
-#define WUJI_THERM_TIER2_CLEAR_DC     860  /* <= 86.0 C clears tier 2 -> tier 1 */
-#define WUJI_THERM_TIER3_ENTER_DC     940  /* >= 94.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
-#define WUJI_THERM_TIER3_CLEAR_DC     900  /* <= 90.0 C clears tier 3 -> tier 2 */
+/* Track A: SM8850 skin-comfort thermal wall tiers (decidegrees C) with 3 C hysteresis */
+#define WUJI_THERM_TIER1_ENTER_DC     700  /* >= 70.0 C or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
+#define WUJI_THERM_TIER1_CLEAR_DC     670  /* <= 67.0 C clears tier 1 -> tier 0 */
+#define WUJI_THERM_TIER2_ENTER_DC     760  /* >= 76.0 C -> cap 55% d0 / 42% d1 */
+#define WUJI_THERM_TIER2_CLEAR_DC     730  /* <= 73.0 C clears tier 2 -> tier 1 */
+#define WUJI_THERM_TIER3_ENTER_DC     820  /* >= 82.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
+#define WUJI_THERM_TIER3_CLEAR_DC     790  /* <= 79.0 C clears tier 3 -> tier 2 */
 
 struct wuji_cpufreq_gov {
 	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto (default) */
@@ -146,7 +146,7 @@ struct wuji_cpufreq_gov {
 	uint32_t min_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t max_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint16_t last_busy_pm[WUJI_SCMI_MAX_DOMAINS]; /* 0..1000 busiest-core utilization per cluster */
-	uint8_t  therm_tier;      /* 0=cool, 1=>=84C(<=81C), 2=>=89C(<=86C), 3=>=94C(<=90C) */
+	uint8_t  therm_tier;      /* 0=cool, 1=>=70C(<=67C), 2=>=76C(<=73C), 3=>=82C(<=79C) */
 	uint8_t  therm_pad[3];
 };
 
