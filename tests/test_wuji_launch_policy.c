@@ -49,7 +49,7 @@ test_lite_lists(void)
 	assert(wuji_launch_policy_build(buf, sizeof(buf), 1, 1, "", "", &len) == 0);
 	/* The jobs sheng's record names as required for SpringBoard and lockdownd on 24A446. */
 	static const char *const must[] = {
-		"com.apple.watchdogd", "com.apple.identityservicesd", "com.apple.locationd", "com.apple.CommCenter",
+		"com.apple.watchdogd", "com.apple.identityservicesd", "com.apple.CommCenter",
 		"com.apple.fairplayd.A2", "com.apple.adid", "com.apple.coreduetd", "com.apple.PerfPowerServices",
 		"com.apple.cameracaptured", "com.apple.passd", "com.apple.aonsensed",
 		"com.apple.tailspind", "com.apple.hangreporter", "com.apple.corecaptured", "com.apple.analyticsd",
@@ -68,7 +68,7 @@ test_lite_lists(void)
 	/* Daily-use services must never be in the lite list. */
 	static const char *const never[] = {
 		"com.apple.SpringBoard", "com.apple.backboardd", "com.apple.mobile.lockdown", "com.apple.configd",
-		"com.apple.iconservices.iconservicesagent", "com.apple.mobileactivationd", "com.apple.usb", "com.apple.lsd", "com.apple.fskitd",
+		"com.apple.iconservices.iconservicesagent", "com.apple.mobileactivationd", "com.apple.usb", "com.apple.lsd", "com.apple.fskitd", "com.apple.locationd",
 	};
 	for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
 		assert(!strstr(buf, never[i]));
@@ -94,15 +94,15 @@ test_disable_enable_order(void)
 	char buf[WUJI_LAUNCH_POLICY_MAX];
 	size_t len = 0;
 	assert(wuji_launch_policy_build(buf, sizeof(buf), 0, 1, "com.apple.customjob1,,com.apple.customjob2,",
-	    "com.apple.locationd", &len) == 0);
+	    "com.apple.CommCenter", &len) == 0);
 	assert(count(buf, "<key>com.apple.customjob1</key><true/>") == 1);
 	assert(count(buf, "<key>com.apple.customjob2</key><true/>") == 1);
 	assert(count(buf, "<key></key>") == 0); /* empty items are skipped */
 	/* enable-jobs wins: its entry is the last duplicate. */
-	const char *off = strstr(buf, "<key>com.apple.locationd</key><true/>");
-	const char *on = strstr(buf, "<key>com.apple.locationd</key><false/>");
+	const char *off = strstr(buf, "<key>com.apple.CommCenter</key><true/>");
+	const char *on = strstr(buf, "<key>com.apple.CommCenter</key><false/>");
 	assert(off && on && on > off);
-	assert(strstr(on, "</dict></plist>\n") == on + strlen("<key>com.apple.locationd</key><false/>"));
+	assert(strstr(on, "</dict></plist>\n") == on + strlen("<key>com.apple.CommCenter</key><false/>"));
 }
 
 static void

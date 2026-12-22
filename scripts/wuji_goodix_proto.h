@@ -87,11 +87,11 @@ struct wuji_goodix_version {
 /* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
-#define WUJI_THP_PRESS_PEAK          195   /* 2-frame confirm band: 195..259 */
-#define WUJI_THP_RELEASE_PEAK        95    /* clean hysteresis exit threshold */
-#define WUJI_THP_INSTANT_PEAK        260   /* 1-frame instant confirm threshold */
-#define WUJI_THP_PRESS_SUM3X3        310
-#define WUJI_THP_RELEASE_SUM3X3      155
+#define WUJI_THP_PRESS_PEAK          175   /* 2-frame confirm band: 175..224 */
+#define WUJI_THP_RELEASE_PEAK        90    /* clean hysteresis exit threshold */
+#define WUJI_THP_INSTANT_PEAK        225   /* 1-frame instant confirm threshold */
+#define WUJI_THP_PRESS_SUM3X3        270
+#define WUJI_THP_RELEASE_SUM3X3      140
 #define WUJI_THP_CONFIRM_FRAMES      2U    /* frames required for peak in press..instant-1 */
 #define WUJI_THP_BEZEL_MARGIN        2U    /* outer 2 cells: r<=1, r>=rows-2, c<=1, c>=cols-2 */
 #define WUJI_THP_BEZEL_PRESS_PEAK    240

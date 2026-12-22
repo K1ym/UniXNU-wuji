@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Build upgraded Wuji (Lenovo Legion Y700 SM8850 / Adreno 840v2) GPU Addon
-# (45-patch Mesa Turnip Gen8 + metal2vulkan v2 bridge + 3-patch AdrenoMetal plugin)
+# (45-patch Mesa Turnip Gen8 + metal2vulkan v2 bridge + 4-patch AdrenoMetal plugin)
 # on a macOS host (e.g. Devin Apple Silicon VM) and stage NGPUADD2 output into
 # WUJI_DIR/.cache/gpu-addon-<target>/wuji-gpu-addon.bin.
 set -euo pipefail
@@ -87,6 +87,7 @@ WUJI_ADRENO_METAL_PATCHES=(
   "0001-wuji-ios27-copy-readable-direct.patch"
   "0002-wuji-shared-shader-cache-sandbox-and-no-mesa-threads.patch"
   "0003-wuji-ios27-triple-buffer-and-hdr-sdr-clamp.patch"
+  "0004-wuji-ios27-no-sandbox-mig-spam.patch"
 )
 
 echo "=== Wuji Adreno 840 GPU Addon Build ==="
@@ -185,7 +186,7 @@ validate_recorded_patches(root, mesa, pins)
 print(f'PASS: ALL {len(pins["patches"])} MESA PATCHES APPLIED & VALIDATED (36 UniXNU + {len(wuji_patches)} Wuji A840)')
 PY
 
-# 3. Idempotently apply the 2 Wuji AdrenoMetal v2 frontend patches (leaves bridge/patches/* untouched).
+# 3. Idempotently apply the 4 Wuji AdrenoMetal v2 frontend patches (leaves bridge/patches/* untouched).
 echo "=== [3/7] Applying ${#WUJI_ADRENO_METAL_PATCHES[@]} Wuji AdrenoMetal v2 frontend patches ==="
 AM_DIR="$UNIXNU_DIR/drivers/AdrenoMetal"
 for p in "${WUJI_ADRENO_METAL_PATCHES[@]}"; do

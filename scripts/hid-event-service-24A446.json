@@ -895,6 +895,9 @@
   "__ZN10IOHIDEvent13keyboardEventEyjjbj": "0xfffffe000a1e6bb0",
   "__ZN10IOHIDEvent16orientationEventEyjj": "0xfffffe000a1e8558",
   "__ZN10IOHIDEvent10gMetaClassE": "0xfffffe000bb41640",
-  "__ZTV10IOHIDEvent": "0xfffffe000834fc78"
+  "__ZTV10IOHIDEvent": "0xfffffe000834fc78",
+  "__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj": "0xfffffe000a1e7f18",
+  "__ZN10IOHIDEvent11appendChildEPS_": "0xfffffe000a1e8900",
+  "__ZN10IOHIDEvent15setIntegerValueEjij": "0xfffffe000a1ec9e8"
  }
 }

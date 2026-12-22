@@ -93,11 +93,25 @@ test_cycle_and_intervals(void)
 	assert(wuji_accel_next_orient(-99) == WUJI_ORIENT_PORTRAIT);
 	assert(wuji_accel_next_orient(42)  == WUJI_ORIENT_PORTRAIT);
 
-	/* Report interval clamping */
+	/* Report interval clamping (raw + screen-on keep-alive floor) */
 	assert(wuji_accel_clamp_interval_us(0U)      == 0U);
 	assert(wuji_accel_clamp_interval_us(1000U)   == WUJI_ACCEL_MIN_INTERVAL_US);
 	assert(wuji_accel_clamp_interval_us(40000U)  == 40000U);
 	assert(wuji_accel_clamp_interval_us(250000U) == WUJI_ACCEL_MAX_INTERVAL_US);
+	assert(wuji_accel_clamp_active_interval_us(0U, true)      == WUJI_ACCEL_IDLE_FLOOR_US);
+	assert(wuji_accel_clamp_active_interval_us(0U, false)     == 0U);
+	assert(wuji_accel_clamp_active_interval_us(1000U, true)   == WUJI_ACCEL_MIN_INTERVAL_US);
+	assert(wuji_accel_clamp_active_interval_us(40000U, true)  == 40000U);
+	assert(wuji_accel_clamp_active_interval_us(250000U, true) == WUJI_ACCEL_MAX_INTERVAL_US);
+
+	/* CoreMotion orientation usage mapping */
+	assert(wuji_accel_orient_to_cm_usage(WUJI_ORIENT_PORTRAIT)             == 0x65U);
+	assert(wuji_accel_orient_to_cm_usage(WUJI_ORIENT_LANDSCAPE_LEFT)       == 0x67U);
+	assert(wuji_accel_orient_to_cm_usage(WUJI_ORIENT_PORTRAIT_UPSIDE_DOWN) == 0x66U);
+	assert(wuji_accel_orient_to_cm_usage(WUJI_ORIENT_LANDSCAPE_RIGHT)      == 0x68U);
+	assert(wuji_accel_orient_to_cm_usage(WUJI_ORIENT_DISABLED)             == 0x64U);
+	assert(wuji_accel_orient_to_cm_usage(-99)                              == 0x64U);
+	assert(wuji_accel_orient_to_cm_usage(42)                               == 0x64U);
 }
 
 static char *
@@ -151,6 +165,9 @@ test_24a446_json_schema_and_slots(void)
 	assert(strstr(json, "\"__ZN10IOHIDEvent18accelerometerEventEyiiijjjj\": \"0xfffffe000a1e6ff4\"") != NULL);
 	assert(strstr(json, "\"__ZN10IOHIDEvent9gyroEventEyiiijjjj\": \"0xfffffe000a1e7054\"") != NULL);
 	assert(strstr(json, "\"__ZN10IOHIDEvent16orientationEventEyjj\": \"0xfffffe000a1e8558\"") != NULL);
+	assert(strstr(json, "\"__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj\": \"0xfffffe000a1e7f18\"") != NULL);
+	assert(strstr(json, "\"__ZN10IOHIDEvent11appendChildEPS_\": \"0xfffffe000a1e8900\"") != NULL);
+	assert(strstr(json, "\"__ZN10IOHIDEvent15setIntegerValueEjij\": \"0xfffffe000a1ec9e8\"") != NULL);
 
 	/* Parse every slot [va, div] inside "slots": [ ... ] and verify exact 219-slot layout */
 	const char *slots_pos = strstr(json, "\"slots\":");

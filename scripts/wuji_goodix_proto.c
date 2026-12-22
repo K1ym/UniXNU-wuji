@@ -682,9 +682,9 @@ wuji_one_euro_step_q16(int32_t raw_sub, int32_t *filt_q16, int32_t *d_filt_q16,
 	return out;
 }
 
-/* Half-cell edge mapping: maps [0.5, dim-1.5] linearly onto [0, max_subpx], clamped cleanly
- * so edge touches/swipes (Control Center, Notification Center, Home Bar, Back gesture) reach
- * exact 0 and 16000/25600 while preserving panel center alignment. */
+/* Subtle 1/16-cell edge mapping: maps [1/16, dim-1-1/16] linearly onto [0, max_subpx],
+ * clamped cleanly so glass-edge touches reach exact 0 and 16000/25600 without shifting
+ * top tab-bar rows into the status bar. */
 static void
 thp_map_cell_q8_to_subpx(const struct wuji_thp_tracker *t,
                          int32_t r_q, int32_t c_q,
@@ -693,9 +693,9 @@ thp_map_cell_q8_to_subpx(const struct wuji_thp_tracker *t,
 {
 	int32_t max_c_q = (int32_t)(t->cols - 1U) * 256;
 	int32_t max_r_q = (int32_t)(t->rows - 1U) * 256;
-	int32_t edge_off = 128; /* 0.5 cell offset */
-	int32_t span_c = (t->cols > 2U) ? (int32_t)(t->cols - 2U) * 256 : max_c_q;
-	int32_t span_r = (t->rows > 2U) ? (int32_t)(t->rows - 2U) * 256 : max_r_q;
+	int32_t edge_off = 16; /* 1/16 cell offset (~7 px) */
+	int32_t span_c = (t->cols > 2U) ? ((int32_t)(t->cols - 1U) * 256 - 2 * edge_off) : max_c_q;
+	int32_t span_r = (t->rows > 2U) ? ((int32_t)(t->rows - 1U) * 256 - 2 * edge_off) : max_r_q;
 	int32_t adj_c = c_q - ((t->cols > 2U) ? edge_off : 0);
 	int32_t adj_r = r_q - ((t->rows > 2U) ? edge_off : 0);
 	if (adj_c < 0) adj_c = 0;
@@ -727,6 +727,7 @@ struct thp_cand {
 	int32_t  peak;
 	int32_t  sum3x3;
 	uint8_t  pos_cells;
+	uint8_t  box_cells;
 	uint8_t  comp_cells;
 	uint8_t  peak_r;
 	uint8_t  peak_c;
@@ -1043,7 +1044,7 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 		t->max_peak_diff = max_pos_net;
 	}
 
-	/* Clean hysteresis dual-threshold (enter >= 195, exit <= 95, instant >= 260 by default) */
+	/* Clean hysteresis dual-threshold (enter >= 175, exit <= 90, instant >= 225 by default) */
 	int32_t press_peak = (t->press_peak_cfg > 0) ? (int32_t)t->press_peak_cfg
 	                                             : ((thresh > 0) ? (int32_t)thresh : WUJI_THP_PRESS_PEAK);
 	int32_t release_peak = (t->release_peak_cfg > 0)
@@ -1148,16 +1149,20 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 
 			int32_t sum3x3 = 0;
 			uint8_t pos_cells = 0;
+			uint8_t box_cells = 0;
 			for (int dr = -1; dr <= 1; dr++) {
 				for (int dc = -1; dc <= 1; dc++) {
 					int nr = (int)r + dr, nc = (int)c + dc;
 					if (nr < 0 || nr >= (int)t->rows || nc < 0 || nc >= (int)t->cols) continue;
+					box_cells++;
 					int32_t nd = t->net_scratch[(size_t)nr * t->cols + (size_t)nc];
 					if (nd > 0) sum3x3 += nd;
 					if (nd >= neighbor_min) pos_cells++;
 				}
 			}
-			if (sum3x3 < release_sum) continue;
+			uint8_t eff_box = (box_cells >= 1U) ? box_cells : 9U;
+			int32_t eff_release_sum = (release_sum * (int32_t)eff_box) / 9;
+			if (sum3x3 < eff_release_sum) continue;
 
 			int32_t ped = d / 8;
 			if (ped < noise_floor) ped = noise_floor;
@@ -1173,6 +1178,7 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 			item.peak       = d;
 			item.sum3x3     = sum3x3;
 			item.pos_cells  = pos_cells;
+			item.box_cells  = eff_box;
 			item.comp_cells = t->palm_vis[idx];
 			item.peak_r     = r;
 			item.peak_c     = c;
@@ -1241,6 +1247,9 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 				                       &cands[ai].major_r, &cands[ai].minor_r);
 				if (raw_cands[ri].pos_cells > cands[ai].pos_cells) {
 					cands[ai].pos_cells = raw_cands[ri].pos_cells;
+				}
+				if (raw_cands[ri].box_cells > cands[ai].box_cells) {
+					cands[ai].box_cells = raw_cands[ri].box_cells;
 				}
 				if (raw_cands[ri].comp_cells > cands[ai].comp_cells) {
 					cands[ai].comp_cells = raw_cands[ri].comp_cells;
@@ -1387,15 +1396,22 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 			if (t->slots[s].state != 1U || slot_handled[s]) continue;
 			for (uint8_t ci = 0; ci < cand_cnt; ci++) {
 				if (cand_used[ci]) continue;
-				if (cands[ci].peak < press_peak || cands[ci].sum3x3 < press_sum || cands[ci].pos_cells < 2U) continue;
-				bool in_bezel = (cands[ci].peak_r < WUJI_THP_BEZEL_MARGIN ||
-				                 cands[ci].peak_r >= (uint8_t)(t->rows - WUJI_THP_BEZEL_MARGIN) ||
-				                 cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
-				                 cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
-				if (in_bezel &&
+				int32_t box_n = (cands[ci].box_cells >= 1U) ? (int32_t)cands[ci].box_cells : 9;
+				int32_t eff_press_sum = (press_sum * box_n) / 9;
+				int32_t eff_bezel_sum = ((int32_t)WUJI_THP_BEZEL_PRESS_SUM3X3 * box_n) / 9;
+				if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
+				bool in_any_bezel = (cands[ci].peak_r < WUJI_THP_BEZEL_MARGIN ||
+				                     cands[ci].peak_r >= (uint8_t)(t->rows - WUJI_THP_BEZEL_MARGIN) ||
+				                     cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
+				                     cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
+				bool in_side_bezel = (cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
+				                      cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
+				if (in_any_bezel && cands[ci].comp_cells > WUJI_THP_BEZEL_MAX_POS_CELLS) {
+					continue;
+				}
+				if (in_side_bezel && cands[ci].comp_cells >= 6U &&
 				    (cands[ci].peak < WUJI_THP_BEZEL_PRESS_PEAK ||
-				     cands[ci].sum3x3 < WUJI_THP_BEZEL_PRESS_SUM3X3 ||
-				     cands[ci].comp_cells > WUJI_THP_BEZEL_MAX_POS_CELLS)) {
+				     cands[ci].sum3x3 < eff_bezel_sum)) {
 					continue;
 				}
 				int64_t dr = (int64_t)cands[ci].r_q - (int64_t)t->slots[s].r_q;
@@ -1459,22 +1475,31 @@ wuji_thp_tracker_process_ex(struct wuji_thp_tracker *t, const int16_t *grid,
 		}
 	}
 
-	/* Pass 2: NEW (unmatched) candidates with bezel-grip guard, 150 ms palm-halo suppression,
-	 * and two-tier confirm (instant frame 1 at >= 260, 2-frame confirm for press..259). */
+	/* Pass 2: NEW (unmatched) candidates with side-only broad bezel-grip guard, 150 ms palm-halo
+	 * suppression, and two-tier confirm (instant frame 1 at >= 225, 2-frame confirm for press..224). */
 	const int64_t palm_halo_d2 = (int64_t)WUJI_THP_PALM_HALO_RADIUS_Q8 * (int64_t)WUJI_THP_PALM_HALO_RADIUS_Q8;
 	for (uint8_t ci = 0; ci < cand_cnt; ci++) {
 		if (cand_used[ci]) continue;
-		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < press_sum || cands[ci].pos_cells < 2U) continue;
+		int32_t box_n = (cands[ci].box_cells >= 1U) ? (int32_t)cands[ci].box_cells : 9;
+		int32_t eff_press_sum = (press_sum * box_n) / 9;
+		int32_t eff_bezel_sum = ((int32_t)WUJI_THP_BEZEL_PRESS_SUM3X3 * box_n) / 9;
+		if (cands[ci].peak < press_peak || cands[ci].sum3x3 < eff_press_sum || cands[ci].pos_cells < 2U) continue;
 
-		/* Outer-2-cell bezel-grip guard (NEW candidates only; active slides untouched). */
-		bool in_bezel = (cands[ci].peak_r < WUJI_THP_BEZEL_MARGIN ||
-		                 cands[ci].peak_r >= (uint8_t)(t->rows - WUJI_THP_BEZEL_MARGIN) ||
-		                 cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
-		                 cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
-		if (in_bezel &&
+		/* Outer-2-cell bezel guard (NEW candidates only; active slides untouched):
+		 * reject elongated >16-cell contacts on any bezel, and apply elevated peak/sum
+		 * threshold only to broad (comp_cells >= 6) side-bezel grips. */
+		bool in_any_bezel = (cands[ci].peak_r < WUJI_THP_BEZEL_MARGIN ||
+		                     cands[ci].peak_r >= (uint8_t)(t->rows - WUJI_THP_BEZEL_MARGIN) ||
+		                     cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
+		                     cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
+		bool in_side_bezel = (cands[ci].peak_c < WUJI_THP_BEZEL_MARGIN ||
+		                      cands[ci].peak_c >= (uint8_t)(t->cols - WUJI_THP_BEZEL_MARGIN));
+		if (in_any_bezel && cands[ci].comp_cells > WUJI_THP_BEZEL_MAX_POS_CELLS) {
+			continue;
+		}
+		if (in_side_bezel && cands[ci].comp_cells >= 6U &&
 		    (cands[ci].peak < WUJI_THP_BEZEL_PRESS_PEAK ||
-		     cands[ci].sum3x3 < WUJI_THP_BEZEL_PRESS_SUM3X3 ||
-		     cands[ci].comp_cells > WUJI_THP_BEZEL_MAX_POS_CELLS)) {
+		     cands[ci].sum3x3 < eff_bezel_sum)) {
 			continue;
 		}
 

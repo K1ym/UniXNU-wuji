@@ -80,10 +80,11 @@ kernel_args = [
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "vsync=120", "vsync-fixed=1", "aks=1", "aks-sls=3",
-  "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-speedbin=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=222", "pagani-gpu-dcvs-max=1200", "pagani-gpu-pool=1536", "pagani-gpu-ddr-floor=3", "pagani-screenoff=0", "wuji-psci-idle=1", "ci-mps=0", "ca-triple-buffer=1", "fb-gpu=1", "fb-bgra=1", "fb-half=2", "dpu-scanout=2", "dpu-vsync-irq=1",
+  "gpu-addon=1", "wuji-gpu-auto=1", "pagani-gpu-speedbin=1", "pagani-gpu-acd=1", "pagani-gpu-dcvs-min=222", "pagani-gpu-ddr-floor=3", "wuji-psci-idle=1", "ci-mps=0", "ca-triple-buffer=1", "fb-gpu=1", "fb-bgra=1", "fb-half=2", "dpu-scanout=2", "dpu-vsync-irq=1",
   "backlight=1", "battery=1", "wuji-haptics=1", "wuji-rot=1",
   # fix12: patch 0015 writes launchd's disabled.plist from these (before fix12 nothing read disable-watchdogd).
   "disable-watchdogd=1", "lite=1", "appsync=1", "owner-dataprotect=1", "owner-staged-apps=1",
+  "kern.swap_all_apps=1", "vmm-hide=SpringBoard,MobileGestaltHelper,Preferences",
   # Native Apple USB (05ac:12ab) with the kernel console on usbmux port 6278; usb=0 gives the COM4 CDC console instead.
   "usb=1", "wuji-diag-port=6278"
 ]
@@ -117,7 +118,7 @@ unixnu = "../UniXNU-27"
 [payload.adt]
 # iPad17,3 (J820AP, M5 / T8142) matching profiles/os/ipados-27.0.1-24A446.
 chip_id = "8142"
-owned_memory_size = "0x180000000"
+owned_memory_size = "0x200000000"
 packed_data_ramdisk = true
 persistent_data = true
 unique_chip_id = "required"
@@ -133,8 +134,9 @@ regulatory-model-number = "A1670"
 sleep-disabled = 1
 # No Apple PMGR or SEP: report a virtual platform so AMFI does not wait for ApplePMGRNub.
 vmm-present = 1
-# 6 GiB owned memory window: avoid CONFIG_VNODES=1024 clipping & daemon vnode jetsam.
+# 8 GiB owned memory window: avoid CONFIG_VNODES=1024 clipping & daemon vnode jetsam.
 "kern.maxvnodes" = 78848
+"kern.swap_all_apps" = 1
 
 [adt.chosen.u32]
 display-scale = 2

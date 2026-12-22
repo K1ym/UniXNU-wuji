@@ -3,11 +3,13 @@
 // IOHIDEventServices (24A446 arm64e PAC ABI, 219 verified PAC slots, sizeof=0xc8).
 //
 // Publishes:
-//   - WujiAccelService (0xFF00 / 0x0003, 'WUJA'): dispatches IOHIDEvent::accelerometerEvent()
+//   - WujiAccelService       (0xFF00 / 0x0003, 'WUJA'): dispatches IOHIDEvent::accelerometerEvent()
 //     from either live ADSP/SSC ST LSM6DSV samples (Q16.16 G or milli-G) or manual
-//     orientation override (rot 0..3 / VolUp+VolDown).
-//   - WujiGyroService  (0xFF00 / 0x0009, 'WUJG'): dispatches IOHIDEvent::gyroEvent()
-//     (binary-verified 24A446 binding 0xfffffe000a1e7054) when live LSM6DSV gyro runs.
+//     orientation override (rot 0..3 / VolUp+VolDown), with 0xFF15/0x0002 timestamp child.
+//   - WujiGyroService        (0xFF00 / 0x0009, 'WUJG'): dispatches IOHIDEvent::gyroEvent()
+//     (binary-verified 24A446 binding 0xfffffe000a1e7054) with 0xFF15/0x0002 timestamp child.
+//   - WujiOrientationService (0x0020 / 0x008A, 'WUJO'): dispatches IOHIDEvent::orientationEvent()
+//     (type=1, field 0x000A0004) with 0xFF15/0x0002 timestamp child on orientation changes.
 //
 // Zero floating-point instructions anywhere.
 #include <stddef.h>
@@ -29,9 +31,18 @@
 #include <pexpert/pexpert.h>
 
 /* Public IOHIDFamily-2238.120.5 omits private Apple header IOKit/hid/IOHIDEventTypes.h.
- * Declare binary-verified 24A446 IOHIDEvent factories from hid-event-service-24A446.json:
- *   - accelerometerEvent: __ZN10IOHIDEvent18accelerometerEventEyiiijjjj (0xfffffe000a1e6ff4)
- *   - gyroEvent:          __ZN10IOHIDEvent9gyroEventEyiiijjjj           (0xfffffe000a1e7054) */
+ * Declare binary-verified 24A446 IOHIDEvent methods from hid-event-service-24A446.json:
+ *   - accelerometerEvent: __ZN10IOHIDEvent18accelerometerEventEyiiijjjj (0xfffffe000a1e6ff4, static)
+ *   - gyroEvent:          __ZN10IOHIDEvent9gyroEventEyiiijjjj           (0xfffffe000a1e7054, static)
+ *   - orientationEvent:   __ZN10IOHIDEvent16orientationEventEyjj        (0xfffffe000a1e8558, static)
+ *   - vendorDefinedEvent: __ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj (0xfffffe000a1e7f18, static)
+ *   - appendChild:        __ZN10IOHIDEvent11appendChildEPS_             (0xfffffe000a1e8900, virtual slot 15 div 0x2c9e)
+ *   - setIntegerValue:    __ZN10IOHIDEvent15setIntegerValueEjij         (0xfffffe000a1ec9e8, virtual slot 24 div 0x130e)
+ *
+ * CRITICAL: appendChild & setIntegerValue are declared NON-VIRTUAL on this minimal stub so
+ * Clang emits direct bl calls to the verified 24A446 implementations via hid-es-bindings.o
+ * (avoiding any vtable slot mismatch on the stub). All four factories always instantiate
+ * exact IOHIDEvent (never a subclass), setting __ZTV10IOHIDEvent + 0x10. */
 #define _IOKIT_IOHIDEVENT_H
 class IOHIDEvent : public OSObject {
 public:
@@ -51,6 +62,18 @@ public:
 	                             UInt32 subType = 0,
 	                             UInt32 sequence = 0,
 	                             IOOptionBits options = 0);
+	static IOHIDEvent *orientationEvent(UInt64 timeStamp,
+	                                    UInt32 orientationType,
+	                                    IOOptionBits options = 0);
+	static IOHIDEvent *vendorDefinedEvent(UInt64 timeStamp,
+	                                      UInt32 usagePage,
+	                                      UInt32 usage,
+	                                      UInt32 version,
+	                                      UInt8 *data,
+	                                      UInt32 length,
+	                                      IOOptionBits options = 0);
+	void appendChild(IOHIDEvent *child);
+	void setIntegerValue(UInt32 field, SInt32 value, IOOptionBits options = 0);
 };
 #include <IOKit/hid/IOHIDEventService.h>
 
@@ -63,6 +86,7 @@ extern "C" volatile uint32_t pagani_screen_state;
 
 class WujiAccelService;
 class WujiGyroService;
+class WujiOrientationService;
 
 namespace {
 
@@ -97,6 +121,36 @@ volatile int32_t  gGyroLastZ        = 0;
 WujiSensorRateCb  gGyroRateCb       = nullptr;
 void             *gGyroRateCtx      = nullptr;
 WujiGyroService  *volatile gGyroSvc = nullptr;
+
+/* Orientation runtime state */
+volatile int32_t  gOriStage         = 0;
+volatile uint32_t gOriOkEvents      = 0U;
+volatile uint32_t gOriFailedEvents  = 0U;
+WujiOrientationService *volatile gOriSvc = nullptr;
+
+/* Attach a 0xFF15/0x0002 mach_absolute_time vendor-defined child event.
+ * appendChild() retains tsEv (OSArray::withObjects / setObject), so release()
+ * drops our creation ref with zero leak. */
+static void
+attachTimestampChild(IOHIDEvent *parent, uint64_t ts)
+{
+	if (!parent) {
+		return;
+	}
+	uint64_t tsVal = ts;
+	IOHIDEvent *tsEv = IOHIDEvent::vendorDefinedEvent(
+	    ts,
+	    WUJI_HID_TS_USAGE_PAGE,
+	    WUJI_HID_TS_USAGE,
+	    /*version*/0U,
+	    reinterpret_cast<UInt8 *>(&tsVal),
+	    static_cast<UInt32>(sizeof(tsVal)),
+	    /*options*/0U);
+	if (tsEv) {
+		parent->appendChild(tsEv);
+		tsEv->release();
+	}
+}
 
 } /* namespace */
 
@@ -173,6 +227,7 @@ class WujiAccelService : public IOHIDEventService {
 				ts, (IOFixed)fx, (IOFixed)fy, (IOFixed)fz,
 				/*type*/0U, /*subType*/0U, seq, /*options*/0U);
 			if (ev) {
+				attachTimestampChild(ev, ts);
 				dispatchEvent(ev, 0U);
 				ev->release();
 				__atomic_fetch_add(&gOkEvents, 1U, __ATOMIC_RELAXED);
@@ -229,7 +284,7 @@ protected:
 
 		setProperty("PrimaryUsagePage", (unsigned long long)WUJI_ACCEL_USAGE_PAGE, 32U);
 		setProperty("PrimaryUsage", (unsigned long long)WUJI_ACCEL_USAGE, 32U);
-		setProperty("HIDDeviceUsagePairs", usagePairs);
+		setProperty("DeviceUsagePairs", usagePairs);
 		setProperty("Built-In", kOSBooleanTrue);
 		setProperty("HIDDefaultBehavior", kOSBooleanTrue);
 		setProperty("SupportsAccelEvents", kOSBooleanTrue);
@@ -266,7 +321,8 @@ public:
 		if (dict) {
 			OSNumber *ri = OSDynamicCast(OSNumber, dict->getObject("ReportInterval"));
 			if (ri) {
-				uint32_t clamped = wuji_accel_clamp_interval_us(ri->unsigned32BitValue());
+				const bool screenOn = ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1U) == 0U);
+				uint32_t clamped = wuji_accel_clamp_active_interval_us(ri->unsigned32BitValue(), screenOn);
 				__atomic_store_n(&gReportIntervalUs, clamped, __ATOMIC_RELEASE);
 				__atomic_thread_fence(__ATOMIC_SEQ_CST);
 				setProperty("ReportInterval", (unsigned long long)clamped, 32U);
@@ -342,7 +398,7 @@ protected:
 
 		setProperty("PrimaryUsagePage", (unsigned long long)WUJI_GYRO_USAGE_PAGE, 32U);
 		setProperty("PrimaryUsage", (unsigned long long)WUJI_GYRO_USAGE, 32U);
-		setProperty("HIDDeviceUsagePairs", usagePairs);
+		setProperty("DeviceUsagePairs", usagePairs);
 		setProperty("Built-In", kOSBooleanTrue);
 		setProperty("HIDDefaultBehavior", kOSBooleanTrue);
 		setProperty("SupportsGyroEvents", kOSBooleanTrue);
@@ -391,6 +447,7 @@ public:
 			ts, (IOFixed)gx, (IOFixed)gy, (IOFixed)gz,
 			/*type*/0U, /*subType*/0U, seq, /*options*/0U);
 		if (ev) {
+			attachTimestampChild(ev, ts);
 			dispatchEvent(ev, 0U);
 			ev->release();
 			__atomic_fetch_add(&gGyroOkEvents, 1U, __ATOMIC_RELAXED);
@@ -401,6 +458,96 @@ public:
 };
 
 OSDefineMetaClassAndStructors(WujiGyroService, IOHIDEventService)
+
+class WujiOrientationService : public IOHIDEventService {
+	OSDeclareDefaultStructors(WujiOrientationService)
+	using super = IOHIDEventService;
+
+	IOWorkLoop *myWorkLoop   = nullptr;
+	OSString   *transportStr = nullptr;
+	OSString   *productStr   = nullptr;
+	OSArray    *usagePairs   = nullptr;
+
+	void buildUsagePairs() {
+		OSArray *arr = OSArray::withCapacity(1);
+		OSDictionary *pair = OSDictionary::withCapacity(2);
+		OSNumber *page = OSNumber::withNumber((unsigned long long)WUJI_ORI_USAGE_PAGE, 32U);
+		OSNumber *usage = OSNumber::withNumber((unsigned long long)WUJI_ORI_USAGE, 32U);
+		if (arr && pair && page && usage) {
+			pair->setObject("DeviceUsagePage", page);
+			pair->setObject("DeviceUsage", usage);
+			arr->setObject(pair);
+			usagePairs = arr;
+			arr = nullptr;
+		}
+		OSSafeReleaseNULL(usage);
+		OSSafeReleaseNULL(page);
+		OSSafeReleaseNULL(pair);
+		OSSafeReleaseNULL(arr);
+	}
+
+protected:
+	void free() override {
+		OSSafeReleaseNULL(myWorkLoop);
+		OSSafeReleaseNULL(usagePairs);
+		OSSafeReleaseNULL(productStr);
+		OSSafeReleaseNULL(transportStr);
+		super::free();
+	}
+
+	bool handleStart(IOService *provider) override {
+		if (!super::handleStart(provider)) {
+			return false;
+		}
+		transportStr = OSString::withCString("SPI");
+		productStr   = OSString::withCString("Wuji LSM6DSV Device Orientation");
+		buildUsagePairs();
+		myWorkLoop = IOWorkLoop::workLoop();
+		if (!transportStr || !productStr || !usagePairs || !myWorkLoop) {
+			return false;
+		}
+
+		setProperty("PrimaryUsagePage", (unsigned long long)WUJI_ORI_USAGE_PAGE, 32U);
+		setProperty("PrimaryUsage", (unsigned long long)WUJI_ORI_USAGE, 32U);
+		setProperty("DeviceUsagePairs", usagePairs);
+		setProperty("Built-In", kOSBooleanTrue);
+		setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+		setProperty("Transport", transportStr);
+		setProperty("Product", productStr);
+		setProperty("LocationID", (unsigned long long)WUJI_ORI_LOCATION_ID, 32U);
+		return true;
+	}
+
+	OSString *getTransport() override { return transportStr; }
+	UInt32    getLocationID() override { return (UInt32)WUJI_ORI_LOCATION_ID; }
+	OSString *getProduct() override { return productStr; }
+	OSArray  *getReportElements() override { return nullptr; }
+	UInt32    getPrimaryUsagePage() override { return (UInt32)WUJI_ORI_USAGE_PAGE; }
+	UInt32    getPrimaryUsage() override { return (UInt32)WUJI_ORI_USAGE; }
+
+public:
+	IOWorkLoop *getWorkLoop() const override { return myWorkLoop; }
+
+	void emitOrientation(int orient) {
+		if (__atomic_load_n(&gOriStage, __ATOMIC_ACQUIRE) < 2) {
+			return;
+		}
+		const uint64_t ts = mach_absolute_time();
+		const uint32_t usage = wuji_accel_orient_to_cm_usage(orient);
+		IOHIDEvent *ev = IOHIDEvent::orientationEvent(ts, WUJI_HID_ORIENT_TYPE_CM_USAGE, 0U);
+		if (ev) {
+			ev->setIntegerValue(WUJI_HID_ORIENT_FIELD_USAGE, (SInt32)usage, 0U);
+			attachTimestampChild(ev, ts);
+			dispatchEvent(ev, 0U);
+			ev->release();
+			__atomic_fetch_add(&gOriOkEvents, 1U, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&gOriFailedEvents, 1U, __ATOMIC_RELAXED);
+		}
+	}
+};
+
+OSDefineMetaClassAndStructors(WujiOrientationService, IOHIDEventService)
 
 extern "C" void
 wuji_accel_start(void)
@@ -460,9 +607,27 @@ wuji_accel_start(void)
 		__atomic_store_n(&gGyroStage, -1, __ATOMIC_RELEASE);
 	}
 
+	/* Publish companion WujiOrientationService (0x0020/0x008A) and emit initial orientation */
 	const int cur = (int)__atomic_load_n(&gOrient, __ATOMIC_ACQUIRE);
-	wuji_boot_log("wuji: accel: registered WujiAccelService + WujiGyroService (orient=%d:%s, gyro=%d)\r\n",
-	              cur, wuji_accel_orient_name(cur), (int)__atomic_load_n(&gGyroStage, __ATOMIC_ACQUIRE));
+	__atomic_store_n(&gOriStage, 1, __ATOMIC_RELEASE);
+	WujiOrientationService *osvc = OSTypeAlloc(WujiOrientationService);
+	if (osvc && osvc->init() && osvc->attach(provider) && osvc->start(provider)) {
+		__atomic_store_n(&gOriSvc, osvc, __ATOMIC_RELEASE);
+		__atomic_store_n(&gOriStage, 2, __ATOMIC_RELEASE);
+		osvc->emitOrientation(cur);
+		osvc->release();
+	} else {
+		if (osvc) {
+			if (provider) osvc->detach(provider);
+			osvc->release();
+		}
+		__atomic_store_n(&gOriStage, -1, __ATOMIC_RELEASE);
+	}
+
+	wuji_boot_log("wuji: accel: registered WujiAccelService + WujiGyroService + WujiOrientationService (orient=%d:%s, gyro=%d, ori=%d)\r\n",
+	              cur, wuji_accel_orient_name(cur),
+	              (int)__atomic_load_n(&gGyroStage, __ATOMIC_ACQUIRE),
+	              (int)__atomic_load_n(&gOriStage, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int
@@ -474,9 +639,24 @@ wuji_accel_set_orientation(int orient)
 	__atomic_store_n(&gManualOverride, 1U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLiveActive, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOrient, (int32_t)orient, __ATOMIC_RELEASE);
+	if (orient != WUJI_ORIENT_DISABLED &&
+	    __atomic_load_n(&gReportIntervalUs, __ATOMIC_ACQUIRE) == 0U) {
+		__atomic_store_n(&gReportIntervalUs, WUJI_ACCEL_DEFAULT_INTERVAL_US, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		WujiSensorRateCb cb = __atomic_load_n(&gAccelRateCb, __ATOMIC_ACQUIRE);
+		if (cb) {
+			cb(__atomic_load_n(&gAccelRateCtx, __ATOMIC_RELAXED), WUJI_ACCEL_DEFAULT_INTERVAL_US);
+		}
+	}
 	WujiAccelService *svc = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
 	if (svc) {
 		svc->kickNow();
+	}
+	if (orient != WUJI_ORIENT_DISABLED) {
+		WujiOrientationService *osvc = __atomic_load_n(&gOriSvc, __ATOMIC_ACQUIRE);
+		if (osvc) {
+			osvc->emitOrientation(orient);
+		}
 	}
 	return 0;
 }
@@ -530,6 +710,10 @@ wuji_accel_set_live_orient(int orient)
 	}
 	if (__atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) == 0U) {
 		__atomic_store_n(&gOrient, (int32_t)orient, __ATOMIC_RELEASE);
+		WujiOrientationService *osvc = __atomic_load_n(&gOriSvc, __ATOMIC_ACQUIRE);
+		if (osvc) {
+			osvc->emitOrientation(orient);
+		}
 	}
 }
 
@@ -624,10 +808,11 @@ wuji_accel_format_status(char *buf, size_t cap)
 	const int32_t  st     = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	const int      orient = (int)__atomic_load_n(&gOrient, __ATOMIC_ACQUIRE);
 	const uint32_t iv_us  = __atomic_load_n(&gReportIntervalUs, __ATOMIC_ACQUIRE);
-	const uint32_t ok     = __atomic_load_n(&gOkEvents, __ATOMIC_RELAXED);
-	const uint32_t fail   = __atomic_load_n(&gFailedEvents, __ATOMIC_RELAXED);
-	const bool     live   = __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) != 0U;
-	const bool     man    = __atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) != 0U;
+	const uint32_t ok      = __atomic_load_n(&gOkEvents, __ATOMIC_RELAXED);
+	const uint32_t fail    = __atomic_load_n(&gFailedEvents, __ATOMIC_RELAXED);
+	const uint32_t ori_ok  = __atomic_load_n(&gOriOkEvents, __ATOMIC_RELAXED);
+	const bool     live    = __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) != 0U;
+	const bool     man     = __atomic_load_n(&gManualOverride, __ATOMIC_ACQUIRE) != 0U;
 
 	int32_t fx = 0, fy = 0, fz = 0;
 	if (live) {
@@ -639,8 +824,8 @@ wuji_accel_format_status(char *buf, size_t cap)
 	}
 
 	int n = snprintf(buf, cap,
-	    "ROT: stage=%d orient=%d(%s) live=%u man=%u g=(%d,%d,%d) iv_us=%u ok=%u fail=%u",
+	    "ROT: stage=%d orient=%d(%s) live=%u man=%u g=(%d,%d,%d) iv_us=%u ok=%u fail=%u ori_svc=%u",
 	    (int)st, orient, wuji_accel_orient_name(orient), live ? 1U : 0U, man ? 1U : 0U,
-	    (int)fx, (int)fy, (int)fz, (unsigned)iv_us, (unsigned)ok, (unsigned)fail);
+	    (int)fx, (int)fy, (int)fz, (unsigned)iv_us, (unsigned)ok, (unsigned)fail, (unsigned)ori_ok);
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }

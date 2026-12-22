@@ -1,0 +1,44 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..8ddf219 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -372,6 +372,7 @@ static void cpuProfRecordCompleted(const CpuProfFront &f,const uint64_t m[24]) {
+  }
+ }
+ static uint32_t threadCpuUs() {
++ if(!diagOn())return 0;
+  thread_basic_info_data_t info;mach_msg_type_number_t count=THREAD_BASIC_INFO_COUNT;
+  if(thread_info(pthread_mach_thread_np(pthread_self()),THREAD_BASIC_INFO,(thread_info_t)&info,&count)!=KERN_SUCCESS)return 0;
+  return (uint32_t)((uint64_t)(info.user_time.seconds+info.system_time.seconds)*1000000ull+(uint64_t)(info.user_time.microseconds+info.system_time.microseconds));
+@@ -5486,7 +5487,8 @@ static std::string quartzCoreCallers() {
+ struct NBCost {
+  uint64_t user=0,system=0;int64_t faults=0,pageins=0,switches=0;
+  static NBCost now() {
+-  NBCost c;thread_basic_info_data_t t{};mach_msg_type_number_t n=THREAD_BASIC_INFO_COUNT;mach_port_t self=mach_thread_self();
++  NBCost c;if(gJournalPath.empty())return c;
++  thread_basic_info_data_t t{};mach_msg_type_number_t n=THREAD_BASIC_INFO_COUNT;mach_port_t self=mach_thread_self();
+   if(thread_info(self,THREAD_BASIC_INFO,(thread_info_t)&t,&n)==KERN_SUCCESS) {
+    c.user=(uint64_t)t.user_time.seconds*1000000+t.user_time.microseconds;c.system=(uint64_t)t.system_time.seconds*1000000+t.system_time.microseconds;
+   }
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index c1090f9..a69a653 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -923,7 +923,7 @@ static NO_COPY_REMAPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::a
+ /// object's (hashed) id and the object offset at the range's first byte in it. A remap puts other objects there, and the object of
+ /// pages a live import pinned outlives the remap (the import holds it), so no new object takes its id while it lives. `None` where
+ /// a page has no object yet (memory never touched, so not what a live import pinned) or the range is not all mapped.
+-#[cfg(target_vendor = "apple")]
++#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
+ fn pages_identity(start: u64, length: u64) -> Option<u64> {
+     use std::hash::{Hash, Hasher};
+     // vm_region_submap_short_info_64 (mach/vm_region.h, packed to 4).
+@@ -969,7 +969,7 @@ fn pages_identity(start: u64, length: u64) -> Option<u64> {
+     Some(hash.finish())
+ }
+ 
+-#[cfg(not(target_vendor = "apple"))]
++#[cfg(any(not(target_vendor = "apple"), target_os = "ios"))]
+ fn pages_identity(_: u64, _: u64) -> Option<u64> {
+     None
+ }

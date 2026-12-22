@@ -1,0 +1,119 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: 24-page 4K bootstrap tables (8-10 GiB) and vmm-hide proc filter
+
+1. Raise native 4 KiB BOOTSTRAP_TABLE_SIZE from 16 to 24 pages in
+   osfmk/arm/pmap/pmap.h so an 8-10 GiB owned_memory_size window fits two L1
+   roots plus up to 11 L2 tables per root (2 + 2*11 = 24 pages), allowing
+   owned_memory_size = 0x200000000 (8 GiB) for iPadOS 27 Stage Manager.
+   start.s encodes (BOOTSTRAP_TABLE_BYTES >> 12) = 24 in add imm12 and clears
+   all 24 pages (12288 TTE entries) in Linvalidate_bootstrap.
+
+2. Port macos-vmm-present-proc-filter.patch to bsd/kern/hvg_sysctl.c so the
+   vmm-hide= boot-arg scopes kern.hv_vmm_present to 0 per process (matched on
+   proc_best_name), leaving AMFI's device-tree /defaults/vmm-present untouched.
+
+---
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 9b9da2b..d4f13b9 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,10 +116,10 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++/* Native 4 KiB: two roots plus up to eleven L2 pages per 8-10 GiB mapping.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 24)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index fb0b67c..aeae540 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -26,9 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <pexpert/pexpert.h>
+ #include <stdbool.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+@@ -132,6 +134,31 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++extern const char *proc_best_name(proc_t p);
++volatile uint32_t native_vmm_hide_hits = 0;
++
++static bool
++native_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -147,6 +174,38 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	if (vmm_present != 0 && req != NULL && req->p != NULL) {
++		static char vmm_hide[256];
++		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++		const char *active_list = NULL;
++		char fallback[256];
++		if (state < 2) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
++				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				state = has_arg ? 3 : 2;
++				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
++			} else if (expected < 2) {
++				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
++					fallback[sizeof(fallback) - 1] = '\0';
++					active_list = fallback;
++				}
++			} else {
++				state = expected;
++			}
++		}
++		if (state == 3) {
++			active_list = vmm_hide;
++		}
++		if (active_list != NULL &&
++		    native_vmm_present_hidden_in_list(active_list, proc_best_name(req->p))) {
++			vmm_present = 0;
++			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

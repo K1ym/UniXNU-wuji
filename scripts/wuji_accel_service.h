@@ -6,8 +6,10 @@
  * Publishes:
  *   - WujiAccelService (0xFF00 / 0x0003, LocationID 'WUJA') streaming 3-axis Q16.16
  *     gravity vectors to iPadOS 27 backboardd / BKOrientationManager & CoreMotion.
- *   - WujiGyroService  (0xFF00 / 0x0009, LocationID 'WUJG') streaming 3-axis Q16.16
+ *   - WujiGyroService        (0xFF00 / 0x0009, LocationID 'WUJG') streaming 3-axis Q16.16
  *     deg/s angular velocity on demand when CoreMotion sets non-zero ReportInterval.
+ *   - WujiOrientationService (0x0020 / 0x008A, LocationID 'WUJO') dispatching CoreMotion
+ *     orientation events (type=1, field 0x000A0004) with 0xFF15/0x0002 timestamp children.
  *
  * Seamless fix19 live ST LSM6DSV integration:
  *   - Live samples arrive via wuji_accel_push_live_fixed16() or wuji_accel_feed_live_mg()
@@ -45,6 +47,7 @@ extern "C" {
 #define WUJI_ACCEL_DEFAULT_INTERVAL_US   40000U  /* 25 Hz */
 #define WUJI_ACCEL_MIN_INTERVAL_US       5000U   /* 200 Hz */
 #define WUJI_ACCEL_MAX_INTERVAL_US       100000U /* 10 Hz */
+#define WUJI_ACCEL_IDLE_FLOOR_US         100000U /* 10 Hz keep-alive floor while screen is ON */
 
 /* Verified AppleVendor HID usages & LocationIDs */
 #define WUJI_ACCEL_USAGE_PAGE            0xFF00U /* kHIDPage_AppleVendor */
@@ -54,6 +57,23 @@ extern "C" {
 #define WUJI_GYRO_USAGE_PAGE             0xFF00U /* kHIDPage_AppleVendor */
 #define WUJI_GYRO_USAGE                  0x0009U /* kHIDUsage_AppleVendor_Gyro */
 #define WUJI_GYRO_LOCATION_ID            0x57554A47U /* 'WUJG' */
+
+#define WUJI_ORI_USAGE_PAGE              0x0020U /* kHIDPage_Sensor */
+#define WUJI_ORI_USAGE                   0x008AU /* kHIDUsage_Snsr_Orientation_DeviceOrientation */
+#define WUJI_ORI_LOCATION_ID             0x57554A4FU /* 'WUJO' */
+
+/* IOHIDEvent orientation / vendor timestamp constants (24A446 binary-verified) */
+#define WUJI_HID_ORIENT_TYPE_CM_USAGE    1U          /* kIOHIDOrientationTypeCMUsage */
+#define WUJI_HID_ORIENT_FIELD_USAGE      0x000A0004U /* kIOHIDEventFieldOrientationUsage */
+#define WUJI_HID_TS_USAGE_PAGE           0xFF15U     /* AppleVendor timestamp page */
+#define WUJI_HID_TS_USAGE                0x0002U     /* AppleVendor timestamp usage */
+
+/* CoreMotion orientation usages (kCMDeviceOrientation -> HID usage) */
+#define WUJI_CM_ORIENT_AMBIGUOUS         0x64U /* 100 */
+#define WUJI_CM_ORIENT_PORTRAIT          0x65U /* 101 */
+#define WUJI_CM_ORIENT_PORTRAIT_UPSIDE   0x66U /* 102 */
+#define WUJI_CM_ORIENT_LANDSCAPE_LEFT    0x67U /* 103 */
+#define WUJI_CM_ORIENT_LANDSCAPE_RIGHT   0x68U /* 104 */
 
 /* Callback invoked when backboardd/CoreMotion updates ReportInterval (us; 0 = paused). */
 typedef void (*WujiSensorRateCb)(void *ctx, uint32_t interval_us);
@@ -142,6 +162,27 @@ wuji_accel_clamp_interval_us(uint32_t us)
 	return us;
 }
 
+static inline uint32_t
+wuji_accel_clamp_active_interval_us(uint32_t us, bool screen_on)
+{
+	if (us == 0U) {
+		return screen_on ? WUJI_ACCEL_IDLE_FLOOR_US : 0U;
+	}
+	return wuji_accel_clamp_interval_us(us);
+}
+
+static inline uint32_t
+wuji_accel_orient_to_cm_usage(int orient)
+{
+	switch (orient) {
+	case WUJI_ORIENT_PORTRAIT:             return WUJI_CM_ORIENT_PORTRAIT;
+	case WUJI_ORIENT_LANDSCAPE_LEFT:       return WUJI_CM_ORIENT_LANDSCAPE_LEFT;
+	case WUJI_ORIENT_PORTRAIT_UPSIDE_DOWN: return WUJI_CM_ORIENT_PORTRAIT_UPSIDE;
+	case WUJI_ORIENT_LANDSCAPE_RIGHT:      return WUJI_CM_ORIENT_LANDSCAPE_RIGHT;
+	default:                               return WUJI_CM_ORIENT_AMBIGUOUS;
+	}
+}
+
 static inline const char *
 wuji_accel_orient_name(int orient)
 {
@@ -157,7 +198,7 @@ wuji_accel_orient_name(int orient)
 
 /* Kernel API exported by wuji_accel_service.cpp */
 
-/* Register and start WujiAccelService + WujiGyroService (gated by wuji-rot=1, default 1). */
+/* Register and start WujiAccelService + WujiGyroService + WujiOrientationService (gated by wuji-rot=1, default 1). */
 void wuji_accel_start(void);
 
 /* Switch active orientation manually (latches manual override over live IMU):

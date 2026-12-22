@@ -53,11 +53,11 @@ enum : uint32_t {
 };
 /* Y700 Wuji 1600x2560 (~343 PPI, scale=2 -> 800x1280 pt):
  * - Left/Right: 24 px (12 pt) for edge back/app-switch swipes
- * - Top:        28 px (14 pt) for Control Center & Notification Center pull-down
+ * - Top:        14 px (7 pt) strictly inside status bar for Control/Notification Center pull-down
  * - Bottom:     10 px (5 pt, y >= 2550) strictly below iPadOS Dock icons (y ~ 2380..2540)
  *               so Dock taps NEVER get swallowed by kIOHIDDigitizerEventFromEdgeTip! */
 static constexpr int32_t kEdgeX       = (24 * 65536) / (int32_t)WUJI_DISP_WIDTH;
-static constexpr int32_t kEdgeYTop    = (28 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
+static constexpr int32_t kEdgeYTop    = (14 * 65536) / (int32_t)WUJI_DISP_HEIGHT;
 static volatile int32_t  gEdgeYBottomPx = 10; /* tunable live via COM4 edge <0..100>; 0 disables bottom edge */
 
 static bool gFromEdge[kContacts];

@@ -164,14 +164,14 @@ index 0000000..d721321
 +static const char wuji_launch_policy_tail[] = "</dict></plist>\n";
 +
 +/*
-+ * lite=1: the job list sheng qualified on iPadOS 27.0.1 (24A446) hardware. identityservicesd,
-+ * locationd and CommCenter form a cycle of synchronous XPC waits; fairplayd.A2 is KeepAlive and
++ * lite=1: the job list sheng qualified on iPadOS 27.0.1 (24A446) hardware. identityservicesd
++ * and CommCenter remain disabled (locationd re-enabled in fix28); fairplayd.A2 is KeepAlive and
 + * exits at once; with fairplayd.A2 and adid enabled SpringBoard does not finish starting (sheng
 + * usb record); coreduetd and PerfPowerServices burn CPU for the whole boot. cameracaptured is
 + * sheng's built-in default (no camera: it holds a GPU client and retries every 5 s).
 + */
 +static const char wuji_launch_policy_lite_jobs[] =
-+    "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
++    "com.apple.identityservicesd,com.apple.CommCenter,"
 +    "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
 +    "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
 +    "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"

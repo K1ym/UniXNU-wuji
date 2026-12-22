@@ -1030,7 +1030,7 @@ es_by_div = {}
 for i, (_, d) in enumerate(hid_es_slots):
     es_by_div.setdefault(d, []).append(i)
 es_slot_of = {}
-for es_vt in ('__ZTV16WujiAccelService', '__ZTV15WujiGyroService'):
+for es_vt in ('__ZTV16WujiAccelService', '__ZTV15WujiGyroService', '__ZTV22WujiOrientationService'):
     es_entries = object_vtable(accel_svc_raw, accel_svc_syms, es_vt, len(hid_es_slots))
     require(all(es_entries), f'{es_vt}: expected {len(hid_es_slots)} IOHIDEventService slots')
     for i, (ename, word) in enumerate(es_entries):
@@ -1056,7 +1056,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_wuji_accel_service.cpp',
      accel_svc_obj, accel_svc_late])
 board_objs += [accel_svc_late, *hid_es_bind_objs]
-print(f'HID EventService: {len(hid_es_bindings)} original bindings, WujiAccelService+WujiGyroService match all {len(hid_es_slots)} PAC diversities')
+print(f'HID EventService: {len(hid_es_bindings)} original bindings, WujiAccelService+WujiGyroService+WujiOrientationService match all {len(hid_es_slots)} PAC diversities')
 
 # ==============================================================================
 # 5. Adreno 840v2 Kernel Driver + 24A446 IOAcceleratorES PAC ABI
