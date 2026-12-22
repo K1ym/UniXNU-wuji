@@ -47,7 +47,7 @@ static const char wuji_launch_policy_lite_jobs[] =
     "com.apple.spindump,com.apple.symptomsd,com.apple.suggestd,com.apple.proactiveeventtracker,com.apple.homed,"
     "com.apple.UsageTrackingAgent,com.apple.manageddeviced,com.apple.rtcreportingd,com.apple.watchlistd,"
     "com.apple.finhealthd,com.apple.remotemanagementd,com.apple.DumpPanic,com.apple.adprivacyd,"
-    "com.apple.milod,com.apple.corerepaird";
+    "com.apple.milod,com.apple.corerepaird,com.apple.diagnosticd";
 /* lite=2 also disables the icon service (icons lose their artwork; diagnosis only). */
 static const char wuji_launch_policy_lite2_jobs[] = "com.apple.iconservices.iconservicesagent";
 

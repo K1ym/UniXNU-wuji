@@ -29,11 +29,18 @@
 extern "C" {
 #endif
 
-/* QMI SNS Client Service (QRTR SVC 400 = 0x190) */
-#define WUJI_SNS_CLIENT_SVC_ID       400U /* 0x190 */
-#define WUJI_QMI_SNS_REQ_MSG_ID      0x0020U
-#define WUJI_QMI_SNS_IND_MSG_ID      0x0021U
-#define WUJI_QMI_SNS_TLV_PAYLOAD     0x01U
+/* QMI SNS Client Service (QRTR SVC 400 = 0x190, sns_client_api_v01 / libqmi SSC) */
+#define WUJI_SNS_CLIENT_SVC_ID          400U /* 0x190 */
+#define WUJI_QMI_SNS_REQ_MSG_ID         0x0020U
+#define WUJI_QMI_SNS_IND_MSG_ID         0x0021U /* Report Small */
+#define WUJI_QMI_SNS_JUMBO_IND_MSG_ID   0x0022U /* Report Large / Jumbo */
+#define WUJI_QMI_SNS_TLV_PAYLOAD        0x01U   /* Request TLV 0x01: u16 len + payload */
+#define WUJI_QMI_SNS_TLV_REQ_PAYLOAD    0x01U
+#define WUJI_QMI_SNS_TLV_RESP_RESULT    0x02U   /* Response TLV 0x02: u16 result, u16 error */
+#define WUJI_QMI_SNS_TLV_RESP_CLIENT_ID 0x10U   /* Optional response TLV 0x10: u64 client_id */
+#define WUJI_QMI_SNS_TLV_RESP_SNS_ERR   0x11U   /* Optional response TLV 0x11: u32 sns_std_error */
+#define WUJI_QMI_SNS_TLV_IND_CLIENT_ID  0x01U   /* Indication TLV 0x01: u64 client_id */
+#define WUJI_QMI_SNS_TLV_IND_PAYLOAD    0x02U   /* Indication TLV 0x02: u16 len + payload */
 
 /* Well-known SUID lookup sensor address */
 #define WUJI_SSC_SUID_LOOKUP_LO      0xABABABABABABABABULL
@@ -84,7 +91,7 @@ wuji_ssc_suid_eq(struct wuji_ssc_suid a, struct wuji_ssc_suid b)
 	return a.lo == b.lo && a.hi == b.hi;
 }
 
-/* Build complete QMI 0x20 request packets (7-byte QMI header + TLV 0x01 + protobuf).
+/* Build complete QMI 0x20 request packets (7-byte QMI header + TLV 0x01 + u16 array len + protobuf).
  * Returns byte length written, or 0 on overflow / invalid args. */
 uint32_t wuji_ssc_build_suid_req(uint16_t txn, const char *data_type,
                                  bool register_updates, bool default_only,
@@ -104,7 +111,25 @@ struct wuji_ssc_ind_cbs {
 	                  const uint32_t data_f32[3], uint32_t count, uint32_t status);
 };
 
-/* Parse a QMI 0x21 indication (or QMI response) and dispatch SUID / sensor events.
+/* Parsed QMI SNS response (msg 0x0020). */
+struct wuji_ssc_qmi_resp {
+	uint16_t txn;
+	uint16_t msg_id;
+	uint16_t qmi_result;    /* 0 = QMI_RESULT_SUCCESS, 1 = QMI_RESULT_FAILURE */
+	uint16_t qmi_error;     /* QMI_ERR_* */
+	bool     has_client_id;
+	uint64_t client_id;
+	bool     has_sns_err;
+	uint32_t sns_err;       /* sns_std_error (optional TLV 0x11) */
+};
+
+/* Parse a QMI response packet.
+ * Returns 1 if parsed QCOM_QMI_RESPONSE, 0 if valid non-response, or negative on malformed packet. */
+int wuji_ssc_parse_qmi_resp(const uint8_t *qmi_pkt, uint32_t qmi_len,
+                            struct wuji_ssc_qmi_resp *out);
+
+/* Parse a QMI 0x21 (Report Small) or 0x0022 (Report Large/Jumbo) indication
+ * (TLV 0x01 client_id, TLV 0x02 u16 len + protobuf) and dispatch SUID / sensor events.
  * Returns number of inner events processed (>= 0), or negative on malformed packet. */
 int wuji_ssc_parse_qmi_ind(const uint8_t *qmi_pkt, uint32_t qmi_len,
                            const struct wuji_ssc_ind_cbs *cbs, void *ctx);

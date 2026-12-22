@@ -186,7 +186,7 @@ void initBoardOnce()
     gBoard.cb_gpu   = 0u;
     gBoard.cb_gmu   = 2u;
     gBoard.smmu_actlr = 0x303u;
-    gBoard.pool_mib   = 1024u; /* r63: 1024 MiB BO pool (6 GiB DRAM window, overrideable via pagani-gpu-pool) */
+    gBoard.pool_mib   = 1536u; /* fix27: 1536 MiB BO pool (6 GiB DRAM window, overrideable via pagani-gpu-pool) */
 
     gBoard.qfprom_speedbin_offset = WUJI_GPU_QFPROM_SPEEDBIN_OFFSET;
     gBoard.speedbin_shift         = WUJI_GPU_SPEEDBIN_BIT_OFFSET;

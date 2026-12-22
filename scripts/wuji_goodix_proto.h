@@ -87,11 +87,23 @@ struct wuji_goodix_version {
 /* r41 THP4 calibration & anti-ghost constants (tuned to 101 KB COM4 live data: idle_maxd=22..42, finger pkd=474) */
 #define WUJI_THP_WARMUP_SKIP      64U
 #define WUJI_THP_BASE_AVG_FRAMES  32U
-#define WUJI_THP_PRESS_PEAK          160   /* unified 1-frame confirm with pos_cells >= 2 */
-#define WUJI_THP_RELEASE_PEAK        85    /* clean hysteresis exit threshold */
-#define WUJI_THP_INSTANT_PEAK        160   /* unified 1-frame confirm */
-#define WUJI_THP_PRESS_SUM3X3        250
-#define WUJI_THP_RELEASE_SUM3X3      130
+#define WUJI_THP_PRESS_PEAK          195   /* 2-frame confirm band: 195..259 */
+#define WUJI_THP_RELEASE_PEAK        95    /* clean hysteresis exit threshold */
+#define WUJI_THP_INSTANT_PEAK        260   /* 1-frame instant confirm threshold */
+#define WUJI_THP_PRESS_SUM3X3        310
+#define WUJI_THP_RELEASE_SUM3X3      155
+#define WUJI_THP_CONFIRM_FRAMES      2U    /* frames required for peak in press..instant-1 */
+#define WUJI_THP_BEZEL_MARGIN        2U    /* outer 2 cells: r<=1, r>=rows-2, c<=1, c>=cols-2 */
+#define WUJI_THP_BEZEL_PRESS_PEAK    240
+#define WUJI_THP_BEZEL_PRESS_SUM3X3  380
+#define WUJI_THP_BEZEL_MAX_POS_CELLS 16U   /* max connected-component cells for new bezel touch */
+#define WUJI_THP_PALM_HALO_MAX       4U    /* ring of recent palm halos */
+#define WUJI_THP_PALM_HALO_TTL_MS    150U  /* suppress detached rim side-lobes for 150 ms */
+#define WUJI_THP_PALM_HALO_RADIUS_Q8 1152  /* 4.5 cells in Q8 */
+#define WUJI_THP_STAT_HOT_MAX_NET    260   /* max net diff eligible for stationary hotspot EMA */
+#define WUJI_THP_STAT_HOT_DELTA_MAX  18    /* max |raw - prev_raw| for stationary cell */
+#define WUJI_THP_STAT_HOT_FRAMES     180U  /* ~1.5s at 120 Hz before hotspot absorption */
+#define WUJI_THP_STAT_HOT_EMA_DIV    8U    /* apply 1/64 EMA every 8 frames (power of 2) */
 #define WUJI_THP_STAT_MATCH_Q8       358   /* 1.40 cells (~82 px) stationary match radius */
 #define WUJI_THP_IDLE_CELL_MAX       95    /* per-cell idle baseline update gate */
 #define WUJI_THP_IDLE_EMA_MIN_MS     400U  /* wait >400 ms after last touch before thermal EMA */
@@ -103,7 +115,7 @@ struct wuji_goodix_version {
 #define WUJI_THP_REBAL_JUMP_CELL     200   /* >25% of cells with |net| > 200 (only when idle >2s) */
 #define WUJI_THP_REBAL_FINGERS       5U    /* >=5 simultaneous contacts for >=15 frames triggers recal */
 #define WUJI_THP_REBAL_STREAK        15U
-#define WUJI_THP_PALM_MAX_CELLS      48U   /* connected component >48 cells filtered as palm */
+#define WUJI_THP_PALM_MAX_CELLS      28U   /* connected component >28 cells filtered as palm */
 #define WUJI_THP_STUCK_FRAMES        1200U /* >10s stationary <15px auto-lifts & locally re-converges */
 #define WUJI_THP_IDLE_DRIFT_MAX      120
 #define WUJI_THP_GLITCH_DELTA        2000
@@ -152,6 +164,7 @@ struct wuji_thp_slot {
 	uint8_t  filt_init;    /* 1 once Q16.16 One-Euro filter state is seeded */
 	uint8_t  major_r;      /* 2nd-moment major radius (0.1 mm, 35..100) */
 	uint8_t  minor_r;      /* 2nd-moment minor radius (0.1 mm, 35..100) */
+	uint8_t  confirm_frames; /* consecutive frames matched while pending/active */
 	uint16_t r_q;          /* Q8 row coordinate */
 	uint16_t c_q;          /* Q8 col coordinate */
 	int16_t  vr_q;         /* previous-frame Q8 row velocity */
@@ -178,6 +191,13 @@ struct wuji_thp_top_cell {
 	int16_t  raw;
 	int16_t  ref;
 	int32_t  net;
+};
+
+struct wuji_thp_palm_halo {
+	uint16_t r_q;
+	uint16_t c_q;
+	uint32_t until_ms;
+	uint8_t  active;
 };
 
 struct wuji_thp_tracker {
@@ -214,6 +234,11 @@ struct wuji_thp_tracker {
 	uint32_t glitch_drops;
 	uint32_t rebal_count;
 	uint32_t palm_drops;
+	struct wuji_thp_palm_halo palm_halos[WUJI_THP_PALM_HALO_MAX];
+	uint8_t  palm_halo_wr;
+	uint8_t  has_prev_raw;
+	int16_t  prev_raw[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
+	uint8_t  stat_cnt[WUJI_THP_MAX_DIM * WUJI_THP_MAX_DIM];
 	struct wuji_thp_top_cell top5[5];
 	uint8_t  top5_cnt;
 	/* Reusable scratch arrays (avoid allocating >10 KB on 16 KiB XNU thread_call stack) */

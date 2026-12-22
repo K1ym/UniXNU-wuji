@@ -515,10 +515,14 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				demand = (lin_demand > cur_scaled) ? lin_demand : cur_scaled;
 			}
 
-			/* fix25: Prevent pure non-interactive background spikes from slamming Prime (d1)
-			 * to max OPP when touch and GPU are both inactive; cap non-interactive d1 busy
-			 * scaling to ~75% OPP while interactive/touch/GPU bursts keep full 4742 MHz. */
-			if (d == 1U && !touch_active && !gpu_active) {
+			/* fix25/fix27: Prevent pure non-interactive background spikes from slamming
+			 * Performance (d0) or Prime (d1) to max OPP when touch and GPU are both inactive.
+			 * Cap non-interactive d0 busy scaling to ~65% OPP (~2.4-2.5 GHz vs 3.63 GHz) and
+			 * d1 to ~75% OPP while interactive/touch/GPU bursts keep full 100% top OPP. */
+			if (d == 0U && !touch_active && !gpu_active) {
+				uint32_t bg_d0_cap = (top * 65U) / 100U;
+				if (demand > bg_d0_cap) demand = bg_d0_cap;
+			} else if (d == 1U && !touch_active && !gpu_active) {
 				uint32_t bg_prime_cap = (top * 75U) / 100U;
 				if (demand > bg_prime_cap) demand = bg_prime_cap;
 			}

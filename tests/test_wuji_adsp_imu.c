@@ -273,6 +273,21 @@ static void glink_cap_rx(void *ctx, QcomGlinkChannel *ch, const uint8_t *data, u
 	if (len <= sizeof(c->last)) memcpy(c->last, data, len);
 }
 
+struct qrtr_tx_cap { uint8_t pkt[256]; uint32_t len, count; };
+struct qrtr_rx_cap { uint32_t port, node, from, len, calls; };
+static int qrtr_cap_send(void *c, const uint8_t *pkt, uint32_t n) {
+	struct qrtr_tx_cap *t = (struct qrtr_tx_cap *)c;
+	assert(n <= sizeof(t->pkt));
+	memcpy(t->pkt, pkt, n); t->len = n; t->count++;
+	return 0;
+}
+static void qrtr_cap_rx(void *c, QcomQrtr *qq, uint32_t port, uint32_t node, uint32_t from,
+                        const uint8_t *data, uint32_t n) {
+	(void)qq; (void)data;
+	struct qrtr_rx_cap *r = (struct qrtr_rx_cap *)c;
+	r->port = port; r->node = node; r->from = from; r->len = n; r->calls++;
+}
+
 static void
 test_qcom_transport_core(void)
 {
@@ -427,6 +442,31 @@ test_qcom_transport_core(void)
 	uint32_t list_sz = 0U;
 	const uint8_t *list = qcom_qmi_tlv(&qm, 0x12U, &list_sz);
 	assert(list != NULL && list[0] == 2U);
+
+	/* QRTR client port (service=0, port=2) routing & RESUME_TX {local_node, dst_port} check */
+	struct qrtr_tx_cap qtx;
+	struct qrtr_rx_cap qrx;
+	memset(&qtx, 0, sizeof(qtx));
+	memset(&qrx, 0, sizeof(qrx));
+	QcomQrtr qr;
+	qcom_qrtr_init(&qr, 1U, qrtr_cap_send, &qtx);
+	assert(qcom_qrtr_add_service(&qr, 0U, 0U, 2U, qrtr_cap_rx, &qrx) == 0);
+	uint8_t qin[40];
+	memset(qin, 0, sizeof(qin));
+	wr32_le(qin + 0U, 1U);                 /* version */
+	wr32_le(qin + 4U, QCOM_QRTR_DATA);    /* type */
+	wr32_le(qin + 8U, 5U);                 /* src_node */
+	wr32_le(qin + 12U, 20U);               /* src_port */
+	wr32_le(qin + 16U, 1U);                /* confirm_rx */
+	wr32_le(qin + 20U, 4U);                /* size */
+	wr32_le(qin + 24U, 1U);                /* dst_node */
+	wr32_le(qin + 28U, 2U);                /* dst_port (client port, service=0) */
+	assert(qcom_qrtr_receive(&qr, qin, 36U) == 0);
+	assert(qrx.calls == 1U && qrx.port == 2U && qrx.node == 5U && qrx.from == 20U && qrx.len == 4U);
+	assert(qtx.count == 1U);
+	assert(rd32_le(qtx.pkt + 4U) == QCOM_QRTR_RESUME_TX);
+	assert(rd32_le(qtx.pkt + QCOM_QRTR_HEADER + 4U) == 1U); /* local_node */
+	assert(rd32_le(qtx.pkt + QCOM_QRTR_HEADER + 8U) == 2U); /* dst_port */
 
 	free(smem_mem);
 	printf("[PASS] Qcom SMEM, SMP2P, AOSS QMP, RPMh TCS 1, GLINK loopback, QRTR SERVLOC\n");
@@ -958,15 +998,20 @@ test_qmi_sns_and_imu_math(void)
 	assert(wuji_sns_u32_to_f32_bits(100U) == 0x42C80000U);
 	assert(wuji_sns_u32_to_f32_bits(1U)   == 0x3F800000U);
 
-	/* Build QMI 0x20 SUID request and verify binary wire structure */
+	/* Build QMI 0x20 SUID request and verify binary wire structure (SZ_IS_16 u16 array prefix) */
 	uint8_t req[256];
 	uint32_t rlen = wuji_ssc_build_suid_req(7U, "accel", true, true, req, sizeof(req));
-	assert(rlen > QCOM_QMI_HEADER + 3U);
-	assert(req[0] == QCOM_QMI_REQUEST && req[3] == 0x20U && req[7] == 0x01U);
+	assert(rlen > QCOM_QMI_HEADER + 5U);
+	assert(req[0] == QCOM_QMI_REQUEST && req[3] == 0x20U && req[7] == WUJI_QMI_SNS_TLV_REQ_PAYLOAD);
+	size_t qmi_msg_len = (size_t)req[5] | ((size_t)req[6] << 8);
+	size_t tlv_len     = (size_t)req[8] | ((size_t)req[9] << 8);
+	size_t pb_len      = (size_t)req[10] | ((size_t)req[11] << 8);
+	assert(rlen == QCOM_QMI_HEADER + qmi_msg_len);
+	assert(qmi_msg_len == 3U + tlv_len);
+	assert(tlv_len == 2U + pb_len);
 
 	/* Verify sns_client_request_msg field 2 is fixed32 (wire tag 0x15) == 512! */
-	const uint8_t *pb = req + 10U;
-	size_t pb_len = (size_t)req[8] | ((size_t)req[9] << 8);
+	const uint8_t *pb = req + 12U;
 	struct wuji_pb_dec d;
 	wuji_pb_dec_init(&d, pb, pb_len);
 	struct wuji_pb_field f;
@@ -1021,26 +1066,70 @@ test_qmi_sns_and_imu_math(void)
 	wuji_pb_enc_bytes(&ei, 3U, sens_ev, e2.pos);
 	size_t ev2_len = ei.pos;
 
-	uint8_t ind[320];
+	/* Verify QMI 0x20 response parser (success, failure, optional client_id & sns_std_error) */
+	uint8_t rsp[48];
+	rsp[0] = QCOM_QMI_RESPONSE;
+	wr16_le(rsp + 1U, 7U);
+	wr16_le(rsp + 3U, WUJI_QMI_SNS_REQ_MSG_ID);
+	wr16_le(rsp + 5U, 7U + 11U + 7U);
+	rsp[7] = WUJI_QMI_SNS_TLV_RESP_RESULT; wr16_le(rsp + 8U, 4U);
+	wr16_le(rsp + 10U, 1U); /* QMI_RESULT_FAILURE */
+	wr16_le(rsp + 12U, 49U); /* QMI_ERR_MALFORMED_MSG */
+	rsp[14] = WUJI_QMI_SNS_TLV_RESP_CLIENT_ID; wr16_le(rsp + 15U, 8U);
+	for (unsigned b = 0U; b < 8U; ++b) rsp[17U + b] = (uint8_t)((0x0102030405060708ULL >> (8U * b)) & 0xFFU);
+	rsp[25] = WUJI_QMI_SNS_TLV_RESP_SNS_ERR; wr16_le(rsp + 26U, 4U);
+	wr16_le(rsp + 28U, 5U); wr16_le(rsp + 30U, 0U);
+	struct wuji_ssc_qmi_resp qrsp;
+	assert(wuji_ssc_parse_qmi_resp(rsp, 32U, &qrsp) == 1);
+	assert(qrsp.txn == 7U && qrsp.msg_id == WUJI_QMI_SNS_REQ_MSG_ID);
+	assert(qrsp.qmi_result == 1U && qrsp.qmi_error == 49U);
+	assert(qrsp.has_client_id && qrsp.client_id == 0x0102030405060708ULL);
+	assert(qrsp.has_sns_err && qrsp.sns_err == 5U);
+
+	/* Build compliant QMI 0x21 Report Small indication:
+	 *   TLV 0x01: u64 client_id (8B)
+	 *   TLV 0x02: u16 payload_len (SZ_IS_16) + sns_client_event_msg protobuf */
+	uint8_t ind[340];
 	struct wuji_pb_enc em;
-	wuji_pb_enc_init(&em, ind + 10U, sizeof(ind) - 10U);
+	wuji_pb_enc_init(&em, ind + 23U, sizeof(ind) - 23U);
 	wuji_pb_enc_bytes(&em, 1U, suid_pb, es.pos);
 	wuji_pb_enc_bytes(&em, 2U, ev_item1, ev1_len);
 	wuji_pb_enc_bytes(&em, 2U, ev_item2, ev2_len);
 	ind[0] = QCOM_QMI_INDICATION;
 	wr16_le(ind + 1U, 1U);
 	wr16_le(ind + 3U, WUJI_QMI_SNS_IND_MSG_ID);
-	wr16_le(ind + 5U, (uint16_t)(3U + em.pos));
-	ind[7] = WUJI_QMI_SNS_TLV_PAYLOAD;
-	wr16_le(ind + 8U, (uint16_t)em.pos);
+	wr16_le(ind + 5U, (uint16_t)(11U + 5U + em.pos));
+	ind[7] = WUJI_QMI_SNS_TLV_IND_CLIENT_ID;
+	wr16_le(ind + 8U, 8U);
+	for (unsigned b = 0U; b < 8U; ++b) ind[10U + b] = (uint8_t)(b + 1U);
+	ind[18] = WUJI_QMI_SNS_TLV_IND_PAYLOAD;
+	wr16_le(ind + 19U, (uint16_t)(2U + em.pos));
+	wr16_le(ind + 21U, (uint16_t)em.pos);
 
 	struct ind_capture cap;
 	memset(&cap, 0, sizeof(cap));
 	struct wuji_ssc_ind_cbs cbs = { cap_on_suid, cap_on_sample };
-	assert(wuji_ssc_parse_qmi_ind(ind, (uint32_t)(10U + em.pos), &cbs, &cap) == 2);
+	assert(wuji_ssc_parse_qmi_ind(ind, (uint32_t)(23U + em.pos), &cbs, &cap) == 2);
 	assert(cap.suid_hits == 1 && strcmp(cap.last_dtype, "accel") == 0);
 	assert(wuji_ssc_suid_eq(cap.last_suid, acc_suid));
 	assert(cap.sample_hits == 1 && cap.last_ts == 789012ULL && cap.last_status == 3U);
+
+	/* Also accept QMI 0x0022 Report Large / Jumbo indication */
+	wr16_le(ind + 3U, WUJI_QMI_SNS_JUMBO_IND_MSG_ID);
+	memset(&cap, 0, sizeof(cap));
+	assert(wuji_ssc_parse_qmi_ind(ind, (uint32_t)(23U + em.pos), &cbs, &cap) == 2);
+	assert(cap.suid_hits == 1 && cap.sample_hits == 1);
+
+	/* Reject malformed indication missing TLV 0x02 (e.g. legacy TLV 0x01-only) */
+	uint8_t bad_ind[18];
+	bad_ind[0] = QCOM_QMI_INDICATION;
+	wr16_le(bad_ind + 1U, 1U);
+	wr16_le(bad_ind + 3U, WUJI_QMI_SNS_IND_MSG_ID);
+	wr16_le(bad_ind + 5U, 11U);
+	bad_ind[7] = WUJI_QMI_SNS_TLV_IND_CLIENT_ID;
+	wr16_le(bad_ind + 8U, 8U);
+	memset(bad_ind + 10U, 0xAA, 8U);
+	assert(wuji_ssc_parse_qmi_ind(bad_ind, sizeof(bad_ind), &cbs, &cap) == -3);
 
 	/* Pure-integer ST LSM6DSV axis math across all 4 orientations */
 	int32_t fx = 0, fy = 0, fz = 0;

@@ -109,10 +109,23 @@ struct SnsRuntime {
 	volatile uint32_t qmiWake;
 
 	IOLock    *qmiRxLock;
-	QmiRxSlot *qmiRxRing; /* heap-allocated kQmiRxSlots */
+	QmiRxSlot *qmiRxRing;   /* heap-allocated kQmiRxSlots */
+	QmiRxSlot  qmiScratch;  /* qmiSnsThread dequeue buffer (off kernel stack) */
 	uint32_t   qmiRxHead;
 	uint32_t   qmiRxCount;
 	uint32_t   qmiRxDrops;
+
+	/* QMI SNS wire-level diagnostics */
+	volatile uint32_t qmiTx;
+	volatile uint32_t qmiRx;
+	volatile uint32_t qmiRsp;
+	volatile uint32_t qmiRspErr;
+	volatile uint32_t qmiInd;
+	volatile uint32_t qmiIndBytes;
+	volatile uint32_t qmiLastMsg;
+	volatile uint32_t qmiLastErr;
+	volatile uint32_t qmiSuidEvt;
+	volatile uint32_t qmiDrop;
 
 	/* SSCPACK1 virtual FS */
 	uint8_t          *packBuf;
@@ -373,7 +386,11 @@ snsClientReceiveCb(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_
 {
 	(void)q; (void)port; (void)node; (void)from;
 	SnsRuntime *rt = static_cast<SnsRuntime *>(ctx);
-	if (!rt || !rt->qmiRxLock || !rt->qmiRxRing || length == 0U || length > WUJI_ADSP_MAX_MESSAGE) {
+	if (!rt || !rt->qmiRxLock || !rt->qmiRxRing) {
+		return;
+	}
+	if (length == 0U || length > WUJI_ADSP_MAX_MESSAGE) {
+		__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
 		return;
 	}
 	IOLockLock(rt->qmiRxLock);
@@ -382,8 +399,10 @@ snsClientReceiveCb(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_
 		memcpy(sl.data, data, length);
 		sl.len = length;
 		rt->qmiRxCount++;
+		__atomic_fetch_add(&rt->qmiRx, 1U, __ATOMIC_RELAXED);
 	} else {
 		rt->qmiRxDrops++;
+		__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
 	}
 	IOLockUnlock(rt->qmiRxLock);
 	__atomic_store_n(&rt->qmiWake, 1U, __ATOMIC_RELEASE);
@@ -417,12 +436,17 @@ ipcrtrReceiveCb(void *ctx, const uint8_t *data, uint32_t length)
 	IOLockLock(rt->qrtrLock);
 	(void)qcom_qrtr_receive(&rt->qrtr, data, length);
 	const int idx = qcom_qrtr_find_remote(&rt->qrtr, WUJI_SNS_CLIENT_SVC_ID);
-	if (idx >= 0 && !__atomic_load_n(&rt->sscReady, __ATOMIC_ACQUIRE)) {
-		rt->sscNode = rt->qrtr.remote[idx].node;
-		rt->sscPort = rt->qrtr.remote[idx].port;
-		__atomic_store_n(&rt->sscReady, 1U, __ATOMIC_RELEASE);
-		__atomic_store_n(&rt->qmiWake, 1U, __ATOMIC_RELEASE);
-		thread_wakeup((event_t)&rt->qmiWake);
+	if (idx >= 0) {
+		const uint32_t node = rt->qrtr.remote[idx].node;
+		const uint32_t port = rt->qrtr.remote[idx].port;
+		const bool wasReady = (__atomic_load_n(&rt->sscReady, __ATOMIC_ACQUIRE) != 0U);
+		if (!wasReady || rt->sscNode != node || rt->sscPort != port) {
+			rt->sscNode = node;
+			rt->sscPort = port;
+			__atomic_store_n(&rt->sscReady, 1U, __ATOMIC_RELEASE);
+			__atomic_store_n(&rt->qmiWake, 1U, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&rt->qmiWake);
+		}
 	}
 	IOLockUnlock(rt->qrtrLock);
 }
@@ -540,6 +564,7 @@ onSuidFound(void *ctx, const char *dtype, struct wuji_ssc_suid suid)
 {
 	SnsRuntime *rt = static_cast<SnsRuntime *>(ctx);
 	if (!rt || !dtype || !wuji_ssc_suid_valid(suid)) return;
+	__atomic_fetch_add(&rt->qmiSuidEvt, 1U, __ATOMIC_RELAXED);
 	if (strcmp(dtype, "accel") == 0 && !wuji_ssc_suid_valid(rt->suidAccel)) {
 		rt->suidAccel = suid;
 		wuji_boot_log("wuji: sns: SUID accel = %016llx:%016llx\r\n",
@@ -610,8 +635,13 @@ sendQmiReq(SnsRuntime *rt, const uint8_t *qmi, uint32_t len)
 		return;
 	}
 	IOLockLock(rt->qrtrLock);
-	(void)qcom_qrtr_send_data(&rt->qrtr, kSnsClientPort, rt->sscNode, rt->sscPort, qmi, len);
+	int qrc = qcom_qrtr_send_data(&rt->qrtr, kSnsClientPort, rt->sscNode, rt->sscPort, qmi, len);
 	IOLockUnlock(rt->qrtrLock);
+	if (qrc == 0) {
+		__atomic_fetch_add(&rt->qmiTx, 1U, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
+	}
 }
 
 void
@@ -808,14 +838,17 @@ qmiSnsThread(void *arg, wait_result_t)
 	wuji_gyro_set_rate_cb(gyroRateChangedCb, rt);
 
 	static const struct wuji_ssc_ind_cbs kCbs = { onSuidFound, onSensorSample };
-	uint32_t suidRetryTicks = 0U;
+	uint64_t nextSuidRetry = 0ULL;
+	clock_interval_to_deadline(2000U, kMillisecondScale, &nextSuidRetry);
 	uint32_t suidRetries = 0U;
+	uint32_t rspErrLogs = 0U;
+	uint32_t indErrLogs = 0U;
 	bool     frpcListenSeen = false;
 
 	for (;;) {
 		/* Drain queued QMI packets */
 		for (;;) {
-			QmiRxSlot pkt;
+			QmiRxSlot &pkt = rt->qmiScratch;
 			bool have = false;
 			IOLockLock(rt->qmiRxLock);
 			if (rt->qmiRxCount > 0U) {
@@ -826,7 +859,49 @@ qmiSnsThread(void *arg, wait_result_t)
 			}
 			IOLockUnlock(rt->qmiRxLock);
 			if (!have) break;
-			(void)wuji_ssc_parse_qmi_ind(pkt.data, pkt.len, &kCbs, rt);
+
+			QcomQmiMessage qm;
+			if (qcom_qmi_parse(pkt.data, pkt.len, &qm) != 0) {
+				__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
+				continue;
+			}
+			__atomic_store_n(&rt->qmiLastMsg, qm.message, __ATOMIC_RELAXED);
+			if (qm.type == QCOM_QMI_RESPONSE) {
+				__atomic_fetch_add(&rt->qmiRsp, 1U, __ATOMIC_RELAXED);
+				struct wuji_ssc_qmi_resp qr;
+				int prc = wuji_ssc_parse_qmi_resp(pkt.data, pkt.len, &qr);
+				if (prc > 0 && (qr.qmi_result != 0U || qr.qmi_error != 0U ||
+				                (qr.has_sns_err && qr.sns_err != 0U))) {
+					const uint32_t errCode = qr.qmi_error ? qr.qmi_error : qr.sns_err;
+					__atomic_fetch_add(&rt->qmiRspErr, 1U, __ATOMIC_RELAXED);
+					__atomic_store_n(&rt->qmiLastErr, errCode, __ATOMIC_RELAXED);
+					if (rspErrLogs < 5U) {
+						rspErrLogs++;
+						wuji_boot_log("wuji: sns: QMI RSP err msg=0x%x txn=%u res=%u qerr=%u sns=%u(%u)\r\n",
+						              (unsigned)qr.msg_id, (unsigned)qr.txn,
+						              (unsigned)qr.qmi_result, (unsigned)qr.qmi_error,
+						              qr.has_sns_err ? 1U : 0U, (unsigned)qr.sns_err);
+					}
+				} else if (prc < 0) {
+					__atomic_fetch_add(&rt->qmiRspErr, 1U, __ATOMIC_RELAXED);
+					__atomic_store_n(&rt->qmiLastErr, (uint32_t)(-prc), __ATOMIC_RELAXED);
+				}
+			} else if (qm.type == QCOM_QMI_INDICATION) {
+				__atomic_fetch_add(&rt->qmiInd, 1U, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&rt->qmiIndBytes, pkt.len, __ATOMIC_RELAXED);
+				int irc = wuji_ssc_parse_qmi_ind(pkt.data, pkt.len, &kCbs, rt);
+				if (irc < 0) {
+					__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
+					__atomic_store_n(&rt->qmiLastErr, (uint32_t)(-irc), __ATOMIC_RELAXED);
+					if (indErrLogs < 5U) {
+						indErrLogs++;
+						wuji_boot_log("wuji: sns: QMI IND parse err=%d msg=0x%x len=%u\r\n",
+						              irc, (unsigned)qm.message, (unsigned)pkt.len);
+					}
+				}
+			} else {
+				__atomic_fetch_add(&rt->qmiDrop, 1U, __ATOMIC_RELAXED);
+			}
 		}
 
 		/* Configure / re-rate accel & gyro as soon as SUIDs arrive or ReportInterval changes */
@@ -839,22 +914,24 @@ qmiSnsThread(void *arg, wait_result_t)
 		/* Immediately refresh SUID queries once FastRPC apps_std listener starts feeding SSCPACK1 */
 		if (!frpcListenSeen && __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) >= kSnsFrpcListen) {
 			frpcListenSeen = true;
-			suidRetryTicks = 4U;
+			nextSuidRetry = 0ULL;
 			suidRetries = 0U;
 		}
 
-		/* Re-query missing accel/gyro SUIDs every ~2 s (up to 60x = 120 s) while LSM6DSV probes */
+		/* Re-query missing accel/gyro SUIDs every 2 s (wall-clock, up to 60x = 120 s) */
+		const uint64_t now = mach_absolute_time();
 		if ((!wuji_ssc_suid_valid(rt->suidAccel) || !wuji_ssc_suid_valid(rt->suidGyro)) &&
-		    suidRetries < 60U && ++suidRetryTicks >= 4U) {
-			suidRetryTicks = 0U;
+		    suidRetries < 60U && now >= nextSuidRetry) {
+			clock_interval_to_deadline(2000U, kMillisecondScale, &nextSuidRetry);
+			const bool defaultOnly = (suidRetries < 5U);
 			suidRetries++;
 			uint8_t req[160];
 			if (!wuji_ssc_suid_valid(rt->suidAccel)) {
-				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "accel", true, true, req, sizeof(req));
+				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "accel", true, defaultOnly, req, sizeof(req));
 				if (n > 0U) sendQmiReq(rt, req, n);
 			}
 			if (!wuji_ssc_suid_valid(rt->suidGyro)) {
-				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "gyro", true, true, req, sizeof(req));
+				uint32_t n = wuji_ssc_build_suid_req(++rt->qmiTxn, "gyro", true, defaultOnly, req, sizeof(req));
 				if (n > 0U) sendQmiReq(rt, req, n);
 			}
 		}
@@ -984,6 +1061,7 @@ wuji_sns_imu_format_status(char *buf, size_t cap)
 		buf, cap,
 		"IMU: st=%d err=%d axis=0x%02x smmu=(cb=%u,asid=%u,gfsr=0x%x,fsr=0x%x) "
 		"frpc=(up=%u,ok=%u,err=%u,rev=%u,open=%u/%u) qrtr=(up=%u,svc400=%u:%u,sl=%u/%u) "
+		"qmi=(tx=%u,rx=%u,rsp=%u/%u,ind=%u/%uB,m=0x%x,e=%u,su=%u,dr=%u) "
 		"suid=(a=%u,g=%u,als=%u,h=%u,m=%u) acc=(%u,%uHz,%d,%d,%d) gyr=(%u,%uHz,%d,%d,%d) ori=%d(%u)",
 		(int)__atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE), (int)rt->lastErr,
 		(unsigned)wuji_sns_imu_get_axis_mask(),
@@ -994,6 +1072,16 @@ wuji_sns_imu_format_status(char *buf, size_t cap)
 		(unsigned)__atomic_load_n(&rt->ipcrtrUp, __ATOMIC_ACQUIRE),
 		(unsigned)rt->sscNode, (unsigned)rt->sscPort,
 		(unsigned)rt->servlocReqs, (unsigned)rt->servlocAns,
+		(unsigned)__atomic_load_n(&rt->qmiTx, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiRx, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiRsp, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiRspErr, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiInd, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiIndBytes, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiLastMsg, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiLastErr, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiSuidEvt, __ATOMIC_RELAXED),
+		(unsigned)__atomic_load_n(&rt->qmiDrop, __ATOMIC_RELAXED),
 		wuji_ssc_suid_valid(rt->suidAccel) ? 1U : 0U,
 		wuji_ssc_suid_valid(rt->suidGyro)  ? 1U : 0U,
 		wuji_ssc_suid_valid(rt->suidAls)   ? 1U : 0U,

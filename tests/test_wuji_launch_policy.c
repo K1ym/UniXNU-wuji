@@ -58,7 +58,7 @@ test_lite_lists(void)
 		"com.apple.privatecloudcomputed", "com.apple.intelligencetasksd", "com.apple.biomed", "com.apple.triald",
 		"com.apple.triald.system", "com.apple.osanalytics.osanalyticshelper",
 		"com.apple.spindump", "com.apple.symptomsd", "com.apple.suggestd", "com.apple.proactiveeventtracker",
-		"com.apple.homed", "com.apple.UsageTrackingAgent",
+		"com.apple.homed", "com.apple.UsageTrackingAgent", "com.apple.diagnosticd",
 	};
 	for (size_t i = 0; i < sizeof(must) / sizeof(must[0]); i++) {
 		char key[128];
@@ -68,7 +68,7 @@ test_lite_lists(void)
 	/* Daily-use services must never be in the lite list. */
 	static const char *const never[] = {
 		"com.apple.SpringBoard", "com.apple.backboardd", "com.apple.mobile.lockdown", "com.apple.configd",
-		"com.apple.iconservices.iconservicesagent", "com.apple.mobileactivationd", "com.apple.usb", "com.apple.lsd", "com.apple.fskitd", "com.apple.diagnosticd",
+		"com.apple.iconservices.iconservicesagent", "com.apple.mobileactivationd", "com.apple.usb", "com.apple.lsd", "com.apple.fskitd",
 	};
 	for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
 		assert(!strstr(buf, never[i]));

@@ -57,16 +57,3 @@ index eb6395a..cfe7281 100644
  // ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which QuartzCore puts on the
  // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
  // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
-diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index b0e4293..f9d980b 100644
---- a/NativeBridgeMetalFrontend.mm
-+++ b/NativeBridgeMetalFrontend.mm
-@@ -1433,7 +1433,7 @@ static void armPurgeAge() {
-    if(trimEnv && trimEnv[0]=='1' && trimEnv[1]==0) {
-     const size_t released=nmb_device_release_kept_memory(gDevice);
-     gPressureEvents[2]+=released;
--    trimTurnipBoCache(1);
-+    trimTurnipBoCache(20);
-    }
-   }
-   armPurgeAge();

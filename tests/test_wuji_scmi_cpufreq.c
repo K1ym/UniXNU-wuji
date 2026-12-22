@@ -432,43 +432,43 @@ test_schedutil_busy_and_thermal_wall(void)
 	assert(want[0] == 16U && want[1] == 0U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* 3. Sustained 80% busy on d0 ramps to top (27), d1 stays 0 */
+	/* 3. Non-interactive 80% busy on d0 is capped to ~65% OPP (idx 17, ~2.5 GHz), d1 stays 0 */
 	t += 20ULL;
 	uint16_t b_hi[2] = { 800U, 0U };
 	wuji_cpufreq_gov_step_ex(&gov, doms, 2U, t, 0U, 0U, 500, WUJI_THERM_VALID, b_hi, want);
-	assert(want[0] == 27U && want[1] == 0U);
+	assert(want[0] == 17U && want[1] == 0U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
 	/* 4. Non-interactive Prime spike (850pm busy on d1, touch=0, gpu=0) is capped to ~75% OPP (idx 22)!
-	 *    d0 has busy=100 < 250pm & !touch & !gpu => fast step-down by 3 OPPs (27 -> 24)! */
+	 *    d0 has busy=100 < 250pm & !touch & !gpu => fast step-down by 3 OPPs (17 -> 14)! */
 	t += 20ULL;
 	uint16_t b_prime[2] = { 100U, 850U };
 	wuji_cpufreq_gov_step_ex(&gov, doms, 2U, t, 0U, 0U, 550, WUJI_THERM_VALID, b_prime, want);
 	assert(want[1] == 22U && gov.therm_tier == 0U);
-	assert(want[0] == 24U);
+	assert(want[0] == 14U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* 4b. Step-down during active touch (busy=100 < 250pm, touch=1): steps down by 2 OPPs (24 -> 22), clamped to floor 14 */
+	/* 4b. Step-down during active touch (busy=100 < 250pm, touch=1): d0 holds touch floor 14, d1 steps down 22 -> 20 */
 	t += 60ULL;
 	uint16_t b_light[2] = { 100U, 0U };
 	wuji_cpufreq_gov_step_ex(&gov, doms, 2U, t, 1U, 0U, 550, WUJI_THERM_VALID, b_light, want);
-	assert(want[0] == 22U && want[1] == 20U);
+	assert(want[0] == 14U && want[1] == 20U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* 4c. Step-down when busy >= 250pm (even without touch/gpu): steps down by 2 OPPs (22 -> 20) */
+	/* 4c. Step-down when busy >= 250pm (even without touch/gpu): steps down by 2 OPPs (14 -> 12) */
 	gov.touch_hold_until_ms = 0ULL;
 	t += 60ULL;
 	uint16_t b_med_down[2] = { 300U, 0U };
 	wuji_cpufreq_gov_step_ex(&gov, doms, 2U, t, 1U, 0U, 550, WUJI_THERM_VALID, b_med_down, want);
-	assert(want[0] == 20U && want[1] == 17U); /* d0 busy=300 -> -2 OPPs; d1 busy=0 & idle -> -3 OPPs */
+	assert(want[0] == 12U && want[1] == 17U); /* d0 busy=300 -> -2 OPPs; d1 busy=0 & idle -> -3 OPPs */
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
-	/* 4d. Non-interactive 95% busy on both clusters: d0 reaches 100% (27), d1 capped at 75% (22). */
+	/* 4d. Non-interactive 95% busy on both clusters: d0 capped at 65% (17), d1 capped at 75% (22). */
 	gov.touch_hold_until_ms = 0ULL;
 	t += 20ULL;
 	uint16_t b_full[2] = { 950U, 950U };
 	wuji_cpufreq_gov_step_ex(&gov, doms, 2U, t, 1U, 0U, 600, WUJI_THERM_VALID, b_full, want);
-	assert(want[0] == 27U && want[1] == 22U);
+	assert(want[0] == 17U && want[1] == 22U);
 	gov.cur_idx[0] = want[0]; gov.cur_idx[1] = want[1];
 
 	/* 5. Interactive touch burst with 95% busy unlocks full 100% (27/30)! */

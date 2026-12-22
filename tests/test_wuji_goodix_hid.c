@@ -533,14 +533,14 @@ main(void)
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(tr.last_idle_maxd == 109);
 
-		/* Light quick tap at (row=30, col=7): peak=170 (155..184) -> frame 1 pending (blocks EMI), frame 2 Down! */
+		/* Light quick tap at (row=30, col=7): peak=210 (195..259) -> frame 1 pending (blocks EMI), frame 2 Down! */
 		for (size_t i = 0; i < 44U * 28U; i++) g[i] = 9970;
-		g[30U * 28U + 7U] = 9970 - 170;
+		g[30U * 28U + 7U] = 9970 - 210;
 		g[30U * 28U + 6U] = 9970 - 80;
 		g[30U * 28U + 8U] = 9970 - 80;
-		/* Unified 1-frame confirm: peak >= 160 && pos_cells >= 2 */
+		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 0 && cur.count == 0U);
 		assert(wuji_thp_tracker_process(&tr, g, WUJI_THP_PRESS_PEAK, &cur) == 1 && cur.count == 1U);
-		assert(tr.max_peak_diff >= 170);
+		assert(tr.max_peak_diff >= 210);
 		uint16_t tap_x_sub = cur.pts[0].x_sub, tap_y_sub = cur.pts[0].y_sub;
 		uint8_t tap_id = cur.pts[0].id;
 		uint8_t rpt_down[WUJI_HID_TOUCH_RPT_LEN], rpt_up[WUJI_HID_TOUCH_RPT_LEN];
@@ -610,16 +610,17 @@ main(void)
 		for (size_t i = 0; i < 44U * 28U; i++) { g41[i] = 9980; t41.baseline[i] = 9980; t41.base_q6[i] = 9980 << 6; }
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
 
-		/* 15b. Single-cell spike (pos_cells == 1) -> blocked by pos_cells >= 2; 2-cell peak=170 confirms immediately */
-		g41[10U * 28U + 10U] = 9980 - 170;
+		/* 15b. Single-cell spike (pos_cells == 1) -> blocked by pos_cells >= 2; 2-cell peak=210 confirms on frame 2 */
+		g41[10U * 28U + 10U] = 9980 - 210;
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
-		g41[10U * 28U + 10U] = 9980 - 170;
+		g41[10U * 28U + 10U] = 9980 - 210;
 		g41[10U * 28U + 11U] = 9980 - 120;
+		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 1);
 		for (size_t i = 0; i < 44U * 28U; i++) g41[i] = 9980;
 		assert(wuji_thp_tracker_process(&t41, g41, WUJI_THP_PRESS_PEAK, &f41) == 0);
 
-		/* 15c. Palm blob (7x7 = 49 cells > 36) -> filtered with palm_drops++, 0 contacts! */
+		/* 15c. Palm blob (7x7 = 49 cells > 28) -> filtered with palm_drops++, 0 contacts! */
 		for (int r = 15; r < 22; r++)
 			for (int c = 10; c < 17; c++)
 				g41[r * 28 + c] = 9980 - 300;
@@ -707,6 +708,7 @@ main(void)
 		raw_tx[11U * 44U + 20U] = 10000 - 130;
 		raw_tx[13U * 44U + 20U] = 10000 - 130;
 		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
 		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
 		assert(t42.palm_drops == palm_before);
 
@@ -728,12 +730,13 @@ main(void)
 		assert(t42.last_idle_maxd == 0 && t42.palm_drops == palm_before);
 
 		/* 16e. r43: Home Indicator bottom-edge finger press (tx=14, rx=43) ON TOP of +118 rx=41..43 OLED band ->
-		 * MUST detect cleanly as 1 instant contact with Y >= 2520 (inside Home Indicator zone) and 0 palm drops! */
+		 * peak=250 passes bezel guard (240/380) and confirms cleanly on frame 2 with Y >= 2520 and 0 palm drops! */
 		raw_tx[14U * 44U + 43U] -= 250;
 		raw_tx[13U * 44U + 43U] -= 140;
 		raw_tx[15U * 44U + 43U] -= 140;
 		raw_tx[14U * 44U + 42U] -= 160;
 		wuji_goodix_transpose_thp_tx_major(raw_tx, grid_rx, 28U, 44U);
+		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 0 && f42.count == 0U);
 		assert(wuji_thp_tracker_process(&t42, grid_rx, WUJI_THP_PRESS_PEAK, &f42) == 1 && f42.count == 1U);
 		assert(f42.pts[0].y >= 2520U && t42.palm_drops == palm_before);
 	}
@@ -767,15 +770,16 @@ main(void)
 		}
 		assert(bd_has_id2);
 
-		/* 1-frame instant confirm on peak=195 with 2 cells */
+		/* 2-frame confirm on peak=210 with 2 cells (sum3x3=330 >= 310) */
 		static struct wuji_thp_tracker t6;
 		static int16_t g6[44U * 28U];
 		struct wuji_touch_frame f6;
 		wuji_thp_tracker_init(&t6, 44U, 28U);
 		for (size_t i = 0; i < 44U * 28U; i++) g6[i] = 9900;
 		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0);
-		g6[20U * 28U + 14U] = 9900 - 195;
-		g6[20U * 28U + 15U] = 9900 - 100;
+		g6[20U * 28U + 14U] = 9900 - 210;
+		g6[20U * 28U + 15U] = 9900 - 120;
+		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 0 && f6.count == 0U);
 		assert(wuji_thp_tracker_process(&t6, g6, WUJI_THP_PRESS_PEAK, &f6) == 1 && f6.count == 1U);
 
 		/* Per-cell idle baseline tracking: 1 noisy edge cell (net=140) must NOT freeze cell (5,5) drifting by +32 */
@@ -925,7 +929,7 @@ main(void)
 		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 1 && fk.count == 1U);
 		assert(fk.pts[0].id == right_id);
 
-		/* 18e. Clean hysteresis (enter=160, exit=85): NO liftoff_drop freeze, NO premature <press_peak release! */
+		/* 18e. Clean hysteresis (enter=195, exit=95): NO liftoff_drop freeze, NO premature <press_peak release! */
 		for (size_t i = 0; i < 44U * 28U; i++) gk[i] = 10000;
 		gk[32U * 28U + 12U] = 10000 - 80; gk[32U * 28U + 11U] = 10000 - 40; gk[32U * 28U + 13U] = 10000 - 40;
 		assert(wuji_thp_tracker_process(&tk, gk, WUJI_THP_PRESS_PEAK, &fk) == 0 && fk.count == 0U);
@@ -1080,6 +1084,147 @@ main(void)
 			last_o = o;
 		}
 		assert((8000 + 12 * 300) - last_o <= 60); /* <= 6.0 px lag at 3600 px/s! */
+	}
+	/* 20. Track 3 fix27 anti-ghost overhaul verification suite */
+	{
+		static struct wuji_thp_tracker t27;
+		static int16_t g27[44U * 28U];
+		struct wuji_touch_frame f27;
+		wuji_thp_tracker_init(&t27, 44U, 28U);
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(k * 8), 8333U, &f27) == 0);
+		assert(t27.base_ready == 1U);
+
+		/* 20a. Two-tier confirm: instant frame-1 at >= 260, 2-frame at 210, single-frame spike at 210 ignored */
+		g27[15U * 28U + 14U] = 10000 - 210;
+		g27[15U * 28U + 15U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1000U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Single-frame spike disappears on frame 2 -> MUST stay 0! */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1008U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Sustained 210 tap: frame 1 pending (0), frame 2 confirmed (1)! */
+		g27[15U * 28U + 14U] = 10000 - 210;
+		g27[15U * 28U + 15U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1016U, 8333U, &f27) == 0 && f27.count == 0U);
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1024U, 8333U, &f27) == 1 && f27.count == 1U);
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1032U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Instant frame-1 confirm at exact boundary peak=260 */
+		g27[15U * 28U + 14U] = 10000 - 260;
+		g27[15U * 28U + 15U] = 10000 - 100;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1040U, 8333U, &f27) == 1 && f27.count == 1U);
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1048U, 8333U, &f27) == 0 && f27.count == 0U);
+
+		/* 20b. Outer-2-cell bezel-grip guard vs strong bezel tap vs active slide into bezel */
+		/* Weak bezel touch (r=0, peak=210, sum3x3=370 < 380) -> rejected over 4 frames */
+		g27[0U * 28U + 14U] = 10000 - 210;
+		g27[0U * 28U + 13U] = 10000 - 80;
+		g27[0U * 28U + 15U] = 10000 - 80;
+		for (int k = 0; k < 4; k++) {
+			assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(1100 + k * 8), 8333U, &f27) == 0);
+		}
+		/* Elongated bezel grip along r=0 (18 cells > 16, <= 28 so not palm) -> rejected over 4 frames */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		for (uint8_t c = 4U; c < 22U; c++) g27[c] = (int16_t)(10000 - 150);
+		g27[12U] = 10000 - 280;
+		for (int k = 0; k < 4; k++) {
+			assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(1200 + k * 8), 8333U, &f27) == 0);
+		}
+		/* Strong compact bezel tap (r=0, peak=280, sum3x3=480 >= 380, comp_cells=3 <= 16) -> instant confirm! */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		g27[0U * 28U + 14U] = 10000 - 280;
+		g27[0U * 28U + 13U] = 10000 - 100;
+		g27[0U * 28U + 15U] = 10000 - 100;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1300U, 8333U, &f27) == 1 && f27.count == 1U);
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1308U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Active interior slot sliding into bezel (r=4 -> r=0) at reduced peak=160 MUST stay alive! */
+		g27[4U * 28U + 14U] = 10000 - 300;
+		g27[4U * 28U + 13U] = 10000 - 120;
+		g27[4U * 28U + 15U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1400U, 8333U, &f27) == 1);
+		uint8_t slide_id = f27.pts[0].id;
+		for (uint8_t step = 1U; step <= 4U; step++) {
+			uint8_t rr = (uint8_t)(4U - step);
+			for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+			g27[(size_t)rr * 28U + 14U] = 10000 - 160;
+			g27[(size_t)rr * 28U + 13U] = 10000 - 70;
+			g27[(size_t)rr * 28U + 15U] = 10000 - 70;
+			assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(1400U + step * 8U), 8333U, &f27) == 1);
+			assert(f27.pts[0].id == slide_id);
+		}
+		/* Lift */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 1440U, 8333U, &f27) == 0 && f27.count == 0U);
+
+		/* 20c. 150 ms palm-halo suppression (30-cell palm > 28 rejects & blocks rim side-lobe <= 4.5 cells) */
+		uint32_t p0 = t27.palm_drops;
+		for (int r = 18; r < 24; r++)
+			for (int c = 12; c < 17; c++)
+				g27[r * 28 + c] = 10000 - 280; /* 6x5 = 30 cells > 28 */
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2000U, 8333U, &f27) == 0 && f27.count == 0U);
+		assert(t27.palm_drops == p0 + 1U);
+		/* Detached rim side-lobe at (20, 18) (~4.0 cells from centroid (20.5, 14.0)) rejected at +50 ms */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		g27[20U * 28U + 18U] = 10000 - 300;
+		g27[20U * 28U + 19U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2050U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Distant finger at (20, 21) (~7.0 cells away) is NOT suppressed during active halo! */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		g27[20U * 28U + 21U] = 10000 - 300;
+		g27[20U * 28U + 22U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2100U, 8333U, &f27) == 1 && f27.count == 1U);
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2110U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* Rim side-lobe still rejected at +150 ms exact boundary */
+		g27[20U * 28U + 18U] = 10000 - 300;
+		g27[20U * 28U + 19U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2150U, 8333U, &f27) == 0 && f27.count == 0U);
+		/* After >150 ms (now_ms = 2151), side-lobe at (20, 18) is ALLOWED immediately! */
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2151U, 8333U, &f27) == 1 && f27.count == 1U);
+		/* Verify now_ms == 0 palm halo works gracefully and expires at 151 ms */
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 2160U, 8333U, &f27) == 0);
+		for (int r = 18; r < 24; r++)
+			for (int c = 12; c < 17; c++)
+				g27[r * 28 + c] = 10000 - 280;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 0U, 8333U, &f27) == 0);
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		g27[20U * 28U + 18U] = 10000 - 300;
+		g27[20U * 28U + 19U] = 10000 - 120;
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 100U, 8333U, &f27) == 0);
+		assert(wuji_thp_tracker_process_ex(&t27, g27, WUJI_THP_PRESS_PEAK, 151U, 8333U, &f27) == 1);
+
+		/* 20d. Stationary localized thermal hotspot at (25, 24) (net=+210, |delta|<18) absorbed after ~1.5s */
+		static struct wuji_thp_tracker t_hot;
+		wuji_thp_tracker_init(&t_hot, 44U, 28U);
+		for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+		for (int k = 0; k < 96; k++) assert(wuji_thp_tracker_process_ex(&t_hot, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(k * 8), 8333U, &f27) == 0);
+		const size_t hot_idx = 25U * 28U + 24U;
+		assert(t_hot.baseline[hot_idx] == 10000);
+		/* Before 180 frames, baseline MUST NOT absorb the hotspot */
+		for (int k = 0; k < 179; k++) {
+			for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+			g27[hot_idx] = (int16_t)(10000 - 210 + ((k & 1) ? 4 : -4)); /* |delta| = 8 < 18 */
+			assert(wuji_thp_tracker_process_ex(&t_hot, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(1000 + k * 8), 8333U, &f27) == 0);
+		}
+		assert(t_hot.baseline[hot_idx] == 10000);
+		/* Moving cell (|delta| >= 18) resets stat_cnt and prevents absorption */
+		g27[hot_idx] = 10000 - 234; /* jump 20 >= 18 from 9786 */
+		assert(wuji_thp_tracker_process_ex(&t_hot, g27, WUJI_THP_PRESS_PEAK, 2500U, 8333U, &f27) == 0);
+		assert(t_hot.stat_cnt[hot_idx] == 0U && t_hot.baseline[hot_idx] == 10000);
+		/* Now hold stationary (net=+210, |delta|<18) for 720 frames (~6s) -> absorbed well below press/release! */
+		for (int k = 0; k < 720; k++) {
+			for (size_t i = 0; i < 44U * 28U; i++) g27[i] = 10000;
+			g27[hot_idx] = (int16_t)(10000 - 210 + ((k & 1) ? 4 : -4));
+			assert(wuji_thp_tracker_process_ex(&t_hot, g27, WUJI_THP_PRESS_PEAK, (uint32_t)(2600 + k * 8), 8333U, &f27) == 0);
+		}
+		assert(t_hot.baseline[hot_idx] <= 9900); /* absorbed >100 counts toward 9790! */
+		assert((int32_t)t_hot.baseline[hot_idx] - (10000 - 210) < WUJI_THP_RELEASE_PEAK);
 	}
 	printf("goodix gt9976n + buttons + apple hid tests: 100/100 PASS\n");
 	return 0;

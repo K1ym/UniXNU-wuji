@@ -1,0 +1,109 @@
+From: Wuji iPadOS 27 Daily Driver <wuji@unixnu.local>
+Subject: [PATCH] xnu-12377: retry iPadOS 27 VM swapfile creation after Data mount
+
+On iPadOS 27, SWAP_FILE_NAME is /private/var/vm/swapfile. The VM Swap subsystem
+starts before load_init_program() mounts the writable Data volume at /private/var,
+so the first swapfile open fails with EROFS (30) and puts VM_swapfile_create to
+sleep on vm_swapfile_create_needed under the 15 s creation backoff.
+
+After owner Data mounts (and before launchd exec), ensure /private/var/vm exists
+(ignoring EEXIST, using scratch + 0xb00) and call wuji_vm_swap_postmount_kick()
+to refresh swap volume capacity without holding vm_swap_data_lock, clear
+vm_swapfile_last_failed_to_create_ts, and wake VM_swapfile_create under
+vm_swap_data_lock. Never panics on error.
+
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f140fa5..49c29c9 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9473,6 +9473,34 @@ wuji_migration_rerun_apply(proc_t p, user_addr_t scratch)
+ 	}
+ 	return error;
+ }
++
++/*
++ * WUJI fix27: ensure /private/var/vm exists on the mounted Data volume and
++ * wake the VM swapfile creation thread after owner Data mounts.
++ *
++ * On iPadOS 27 SWAP_FILE_NAME is /private/var/vm/swapfile; VM Swap starts
++ * before load_init_program() mounts Data, so the initial swapfile open fails
++ * with EROFS (30) and enters vm_swapfile_creation_delay_ns backoff while
++ * asleep on vm_swapfile_create_needed. Never panics on error.
++ */
++extern void wuji_vm_swap_postmount_kick(void);
++volatile int wuji_owner_vm_dir_status = -1;
++static int
++wuji_owner_vm_dir_prepare(proc_t p, user_addr_t scratch)
++{
++	static const char vm_dir[] = "/private/var/vm";
++	/* scratch is 4 KiB: init_envp sits at 0x400..0x6ff and launch policy/migration use 0xa00. */
++	struct mkdir_args request = {.path = scratch + 0xb00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(vm_dir, request.path, sizeof(vm_dir));
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error == EEXIST) {
++		return 0;
++	}
++	return error;
++}
+ #endif
+ 
+ /*
+@@ -9554,6 +9582,15 @@ load_init_program(proc_t p)
+ 			printf("wuji: migration rerun failed: %d (continuing)\n", wuji_migration_rerun_status);
+ 		}
+ 	}
++	{
++		/* Prepare /private/var/vm on Data and retry VM swapfile creation; never fatal. */
++		wuji_owner_vm_dir_status = wuji_owner_vm_dir_prepare(p, (user_addr_t)scratch_addr);
++		if (wuji_owner_vm_dir_status) {
++			printf("wuji: vm: mkdir /private/var/vm failed: %d (continuing)\n", wuji_owner_vm_dir_status);
++		} else {
++			wuji_vm_swap_postmount_kick();
++		}
++	}
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index 96f36cc..0f8e264 100644
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -886,6 +886,34 @@ vm_swapfile_create_thread_continue(__unused void *arg, __unused wait_result_t wr
+ 	__builtin_unreachable();
+ }
+ 
++void wuji_vm_swap_postmount_kick(void);
++void
++wuji_vm_swap_postmount_kick(void)
++{
++	uint64_t cap = 0;
++	int cap_error;
++	int swap_on;
++
++	/* Refresh swap volume capacity without holding vm_swap_data_lock (does VFS I/O). */
++	cap_error = vm_swap_vol_get_capacity(SWAP_VOLUME_NAME, &cap);
++
++	lck_mtx_lock(&vm_swap_data_lock);
++	/* vm_swap_vol_get_capacity() overwrites error with vnode_close(), so require cap > 0. */
++	if (cap_error == 0 && cap > 0) {
++		vm_swap_volume_capacity = cap;
++	}
++	/* Clear the early pre-mount EROFS failure timestamp so swapfile creation retries immediately. */
++	vm_swapfile_last_failed_to_create_ts = 0;
++	swap_on = vm_swap_enabled;
++	if (swap_on) {
++		thread_wakeup((event_t)&vm_swapfile_create_needed);
++	}
++	lck_mtx_unlock(&vm_swap_data_lock);
++
++	printf("wuji: vm: postmount %s/vm cap=%llu MiB swap_on=%d\n",
++	    SWAP_VOLUME_NAME, (unsigned long long)(cap / (1024ULL * 1024ULL)), swap_on);
++}
++
+ 
+ #if HIBERNATION
+ 

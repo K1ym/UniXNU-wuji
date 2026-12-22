@@ -15,10 +15,22 @@ put16(uint8_t *p, uint16_t v)
 	p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+static uint16_t
+le16_u(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
 static uint32_t
 le32_u(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t
+le64_u(const uint8_t *p)
+{
+	return (uint64_t)le32_u(p) | ((uint64_t)le32_u(p + 4U) << 32);
 }
 
 static uint32_t
@@ -27,7 +39,7 @@ wrap_qmi_client_req(uint16_t txn, struct wuji_ssc_suid suid,
                     const uint8_t *inner_pb, size_t inner_len,
                     uint8_t *out, uint32_t cap)
 {
-	if (!out || cap < QCOM_QMI_HEADER + 3U + 64U) return 0U;
+	if (!out || cap < QCOM_QMI_HEADER + 3U + 2U + 64U) return 0U;
 
 	/* 1. Encode sns_std_suid: 1:fixed64 suid_low, 2:fixed64 suid_high */
 	uint8_t suid_buf[24];
@@ -54,27 +66,30 @@ wrap_qmi_client_req(uint16_t txn, struct wuji_ssc_suid suid,
 	}
 	if (er.overflow) return 0U;
 
-	/* 4. Encode sns_client_request_msg into TLV 0x01 value buffer */
-	uint8_t *tlv_val = out + QCOM_QMI_HEADER + 3U;
-	const uint32_t tlv_cap = cap - (QCOM_QMI_HEADER + 3U);
+	/* 4. Encode sns_client_request_msg into TLV 0x01 after QMI IDL 2-byte array length prefix
+	 *    (sns_client_req_msg_v01: opaque payload<SNS_CLIENT_REQ_LEN_MAX_V01>, SZ_IS_16). */
+	uint8_t *tlv_val = out + QCOM_QMI_HEADER + 3U + 2U;
+	const uint32_t tlv_cap = cap - (QCOM_QMI_HEADER + 3U + 2U);
 	struct wuji_pb_enc em;
 	wuji_pb_enc_init(&em, tlv_val, tlv_cap);
 	wuji_pb_enc_bytes(&em, 1U, suid_buf, es.pos);     /* field 1: sns_std_suid */
 	wuji_pb_enc_fixed32(&em, 2U, msg_id);             /* field 2: fixed32 msg_id (VERIFIED!) */
 	wuji_pb_enc_bytes(&em, 3U, susp_buf, ep.pos);     /* field 3: susp_config */
 	wuji_pb_enc_bytes(&em, 4U, stdreq_buf, er.pos);   /* field 4: sns_std_request */
-	if (em.overflow || em.pos > 0xFFF0U) return 0U;
+	if (em.overflow || em.pos > 0xFFECU) return 0U;
 
-	/* 5. Write QMI header (7B) + TLV 0x01 header (3B) */
+	/* 5. Write QMI header (7B) + TLV 0x01 header (3B) + QMI array count (2B LE) */
 	const uint16_t pb_len  = (uint16_t)em.pos;
-	const uint16_t tlv_tot = (uint16_t)(3U + pb_len);
+	const uint16_t tlv_len = (uint16_t)(2U + pb_len);
+	const uint16_t qmi_len = (uint16_t)(3U + tlv_len);
 	out[0] = QCOM_QMI_REQUEST;
 	put16(out + 1U, txn);
 	put16(out + 3U, WUJI_QMI_SNS_REQ_MSG_ID);
-	put16(out + 5U, tlv_tot);
-	out[7] = WUJI_QMI_SNS_TLV_PAYLOAD;
-	put16(out + 8U, pb_len);
-	return (uint32_t)(QCOM_QMI_HEADER + tlv_tot);
+	put16(out + 5U, qmi_len);
+	out[7] = WUJI_QMI_SNS_TLV_REQ_PAYLOAD;
+	put16(out + 8U, tlv_len);
+	put16(out + 10U, pb_len);
+	return (uint32_t)(QCOM_QMI_HEADER + qmi_len);
 }
 
 uint32_t
@@ -207,19 +222,66 @@ dispatch_sensor_event(struct wuji_ssc_suid suid, uint64_t ts,
 }
 
 int
+wuji_ssc_parse_qmi_resp(const uint8_t *qmi_pkt, uint32_t qmi_len,
+                        struct wuji_ssc_qmi_resp *out)
+{
+	if (!qmi_pkt || !out || qmi_len < QCOM_QMI_HEADER) return -1;
+	QcomQmiMessage m;
+	if (qcom_qmi_parse(qmi_pkt, qmi_len, &m) != 0) return -2;
+	if (m.type != QCOM_QMI_RESPONSE) return 0;
+
+	out->txn           = m.transaction;
+	out->msg_id        = m.message;
+	out->qmi_result    = 0U;
+	out->qmi_error     = 0U;
+	out->has_client_id = false;
+	out->client_id     = 0ULL;
+	out->has_sns_err   = false;
+	out->sns_err       = 0U;
+
+	uint32_t res_len = 0U;
+	const uint8_t *res = qcom_qmi_tlv(&m, WUJI_QMI_SNS_TLV_RESP_RESULT, &res_len);
+	if (!res || res_len < 4U) return -3;
+	out->qmi_result = le16_u(res);
+	out->qmi_error  = le16_u(res + 2U);
+
+	uint32_t cid_len = 0U;
+	const uint8_t *cid = qcom_qmi_tlv(&m, WUJI_QMI_SNS_TLV_RESP_CLIENT_ID, &cid_len);
+	if (cid && cid_len == 8U) {
+		out->has_client_id = true;
+		out->client_id     = le64_u(cid);
+	}
+
+	uint32_t serr_len = 0U;
+	const uint8_t *serr = qcom_qmi_tlv(&m, WUJI_QMI_SNS_TLV_RESP_SNS_ERR, &serr_len);
+	if (serr && serr_len == 4U) {
+		out->has_sns_err = true;
+		out->sns_err     = le32_u(serr);
+	}
+	return 1;
+}
+
+int
 wuji_ssc_parse_qmi_ind(const uint8_t *qmi_pkt, uint32_t qmi_len,
                        const struct wuji_ssc_ind_cbs *cbs, void *ctx)
 {
 	if (!qmi_pkt || qmi_len < QCOM_QMI_HEADER) return -1;
 	QcomQmiMessage m;
 	if (qcom_qmi_parse(qmi_pkt, qmi_len, &m) != 0) return -2;
-	if (m.type != QCOM_QMI_INDICATION || m.message != WUJI_QMI_SNS_IND_MSG_ID) {
+	if (m.type != QCOM_QMI_INDICATION ||
+	    (m.message != WUJI_QMI_SNS_IND_MSG_ID && m.message != WUJI_QMI_SNS_JUMBO_IND_MSG_ID)) {
 		return 0; /* Valid non-indication (e.g. QMI 0x20 response) */
 	}
 
-	uint32_t pb_len = 0U;
-	const uint8_t *pb = qcom_qmi_tlv(&m, WUJI_QMI_SNS_TLV_PAYLOAD, &pb_len);
-	if (!pb || pb_len == 0U) return -3;
+	/* sns_client_report_ind_msg_v01 (0x0021) & jumbo (0x0022):
+	 *   TLV 0x01: u64 client_id
+	 *   TLV 0x02: u16 payload_len (SZ_IS_16) + sns_client_event_msg protobuf bytes */
+	uint32_t raw_len = 0U;
+	const uint8_t *raw = qcom_qmi_tlv(&m, WUJI_QMI_SNS_TLV_IND_PAYLOAD, &raw_len);
+	if (!raw || raw_len < 2U) return -3;
+	const uint32_t pb_len = (uint32_t)le16_u(raw);
+	if (pb_len == 0U || pb_len > raw_len - 2U) return -3;
+	const uint8_t *pb = raw + 2U;
 
 	struct wuji_ssc_suid src_suid = { 0ULL, 0ULL };
 	struct wuji_pb_dec d;

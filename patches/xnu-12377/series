@@ -22,3 +22,4 @@
 0024-wuji-v32-union-root-fsid.patch
 0025-wuji-psci-idle.patch
 0026-wuji-webkit-mig-trace.patch
+0027-wuji-ipados-vm-swap-postmount.patch

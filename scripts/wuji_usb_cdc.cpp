@@ -983,7 +983,7 @@ usb_handle_console_cmd(char ch)
 		if (cmd.arg0 >= 0) {
 			wuji_sns_imu_set_axis_mask((uint32_t)cmd.arg0);
 		}
-		char ibuf[384];
+		char ibuf[512];
 		size_t n = wuji_sns_imu_format_status(ibuf, sizeof(ibuf));
 		if (n > 0U) {
 			(void)wuji_log_ring_write(&gUsb.ring, ibuf, n);
