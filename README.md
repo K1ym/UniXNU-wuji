@@ -20,7 +20,7 @@
 
 | 角色 | 仓库 | 可见性 | 分支 / 说明 |
 | --- | --- | --- | --- |
-| **主设备仓库** | [K1ym/UniXNU-wuji](https://github.com/K1ym/UniXNU-wuji) | Public | `ipados27`（主线）、`main`（17.7.11 里程碑）；预留 `macos-27.3-26C5035r` 配置；含内核补丁、驱动源码、板级 DTS、CI 工作流与文档 |
+| **主设备仓库** | [K1ym/UniXNU-wuji](https://github.com/K1ym/UniXNU-wuji) | Public | `ipados27`（主线）、`main`（17.7.11 里程碑）；含内核补丁、驱动源码、板级 DTS、CI 工作流与文档（macOS 27.3 将在独立新仓库推进） |
 | **UEFI 固件源码** | [K1ym/uefi-wuji](https://github.com/K1ym/uefi-wuji) | Public | `wuji` 分支（基于 Mu-Silicium `30cadfb4`）；**不含**原厂专有 `Binaries/wuji/` DXE，需从本机 `xbl_config` 提取 |
 | **上游 UniXNU 核心** | [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) | Public | iPadOS 27 CI 锁定 `0ae5817` |
 | **个人 UniXNU Fork** | [K1ym/UniXNU](https://github.com/K1ym/UniXNU) | Public | 早期 Linux XNU 工具链 CI fork |
@@ -66,7 +66,7 @@
 | **大内存与台前调度** | 🔧 待修 | **6 GiB（`0x180000000`）稳定启动**；8 GiB 连续窗口（`0x200000000`）在 DarwinBoot 绿方块后卡死（后续参考上游 `6 GiB + outside-memory-adoption` 方案）；台前调度开关可开，6 GiB 下尚未触发分窗 |
 | **AppSync / 第三方 App** | ✅ 砸壳可用 | `appsync=1` 支持 USB 安装并运行**已砸壳（`cryptid=0`）** arm64 IPA；未砸壳加密包（`cryptid=1`）因 `24A446` prelink 未纳入 `FairPlayIOKit` 报 `set_code_unprotect() error 4` |
 | **蓝牙** | 🔧 待修 | WCN7860 蓝牙驱动与用户态已合入，默认 `wuji-bt=0` 关闭（`wuji-bt=3` 启动卡死待二分） |
-| **macOS 27.3（`26C5035r`）** | 🚧 规划中 | `board.toml` `[os_overrides."macos-27.3-26C5035r"]` 与 `configs/wuji_macos_defconfig` 已就位，即将单独推进适配 |
+| **macOS 27.3（`26C5035r`）** | 🚧 规划中 | 计划在**独立新仓库**推进适配（与本仓库 `ipados27` 解耦，上线后补充链接） |
 
 ---
 
@@ -92,6 +92,14 @@
 ./unixnu tree -D ../UniXNU-wuji
 python3 scripts/porting-record.py check --device ../UniXNU-wuji
 ```
+
+## PR 与 Fork 策略
+
+- **分支定位**：`ipados27`（默认活跃主线，开放接收社区 PR）；`main`（只读冻结，保留 iPadOS 17.7.11 `r67`）；macOS 27.3 适配计划在独立新仓库推进。
+- **Fork 规则**：开源代码直接 Fork 本仓库，专有固件与 CI 产物放入各自 **Private** 仓库；严禁向公开 Fork 提交 Apple/Qualcomm 专有文件、`unique-chip-id`、UUID 或 Token。
+- **PR 门槛**：单主题小 PR、零专有/敏感泄露、严守硬件安全红线（内核态无浮点、INTID 240 保持屏蔽、仅 `fastboot boot`）、诚实标注验证级别（`L1`/`L2`/`L3`，未实机测试加 `[Untested]`）。
+
+详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与开源协议 [LICENSE](LICENSE)（`BSD-2-Clause-Patent`）。
 
 ## 参考文档
 
