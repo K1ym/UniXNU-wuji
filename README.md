@@ -1,5 +1,13 @@
 # UniXNU-wuji
 
+> [!IMPORTANT]
+> **项目公告（2026-12-25）**
+>
+> - **开发重心转移至 macOS**：即日起，本人主要精力已转移至 **Y700 五代（Wuji / `TB324ZC`，SM8850）的 macOS 27.3（`26C5035r`）适配**（含 `hybrid 16K/4K`、上游 `outside-memory-adoption` 大内存方案及 `NativeMetal` Adreno 840v2 原生 Metal 路线）。
+> - **代码仓库已完整开源**：所有自研代码、补丁、DTS、CI 工作流与 UEFI 平台包均已整理并完整开源——主仓库 [K1ym/UniXNU-wuji](https://github.com/K1ym/UniXNU-wuji)（默认分支 `ipados27`）、UEFI 仓库 [K1ym/uefi-wuji](https://github.com/K1ym/uefi-wuji)（分支 `wuji`），并附带可直接交由 AI Agent 执行的构建与刷入指引 [docs/AI_FLASHING_GUIDE.md](docs/AI_FLASHING_GUIDE.md)。
+> - **欢迎社区接力 PR**：iPadOS 27.0.1（`24A446`, `fix28`）目前已跑通可日用基线（120 Hz DPU、Adreno 840v2 GPU、Wi-Fi 6、125 Hz 触控、音频/震动、PSCI C4 温控），欢迎开发者与 AI Agent 基于本仓库继续完善剩余项（自动横竖屏 / `locationd`、>6 GiB 内存与台前调度、蓝牙、`FairPlayIOKit`）。
+> - **合规说明**：按版权与安全红线，本仓库及关联公开仓库不包含任何 Apple IPSW/二进制、Qualcomm 专有固件或个人设备 ID；请按指引从本机与官方渠道自行提取至个人私有仓库。
+
 **Lenovo Legion Y700 五代（Wuji / `TB324ZC`，Qualcomm SM8850 `canoe` v2）** 的 **UniXNU** 主设备仓库，用于在该平板上以 UEFI + `fastboot boot` 纯内存启动方式运行 **iPadOS 27.0.1（`24A446`, arm64e）** 与后续的 **macOS 27.3（`26C5035r`, arm64e）**。
 
 - 默认分支：`ipados27`（iPadOS 27.0.1 `24A446` 活跃主线，当前实测基线 **`fix28` @ `d3bea0e`**）
